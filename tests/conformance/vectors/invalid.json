@@ -150,6 +150,24 @@
       "description": "64 nested Arrays around an Object: the Object is at depth 65 (§7.2)",
       "hex": "40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 80 00 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
       "error": true
+    },
+    {
+      "name": "nfc_key_collision",
+      "description": "Keys é (NFC) and e + U+0301 (NFD) are the same key after normalization (§6.1)",
+      "hex": "80 02 C3 A9 04 01 00 00 00 00 00 00 00 03 65 CC 81 04 02 00 00 00 00 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "nfc_key_collision_reversed",
+      "description": "The NFD form first, then the NFC form (§6.1)",
+      "hex": "80 03 65 CC 81 04 01 00 00 00 00 00 00 00 02 C3 A9 04 02 00 00 00 00 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "nfc_key_collision_singleton",
+      "description": "U+212A KELVIN SIGN normalizes to ASCII K (§6.1)",
+      "hex": "80 01 4B 04 01 00 00 00 00 00 00 00 03 E2 84 AA 04 02 00 00 00 00 00 00 00 00",
+      "error": true
     }
   ]
 }

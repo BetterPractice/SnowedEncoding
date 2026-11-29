@@ -153,7 +153,11 @@ suites["object"] = [
          b"\x80" + key("dangling") + b"\xff", O(), canonical=False),
     case("max_key_length", "255-byte key: key length 0xFF is a length, not a Sentinel",
          obj((k255, b"\x03")), Od({k255: B(True)})),
-    case("unicode_key", "Key with multi-byte UTF-8", obj(("café", b"\x00")), Od({"café": N})),
+    case("unicode_key", "Key with multi-byte UTF-8 (already NFC)", obj(("caf\u00e9", b"\x00")), Od({"caf\u00e9": N})),
+    case("nfd_key_normalized", "Key written in NFD (e + U+0301) decodes as its NFC form (§6.1)",
+         obj(("cafe\u0301", b"\x00")), Od({"caf\u00e9": N}), canonical=False),
+    case("compatibility_char_not_folded", "NFC is canonical, not compatibility, normalization: U+FB01 (fi ligature) stays",
+         obj(("\ufb01", b"\x00")), Od({"\ufb01": N})),
     case("multiple_keys", "Several keys with different value types",
          obj(("a", i64(1)), ("b", blob(0x11, b"two")), ("c", b"\x02")),
          O(a=I(1), b=S("two"), c=B(False)), canonical=False),
@@ -231,6 +235,12 @@ suites["invalid"] = [
          b"\x40" * 65 + b"\xff" * 65, error=True),
     case("deep_nesting_object", "64 nested Arrays around an Object: the Object is at depth 65 (§7.2)",
          b"\x40" * 64 + obj() + b"\xff" * 64, error=True),
+    case("nfc_key_collision", "Keys \u00e9 (NFC) and e + U+0301 (NFD) are the same key after normalization (§6.1)",
+         obj(("\u00e9", i64(1)), ("e\u0301", i64(2))), error=True),
+    case("nfc_key_collision_reversed", "The NFD form first, then the NFC form (§6.1)",
+         obj(("e\u0301", i64(1)), ("\u00e9", i64(2))), error=True),
+    case("nfc_key_collision_singleton", "U+212A KELVIN SIGN normalizes to ASCII K (§6.1)",
+         obj(("K", i64(1)), ("\u212a", i64(2))), error=True),
 ]
 
 OUT.mkdir(parents=True, exist_ok=True)

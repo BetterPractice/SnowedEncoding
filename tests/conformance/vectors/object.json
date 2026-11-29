@@ -65,12 +65,41 @@
     },
     {
       "name": "unicode_key",
-      "description": "Key with multi-byte UTF-8",
+      "description": "Key with multi-byte UTF-8 (already NFC)",
       "hex": "80 05 63 61 66 C3 A9 00 00",
       "decoded": {
         "type": "object",
         "value": {
           "café": {
+            "type": "null",
+            "value": null
+          }
+        }
+      }
+    },
+    {
+      "name": "nfd_key_normalized",
+      "description": "Key written in NFD (e + U+0301) decodes as its NFC form (§6.1)",
+      "hex": "80 06 63 61 66 65 CC 81 00 00",
+      "decoded": {
+        "type": "object",
+        "value": {
+          "café": {
+            "type": "null",
+            "value": null
+          }
+        }
+      },
+      "canonical": false
+    },
+    {
+      "name": "compatibility_char_not_folded",
+      "description": "NFC is canonical, not compatibility, normalization: U+FB01 (fi ligature) stays",
+      "hex": "80 03 EF AC 81 00 00",
+      "decoded": {
+        "type": "object",
+        "value": {
+          "ﬁ": {
             "type": "null",
             "value": null
           }
