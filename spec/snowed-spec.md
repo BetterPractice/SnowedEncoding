@@ -402,7 +402,7 @@ Object keys use a compact encoding distinct from the general Binary/String encod
 Object keys are compared in Unicode **Normalization Form C** (NFC). Without this, a key typed as `é` (U+00E9) and one typed as `e` + U+0301 would be different keys on one platform and the same key on another, and a value could be silently lost.
 
 - **Encoders** must convert each key to NFC before writing it. The 1–255 byte limit applies to the normalized UTF-8 bytes. Normalization can change the length.
-- **Decoders** must convert each key to NFC before exposing it to application code or matching it against field names.
+- **Decoders** must convert each key to NFC before exposing it to application code or matching it against field names. A key whose NFC form is longer than 255 bytes is a decode error, so that every decoded key can be encoded again.
 - **Collisions are errors.** If two keys in the same object are different byte sequences but equal after normalization, the encoder or decoder must fail with an encode or decode error. Neither key may be discarded. Keys that are identical before normalization are duplicates and follow §5.12 instead.
 - **String values are not normalized.** Only object keys are.
 
