@@ -102,12 +102,24 @@ internal class SnowedReader(
         }
         0x80 -> nested {
             val entries = LinkedHashMap<String, SnowedValue>()
+            // NFC key → raw key, only for keys that NFC changed (§6.1). A pure-ASCII raw key
+            // is its own NFC form, so it needs no entry.
+            var rawOf: HashMap<String, String>? = null
             while (true) {
                 val keyLen = source.readByte()
                 if (keyLen == 0x00) break
-                val key = decodeUtf8(source.readBytes(keyLen), "Object key")
+                val raw = decodeUtf8(source.readBytes(keyLen), "Object key")
+                val key = normalizeKey(raw)
                 val valueType = source.readByte()
                 if (valueType == 0xFF) break // Sentinel in value position; key is discarded
+                if (key in entries) {
+                    val earlierRaw = rawOf?.get(key) ?: key
+                    if (earlierRaw != raw) throw SnowedDecodeException(
+                        "Two object keys are both \"${key.take(60)}\" after NFC normalization (§6.1)"
+                    )
+                } else if (key != raw) {
+                    (rawOf ?: HashMap<String, String>().also { rawOf = it })[key] = raw
+                }
                 val value = readValueWithType(valueType)
                 when (duplicateKeys) {
                     DuplicateKeyHandling.LastWins -> entries[key] = value

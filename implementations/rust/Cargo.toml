@@ -6,13 +6,15 @@ description = "Snowed binary serialization format"
 license = "MIT"
 
 [features]
-default = []
+default = ["unicode-normalization"]
 rust_decimal = ["dep:rust_decimal"]
 serde = ["dep:serde"]
+unicode-normalization = ["dep:unicode-normalization"]
 
 [dependencies]
 rust_decimal = { version = "1", optional = true, default-features = false }
 serde = { version = "1", optional = true, default-features = false }
+unicode-normalization = { version = "0.1", optional = true, default-features = false }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

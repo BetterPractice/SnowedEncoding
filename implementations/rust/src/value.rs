@@ -13,8 +13,11 @@ use alloc::{
 ///
 /// `Decimal` stores its value as a canonical UTF-8 [`String`] matching the
 /// rules in §5.9. No arithmetic is performed; the string is the wire
-/// representation. Enable the `rust_decimal` feature to obtain
-/// `From<rust_decimal::Decimal>` and `TryFrom` conversions.
+/// representation, so any valid value can be held. [`crate::encode`] rejects
+/// text that isn't a finite decimal in plain notation (`"NaN"`, `"inf"`,
+/// `"1e5"`, ...) and writes the canonical form. Enable the `rust_decimal`
+/// feature to obtain `From<rust_decimal::Decimal>` and `TryFrom` conversions;
+/// `TryFrom` fails rather than rounds when the value doesn't fit exactly.
 ///
 /// ## DateTime storage
 ///
@@ -26,7 +29,8 @@ use alloc::{
 ///
 /// Keys in `Object` are stored in a [`BTreeMap`] so that iteration order is
 /// deterministic and round-trip encoding produces lexicographically-sorted
-/// keys, consistent with other Snowed implementations.
+/// keys, consistent with other Snowed implementations. Decoded keys are in
+/// NFC (§6.1); keys you insert are normalized when encoded.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SnowedValue {
     /// Null (0x00)
@@ -79,14 +83,29 @@ mod rust_decimal_conversions {
         }
     }
 
-    /// Attempts to parse the canonical decimal string back into a
-    /// `rust_decimal::Decimal`.
+    /// Converts a Snowed decimal to a `rust_decimal::Decimal`, failing
+    /// rather than rounding when the value can't be held exactly (§5.9):
+    /// more than 28 fractional digits, or a magnitude beyond `Decimal::MAX`.
     impl TryFrom<SnowedValue> for Decimal {
         type Error = rust_decimal::Error;
 
         fn try_from(v: SnowedValue) -> Result<Self, Self::Error> {
             match v {
-                SnowedValue::Decimal(s) => s.parse::<Decimal>(),
+                SnowedValue::Decimal(s) => {
+                    let canonical = crate::keys::canonical_decimal(&s).ok_or_else(|| {
+                        rust_decimal::Error::ConversionTo(alloc::format!("invalid decimal {:?}", s))
+                    })?;
+                    let d = Decimal::from_str_exact(&canonical)?;
+                    // Belt and braces: the parsed value must print back as
+                    // the same canonical text, or it was rounded.
+                    if canonical_decimal_string(d) != canonical {
+                        return Err(rust_decimal::Error::ConversionTo(alloc::format!(
+                            "{} can't be held exactly by rust_decimal::Decimal",
+                            canonical
+                        )));
+                    }
+                    Ok(d)
+                }
                 _ => Err(rust_decimal::Error::ConversionTo("non-Decimal SnowedValue".into())),
             }
         }

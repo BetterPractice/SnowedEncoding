@@ -343,6 +343,78 @@ class TestDecimal:
         v = SnowedValue.Decimal("99.9")
         assert rt_value(v) == v
 
+    # ── Finite values only (§5.9) ──
+
+    @pytest.mark.parametrize("text", ["NaN", "-NaN", "sNaN", "Infinity", "-Infinity", "-Inf"])
+    def test_non_finite_raises(self, text):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(decimal.Decimal(text))
+
+    def test_non_finite_raises_in_object(self):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps({"price": decimal.Decimal("NaN")})
+
+    @pytest.mark.parametrize("text", ["NaN", "Infinity", "abc", "1e5", "", ".5", "5.", "+1", " 1"])
+    def test_invalid_text_raises_snowed_decimal(self, text):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(SnowedDecimal(text))
+
+    @pytest.mark.parametrize("text", ["NaN", "abc", "1e5"])
+    def test_invalid_text_raises_snowed_value(self, text):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(SnowedValue.Decimal(text))
+
+    @pytest.mark.parametrize("text, canonical", [
+        ("001.500", "1.5"),
+        ("-0.0", "0"),
+        ("-000", "0"),
+        ("10.0", "10"),
+        ("-0.010", "-0.01"),
+        ("42", "42"),
+    ])
+    def test_string_backed_written_canonical(self, text, canonical):
+        expected = snowed.dumps(SnowedDecimal(canonical))
+        assert snowed.dumps(SnowedDecimal(text)) == expected
+        assert snowed.dumps(SnowedValue.Decimal(text)) == expected
+        assert expected[9:] == canonical.encode()
+
+    # ── Exact values only (§5.9) — no rounding to the context precision ──
+
+    @pytest.mark.parametrize("text", [
+        "123456789012345678901234567890",                       # 30 digits
+        "1234567890123456789012345678901234567890.0123456789",  # 50 digits
+        "1" + "0" * 40,
+        "-0." + "0" * 40 + "1",
+        "9" * 60 + "." + "9" * 60,
+    ])
+    def test_high_precision_exact(self, text):
+        data = snowed.dumps(decimal.Decimal(text))
+        assert data[9:] == text.encode()
+        result = snowed.loads(data)
+        assert result == decimal.Decimal(text)
+        assert format(result, "f") == text
+        assert snowed.loads_value(data) == SnowedValue.Decimal(text)
+
+    def test_high_precision_trailing_zeros_stripped_exactly(self):
+        text = "1234567890123456789012345678901234567890.5000"
+        data = snowed.dumps(decimal.Decimal(text))
+        assert data[9:] == b"1234567890123456789012345678901234567890.5"
+
+    def test_exponent_form_written_plain(self):
+        assert snowed.dumps(decimal.Decimal("1E+40"))[9:] == b"1" + b"0" * 40
+        assert snowed.dumps(decimal.Decimal("1.20E-5"))[9:] == b"0.000012"
+
+    def test_decode_high_precision_exact(self):
+        # Decoding builds decimal.Decimal from the string, which is exact
+        # regardless of the context precision.
+        text = "1" + "0" * 40 + ".000000000000000000000000000000000000000001"
+        payload = text.encode()
+        data = bytes([0x12]) + struct.pack("<Q", len(payload)) + payload
+        with decimal.localcontext() as ctx:
+            ctx.prec = 5
+            result = snowed.loads(data)
+        assert format(result, "f") == text
+
 
 # ── UUID ──────────────────────────────────────────────────────────────────────
 
@@ -428,6 +500,129 @@ class TestObject:
     def test_snowed_value_single(self):
         v = SnowedValue.Object({"k": SnowedValue.Int64(42)})
         assert rt_value(v) == v
+
+
+# ── Key normalization (§6.1) ──────────────────────────────────────────────────
+
+NFC_E = "\u00e9"          # é, 2 UTF-8 bytes
+NFD_E = "e\u0301"         # e + combining acute, 3 UTF-8 bytes
+
+
+def obj_wire(*pairs: tuple[bytes, bytes]) -> bytes:
+    """Build an Object from raw key bytes and encoded values."""
+    out = bytearray([0x80])
+    for key, value in pairs:
+        out.append(len(key))
+        out += key
+        out += value
+    out.append(0x00)
+    return bytes(out)
+
+
+INT_1 = snowed.dumps(1)
+INT_2 = snowed.dumps(2)
+
+
+@dataclass
+class _Cafe:
+    café: int = 0  # NFC field name
+
+
+class TestKeyNormalization:
+
+    # ── Decode ──
+
+    def test_nfd_key_decodes_as_nfc(self):
+        data = obj_wire((("caf" + NFD_E).encode(), INT_1))
+        assert snowed.loads(data) == {"caf" + NFC_E: 1}
+
+    def test_nfd_key_decodes_as_nfc_snowed_value(self):
+        data = obj_wire((("caf" + NFD_E).encode(), INT_1))
+        assert snowed.loads_value(data) == SnowedValue.Object(
+            {"caf" + NFC_E: SnowedValue.Int64(1)}
+        )
+
+    def test_nfd_key_matches_nfc_dataclass_field(self):
+        data = obj_wire((("caf" + NFD_E).encode(), INT_1))
+        assert snowed.loads_dataclass(data, _Cafe) == _Cafe(1)
+
+    @pytest.mark.parametrize("decode", [snowed.loads, snowed.loads_value,
+                                        lambda d: snowed.loads_dataclass(d, _Cafe)])
+    def test_nfc_nfd_collision_fails_decode(self, decode):
+        data = obj_wire(
+            (("caf" + NFC_E).encode(), INT_1),
+            (("caf" + NFD_E).encode(), INT_2),
+        )
+        with pytest.raises(SnowedDecodeError, match="collide"):
+            decode(data)
+
+    def test_collision_in_nested_object_fails_decode(self):
+        inner = obj_wire((NFD_E.encode(), INT_1), (NFC_E.encode(), INT_2))
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(obj_wire((b"outer", inner)))
+
+    def test_same_key_in_sibling_objects_ok(self):
+        a = obj_wire((NFC_E.encode(), INT_1))
+        b = obj_wire((NFD_E.encode(), INT_2))
+        data = bytes([0x40]) + a + b + bytes([0xFF])
+        assert snowed.loads(data) == [{NFC_E: 1}, {NFC_E: 2}]
+
+    def test_raw_identical_duplicates_keep_policy(self):
+        # Byte-identical keys are plain duplicates (§5.12): last value wins,
+        # as before.
+        data = obj_wire((NFD_E.encode(), INT_1), (NFD_E.encode(), INT_2))
+        assert snowed.loads(data) == {NFC_E: 2}
+        assert snowed.loads_value(data) == SnowedValue.Object({NFC_E: SnowedValue.Int64(2)})
+
+    # ── Encode ──
+
+    def test_nfd_key_encodes_as_nfc(self):
+        assert snowed.dumps({"caf" + NFD_E: 1}) == obj_wire((("caf" + NFC_E).encode(), INT_1))
+
+    def test_nfd_key_encodes_as_nfc_snowed_value(self):
+        v = SnowedValue.Object({"caf" + NFD_E: SnowedValue.Int64(1)})
+        assert snowed.dumps(v) == obj_wire((("caf" + NFC_E).encode(), INT_1))
+
+    def test_nfc_nfd_collision_fails_encode(self):
+        with pytest.raises(SnowedEncodeError, match="collides"):
+            snowed.dumps({"caf" + NFC_E: 1, "caf" + NFD_E: 2})
+
+    def test_nfc_nfd_collision_fails_encode_snowed_value(self):
+        v = SnowedValue.Object({NFC_E: SnowedValue.Int64(1), NFD_E: SnowedValue.Int64(2)})
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(v)
+
+    def test_streaming_normalizes(self):
+        buf = io.BytesIO()
+        snowed.dump({NFD_E: 1}, buf)
+        assert buf.getvalue() == obj_wire((NFC_E.encode(), INT_1))
+        buf.seek(0)
+        assert snowed.load(buf) == {NFC_E: 1}
+
+    def test_ascii_keys_unchanged(self):
+        assert snowed.dumps({"key": 1}) == obj_wire((b"key", INT_1))
+
+    # ── Length limit judged on the NFC form ──
+
+    def test_too_long_before_nfc_ok_after(self):
+        key = NFD_E * 100            # 300 bytes raw, 200 bytes NFC
+        data = snowed.dumps({key: 1})
+        assert data[1] == 200
+        assert snowed.loads(data) == {NFC_E * 100: 1}
+
+    def test_exactly_255_after_nfc(self):
+        key = "x" * 253 + NFD_E      # 256 bytes raw, 255 bytes NFC
+        data = snowed.dumps({key: 1})
+        assert data[1] == 0xFF
+        assert snowed.loads(data) == {"x" * 253 + NFC_E: 1}
+
+    def test_ok_before_nfc_too_long_after(self):
+        # U+0344 (2 bytes) is a composition exclusion: NFC decomposes it to
+        # U+0308 U+0301 (4 bytes).
+        key = "\u0344" * 100         # 200 bytes raw, 400 bytes NFC
+        assert len(key.encode()) <= 255
+        with pytest.raises(SnowedEncodeError, match="255"):
+            snowed.dumps({key: 1})
 
 
 # ── Dataclass ─────────────────────────────────────────────────────────────────

@@ -32,12 +32,13 @@ internal class EncodeContext(
 
     fun keyNames(descriptor: SerialDescriptor): Array<String> = keyNames.of(descriptor)
 
-    /** UTF-8 keys for a class, checked once per descriptor: valid (§6) and distinct. */
+    /** UTF-8 keys for a class (already NFC), checked once per descriptor: valid (§6) and distinct. */
     fun keyBytes(descriptor: SerialDescriptor): Array<ByteArray> = keyBytes.getOrPut(descriptor) {
         val names = keyNames.of(descriptor)
         val seen = HashSet<String>()
         for (name in names) if (!seen.add(name)) throw SnowedEncodeException(
-            "${descriptor.serialName} has two properties with the key \"$name\" (check namingStrategy and @SnowedName)"
+            "${descriptor.serialName} has two properties with the key \"$name\" after naming and NFC " +
+                "normalization (check namingStrategy and @SnowedName)"
         )
         Array(names.size) { keyBytes(names[it]) }
     }
@@ -216,7 +217,7 @@ private class ClassEncoder(
         ctx.writer.writeObjectBegin()
         if (discriminator != null) {
             val (key, serialName) = discriminator
-            if (key in ctx.keyNames(descriptor)) throw SnowedEncodeException(
+            if (normalizeKey(key) in ctx.keyNames(descriptor)) throw SnowedEncodeException(
                 "${descriptor.serialName} has a property with the same key as the class discriminator \"$key\""
             )
             ctx.writer.writeKey(key)
@@ -250,18 +251,20 @@ private class MapEncoder(ctx: EncodeContext, override val path: ValuePath) : Sno
 
     init { ctx.writer.writeObjectBegin() }
 
-    // Only the keys are remembered (at most 255 bytes each), to reject duplicates that a
-    // custom key serializer could produce.
+    // Only the NFC keys are remembered (at most 255 bytes each), to reject keys that collide
+    // after normalization (§6.1) or duplicates that a custom key serializer could produce.
     private val seen = HashSet<String>()
     private var lastKey: String? = null
 
     override fun open(descriptor: SerialDescriptor, index: Int): Encoder =
         if (index % 2 == 0) {
             MapKeyEncoder(ctx, path) { key ->
-                val bytes = keyBytes(key)
-                if (!seen.add(key)) throw SnowedEncodeException("Duplicate map key \"$key\" at $path")
+                val nfc = normalizeKey(key)
+                val bytes = keyBytes(nfc)
+                if (!seen.add(nfc)) throw if (nfc != key) keyCollision(nfc)
+                    else SnowedEncodeException("Duplicate map key \"$key\" at $path")
                 ctx.writer.writeKeyBytes(bytes)
-                lastKey = key
+                lastKey = nfc
             }
         } else {
             SnowedValueEncoder(ctx, path.child(lastKey ?: throw SnowedEncodeException("Map value without a key at $path")))

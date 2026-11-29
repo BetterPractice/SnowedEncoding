@@ -56,6 +56,29 @@ if (value is SnowedObject obj && obj["patient_id"] is SnowedUuid id)
 byte[] encoded = SnowedSerializer.Encode(obj);
 ```
 
+## Object keys
+
+Keys are compared in Unicode Normalization Form C (spec §6.1). Keys are converted to NFC with `string.Normalize(NormalizationForm.FormC)` when encoding and decoding, and pure-ASCII keys skip the normalizer. Property names are normalized too, so a key from the wire matches a property whether either was written precomposed (`é`) or decomposed (`e` + U+0301). The 255-byte key limit applies to the NFC form.
+
+Two keys in one object that are different strings but have the same NFC form throw `SnowedException` when encoding (from a `SnowedObject`, a dictionary, or colliding property names) and when decoding, whatever the `DuplicateKeyHandling` setting. Byte-identical duplicate keys on the wire follow `DuplicateKeyHandling` (default `LastWins`).
+
+## Decimals
+
+`decimal` properties map to the Decimal type, written in canonical form (`1.50m` is written as `"1.5"`). Other platforms can send values that `decimal` can't hold: more than 28–29 significant digits, or a magnitude above ±7.9×10²⁸. Deserializing such a value into `decimal` throws `SnowedException`. It is never rounded.
+
+`SnowedDecimal` keeps the canonical string, so it can hold any valid value. Use it as a property type, or read it from the document model:
+
+```csharp
+var d = (SnowedDecimal)SnowedSerializer.DeserializeValue(bytes);
+string text = d.Value;                       // "123456789012345678901234567890"
+if (d.TryGetDecimal(out decimal m)) { }      // false: it doesn't fit exactly
+decimal n = d.ToDecimal();                   // throws SnowedException
+
+SnowedDecimal parsed = SnowedDecimal.Parse("001.50");   // "1.5"
+```
+
+`SnowedDecimal.Parse` accepts plain notation only: an optional `-`, digits, and optionally `.` and digits. It throws `FormatException` for anything else, including `"NaN"`, `"Infinity"` and exponent notation. A Decimal is always finite.
+
 ## HttpClient
 
 The `Snowed.Http` namespace adds Snowed equivalents of the JSON `HttpClient` helpers. Requests are sent with content type `application/snowed`.

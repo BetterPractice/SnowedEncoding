@@ -429,6 +429,12 @@ Object keys must be 1–255 UTF-8 bytes. An empty key can't be represented (its
 length byte is the object terminator, §6), so encoding one is a
 `SnowedEncodeException`.
 
+Keys are written in Unicode NFC and normalized to NFC when read (spec §6.1), so
+`"café"` typed with a combining accent and with a precomposed `é` is the same
+key on every platform. Two keys in one object that are equal only after
+normalization are an error in both directions, never merged; the 255-byte limit
+applies to the NFC form. String values are never normalized.
+
 ---
 
 ## Polymorphism

@@ -1,9 +1,10 @@
 use alloc::{
     collections::BTreeMap,
-    string::ToString,
+    string::{String, ToString},
     vec::Vec,
 };
 
+use crate::keys::{normalize_key, NormalizeError};
 use crate::SnowedValue;
 
 /// Errors that can occur while decoding Snowed binary data.
@@ -26,6 +27,20 @@ pub enum DecodeError {
     TrailingBytes,
     /// Arrays and Objects were nested more deeply than the maximum depth (§7.2).
     DepthLimitExceeded,
+    /// Two keys in one Object have different bytes but are equal after NFC
+    /// normalization (§6.1); holds the normalized key.
+    KeyCollision(String),
+    /// A key isn't pure ASCII and the crate was built without the
+    /// `unicode-normalization` feature, so it can't be normalized (§6.1).
+    NonAsciiKeyWithoutNormalization,
+}
+
+impl From<NormalizeError> for DecodeError {
+    fn from(e: NormalizeError) -> Self {
+        match e {
+            NormalizeError::NonAsciiWithoutNormalization => DecodeError::NonAsciiKeyWithoutNormalization,
+        }
+    }
 }
 
 /// The default maximum nesting depth of Arrays and Objects (§7.2). The root
@@ -34,7 +49,10 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// Decodes a single Snowed value from `input`.
 ///
-/// Returns the decoded [`SnowedValue`]. Trailing bytes after the root value
+/// Returns the decoded [`SnowedValue`]. Object keys are normalized to NFC
+/// (§6.1); two keys whose bytes differ but which are equal after
+/// normalization are rejected with [`DecodeError::KeyCollision`], while
+/// byte-identical duplicate keys keep the last value. Trailing bytes after the root value
 /// are rejected with [`DecodeError::TrailingBytes`]. Containers nested deeper
 /// than [`DEFAULT_MAX_DEPTH`] are rejected with
 /// [`DecodeError::DepthLimitExceeded`].
@@ -223,16 +241,31 @@ impl<'a> Reader<'a> {
             // ── Object family (0x80–0xFE) ────────────────────────────────────
             0x80..=0xFE => {
                 self.enter()?;
-                let mut map = BTreeMap::new();
+                let mut map: BTreeMap<String, SnowedValue> = BTreeMap::new();
+                // Raw bytes of the keys that normalization changed, by
+                // normalized key; any other key's raw bytes are its
+                // normalized bytes. Stays empty (no allocation) unless a key
+                // isn't in NFC.
+                let mut raw_of_changed: BTreeMap<String, &'a [u8]> = BTreeMap::new();
                 loop {
                     let key_len = self.read_byte()?;
                     if key_len == 0x00 {
                         break; // zero-length key terminates (§5.12)
                     }
                     let key_bytes = self.read_bytes(key_len as usize)?;
-                    let key = core::str::from_utf8(key_bytes)
-                        .map_err(|_| DecodeError::InvalidUtf8)?
-                        .to_string();
+                    let raw = core::str::from_utf8(key_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+                    let normalized = normalize_key(raw)?;
+                    let changed = normalized.is_some();
+                    let key = normalized.unwrap_or_else(|| raw.to_string());
+                    if map.contains_key(&key) {
+                        let previous_raw = raw_of_changed.get(&key).copied().unwrap_or(key.as_bytes());
+                        if previous_raw != key_bytes {
+                            return Err(DecodeError::KeyCollision(key));
+                        }
+                    }
+                    if changed {
+                        raw_of_changed.insert(key.clone(), key_bytes);
+                    }
                     let value_type = self.read_byte()?;
                     if value_type == 0xFF {
                         break; // Sentinel in value position terminates (§5.12)

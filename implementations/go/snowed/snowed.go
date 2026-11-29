@@ -43,6 +43,32 @@
 //	slice/array      → Array (0x40)
 //	struct/map       → Object (0x80)
 //	nil pointer      → Null (0x00)
+//
+// # Object keys
+//
+// Map keys and struct field names are converted to Unicode Normalization
+// Form C (NFC) before they're written, and decoded keys are converted to NFC
+// before they're stored or matched against field names (§6.1). The 1–255 byte
+// key limit applies to the normalized form. Two keys in one object that are
+// equal after normalization but differ in their bytes (for example "é" as
+// U+00E9 and as "e" + U+0301) are an encode or decode error. Keys whose bytes
+// are identical are duplicates: on decode the last occurrence wins.
+// Pure-ASCII keys skip normalization.
+//
+// # Decimals
+//
+// Decimals are carried as strings (a `decimal`-tagged string field, or
+// [Value].Decimal). On encode the text must be a finite number in plain
+// notation (an optional '-', digits, and optionally '.' and digits); text
+// such as "NaN", "Infinity", "1e5" or "abc" is an encode error. The value is
+// written in canonical form, so "01.50" is written as "1.5" and "-0" as "0".
+// Strings hold any precision, so decoding never rounds.
+//
+// # Dependencies
+//
+// The package depends only on the standard library and
+// golang.org/x/text/unicode/norm, the Go project's Unicode normalization
+// package, which the spec sanctions for NFC key normalization (§8).
 package snowed
 
 import (

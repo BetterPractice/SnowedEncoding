@@ -723,3 +723,162 @@ fn serde_bytes_match_snowed_value_encode() {
 
     assert_eq!(serde_bytes, value_bytes);
 }
+
+// ── Key normalization (§6.1) ──────────────────────────────────────────────────
+
+const NFC_E_ACUTE: &str = "\u{E9}"; // é, precomposed
+const NFD_E_ACUTE: &str = "e\u{301}"; // e + combining acute
+
+/// Bytes of an Object whose keys are given raw and whose values are Int64.
+fn object_with_raw_keys(entries: &[(&[u8], i64)]) -> Vec<u8> {
+    let mut bytes = vec![0x80u8];
+    for (key, value) in entries {
+        bytes.push(key.len() as u8);
+        bytes.extend_from_slice(key);
+        bytes.push(0x04);
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.push(0x00);
+    bytes
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct NfcField {
+    #[serde(rename = "\u{E9}")]
+    e: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct NfdField {
+    #[serde(rename = "e\u{301}")]
+    e: i64,
+}
+
+#[cfg(feature = "unicode-normalization")]
+#[derive(Serialize, Debug)]
+struct CollidingFields {
+    #[serde(rename = "\u{E9}")]
+    a: i64,
+    #[serde(rename = "e\u{301}")]
+    b: i64,
+}
+
+#[cfg(feature = "unicode-normalization")]
+mod normalization {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn nfd_key_matches_nfc_field() {
+        let bytes = object_with_raw_keys(&[(NFD_E_ACUTE.as_bytes(), 7)]);
+        assert_eq!(from_bytes::<NfcField>(&bytes).unwrap(), NfcField { e: 7 });
+    }
+
+    #[test]
+    fn nfc_key_matches_field_declared_nfd() {
+        let bytes = object_with_raw_keys(&[(NFC_E_ACUTE.as_bytes(), 7)]);
+        assert_eq!(from_bytes::<NfdField>(&bytes).unwrap(), NfdField { e: 7 });
+    }
+
+    #[test]
+    fn field_declared_nfd_encodes_as_nfc() {
+        let bytes = to_bytes(&NfdField { e: 7 }).unwrap();
+        assert_eq!(bytes, object_with_raw_keys(&[(NFC_E_ACUTE.as_bytes(), 7)]));
+    }
+
+    #[test]
+    fn nfd_map_key_decodes_as_nfc() {
+        let bytes = object_with_raw_keys(&[(NFD_E_ACUTE.as_bytes(), 7)]);
+        let map: BTreeMap<String, i64> = from_bytes(&bytes).unwrap();
+        assert_eq!(map, BTreeMap::from([(NFC_E_ACUTE.to_string(), 7)]));
+    }
+
+    #[test]
+    fn decode_nfc_and_nfd_forms_collide() {
+        for order in [[NFC_E_ACUTE, NFD_E_ACUTE], [NFD_E_ACUTE, NFC_E_ACUTE]] {
+            let bytes = object_with_raw_keys(&[(order[0].as_bytes(), 1), (order[1].as_bytes(), 2)]);
+            assert!(from_bytes::<BTreeMap<String, i64>>(&bytes).is_err());
+            assert!(from_bytes::<NfcField>(&bytes).is_err());
+        }
+        // ASCII "K" collides with U+212A KELVIN SIGN.
+        let bytes = object_with_raw_keys(&[(b"K", 1), ("\u{212A}".as_bytes(), 2)]);
+        assert!(from_bytes::<BTreeMap<String, i64>>(&bytes).is_err());
+    }
+
+    #[test]
+    fn decode_raw_identical_duplicates_follow_serde() {
+        // Not a collision: maps keep the last value...
+        let bytes = object_with_raw_keys(&[(NFD_E_ACUTE.as_bytes(), 1), (NFD_E_ACUTE.as_bytes(), 2)]);
+        let map: BTreeMap<String, i64> = from_bytes(&bytes).unwrap();
+        assert_eq!(map, BTreeMap::from([(NFC_E_ACUTE.to_string(), 2)]));
+    }
+
+    #[test]
+    fn encode_nfc_and_nfd_forms_collide() {
+        let err = to_bytes(&CollidingFields { a: 1, b: 2 }).unwrap_err();
+        assert!(err.to_string().contains("collide"), "{err}");
+        let map = BTreeMap::from([(NFC_E_ACUTE.to_string(), 1), (NFD_E_ACUTE.to_string(), 2)]);
+        assert!(to_bytes(&map).is_err());
+        let map = BTreeMap::from([("K".to_string(), 1), ("\u{212A}".to_string(), 2)]);
+        assert!(to_bytes(&map).is_err());
+    }
+
+    #[test]
+    fn encode_key_length_judged_after_normalization() {
+        // 300 bytes as written, 200 in NFC.
+        let map = BTreeMap::from([(NFD_E_ACUTE.repeat(100), 1i64)]);
+        let bytes = to_bytes(&map).unwrap();
+        let back: BTreeMap<String, i64> = from_bytes(&bytes).unwrap();
+        assert_eq!(back, BTreeMap::from([(NFC_E_ACUTE.repeat(100), 1)]));
+        // 255 bytes as written, 510 in NFC.
+        let map = BTreeMap::from([("\u{958}".repeat(85), 1i64)]);
+        assert!(to_bytes(&map).is_err());
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    enum Accent {
+        #[serde(rename = "e\u{301}")]
+        E(i64),
+    }
+
+    #[test]
+    fn enum_variant_keys_are_normalized() {
+        let bytes = to_bytes(&Accent::E(3)).unwrap();
+        assert_eq!(bytes, object_with_raw_keys(&[(NFC_E_ACUTE.as_bytes(), 3)]));
+        assert_eq!(from_bytes::<Accent>(&bytes).unwrap(), Accent::E(3));
+    }
+}
+
+#[cfg(not(feature = "unicode-normalization"))]
+mod without_normalization {
+    use super::*;
+
+    #[test]
+    fn non_ascii_keys_are_errors() {
+        assert!(to_bytes(&NfcField { e: 1 }).is_err());
+        assert!(to_bytes(&NfdField { e: 1 }).is_err());
+        for key in [NFC_E_ACUTE, NFD_E_ACUTE] {
+            let bytes = object_with_raw_keys(&[(key.as_bytes(), 7)]);
+            assert!(from_bytes::<NfcField>(&bytes).is_err());
+            assert!(from_bytes::<std::collections::BTreeMap<String, i64>>(&bytes).is_err());
+        }
+    }
+}
+
+// ── Decimal encoding (§5.9) ───────────────────────────────────────────────────
+
+#[test]
+fn error_encode_non_finite_or_invalid_decimal() {
+    for text in ["NaN", "sNaN", "Infinity", "-Infinity", "inf", "abc", "1e5", ""] {
+        assert!(to_bytes(&SnowedDecimal(text.to_owned())).is_err(), "text {text:?}");
+    }
+}
+
+#[test]
+fn encode_writes_canonical_decimal() {
+    for (text, canonical) in [("1.50", "1.5"), ("-0", "0"), ("007.0", "7"), ("0.010", "0.01")] {
+        let bytes = to_bytes(&SnowedDecimal(text.to_owned())).unwrap();
+        let back: SnowedDecimal = from_bytes(&bytes).unwrap();
+        assert_eq!(back.0, canonical, "text {text:?}");
+    }
+}

@@ -70,7 +70,9 @@ case .string(let s): print(s)
 See [../../spec/platform-limitations.md](../../spec/platform-limitations.md) for the full list. Key points:
 
 - `Date`, `Data`, `Decimal` and `UUID` always use the native Snowed types (DateTime, Binary, Decimal, UUID), including when one is the root value, not their own `Codable` forms.
-- `Decimal` encodes as Snowed Decimal (0x12) via canonical string; scale is not preserved across round-trips.
+- `Decimal` encodes as Snowed Decimal (0x12) via canonical string; scale is not preserved across round-trips. `Decimal.nan` can't be encoded (an `EncodingError`).
+- `Decimal` holds 38 significant digits (exponent −128 to 127). Decoding a value it can't hold exactly, e.g. a 50-digit `BigDecimal` from Kotlin, is a `DecodingError`, never silent rounding. Declare the property as `SnowedDecimal` to accept any value; it keeps the canonical string (`.value`) and converts with `.decimalValue` (`nil` when inexact). `SnowedValue.decimal` holds a `SnowedDecimal`.
+- Object keys are written in Unicode NFC and normalized to NFC when read (spec §6.1). Swift's `String` equality already treats NFC and NFD forms as equal, so two keys that differ only in normalization are an error in both directions, never merged.
 - `Float` values are widened to `Double` on encode.
 
 ## Future work

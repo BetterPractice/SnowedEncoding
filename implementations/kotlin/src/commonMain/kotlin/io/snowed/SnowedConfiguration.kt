@@ -149,7 +149,8 @@ private fun String.toSnakeCase(): String {
 
 /**
  * Per-call cache of the wire keys for each class descriptor: `@SnowedName` if present,
- * otherwise the serial name transformed by the naming strategy.
+ * otherwise the serial name transformed by the naming strategy, then normalized to NFC (§6.1)
+ * so they match normalized keys from the wire.
  */
 @OptIn(ExperimentalSerializationApi::class)
 internal class KeyNames(private val strategy: SnowedNamingStrategy?) {
@@ -157,8 +158,10 @@ internal class KeyNames(private val strategy: SnowedNamingStrategy?) {
 
     fun of(descriptor: SerialDescriptor): Array<String> = cache.getOrPut(descriptor) {
         Array(descriptor.elementsCount) { i ->
-            descriptor.getElementAnnotations(i).filterIsInstance<SnowedName>().firstOrNull()?.name
-                ?: descriptor.getElementName(i).applyNamingStrategy(strategy)
+            normalizeKey(
+                descriptor.getElementAnnotations(i).filterIsInstance<SnowedName>().firstOrNull()?.name
+                    ?: descriptor.getElementName(i).applyNamingStrategy(strategy)
+            )
         }
     }
 }

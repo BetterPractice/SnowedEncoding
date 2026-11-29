@@ -115,11 +115,78 @@ public sealed class SnowedString : SnowedValue
 
 // ── Decimal ──────────────────────────────────────────────────────────────────
 
+/// <summary>
+/// A Decimal value (0x12), held as its canonical string (§5.9): plain notation, no exponent,
+/// no trailing zeros, no leading zeros, negative zero normalised to <c>"0"</c>.
+/// </summary>
+/// <remarks>
+/// The string holds any valid value, including those from platforms with arbitrary precision
+/// (Kotlin <c>BigDecimal</c>, Python <c>Decimal</c>) that <see cref="decimal"/> can't represent.
+/// <see cref="ToDecimal"/> converts to <see cref="decimal"/> and throws rather than round when the
+/// value doesn't fit exactly (§5.9 "Exact values only"). Use this type for a property that must
+/// accept any decimal; a <see cref="decimal"/> property fails to deserialize such values.
+/// </remarks>
 public sealed class SnowedDecimal : SnowedValue
 {
-    public decimal Value { get; }
-    internal SnowedDecimal(decimal value) { Value = value; }
-    public override string ToString() => CanonicalDecimalString(Value);
+    private const System.Globalization.NumberStyles PlainStyles =
+        System.Globalization.NumberStyles.AllowLeadingSign | System.Globalization.NumberStyles.AllowDecimalPoint;
+
+    /// <summary>The canonical decimal string, e.g. <c>"1.5"</c> or <c>"-0.001"</c>.</summary>
+    public string Value { get; }
+
+    internal SnowedDecimal(decimal value) { Value = CanonicalDecimalString(value); }
+
+    // Caller guarantees canonical form.
+    private SnowedDecimal(string canonical) { Value = canonical; }
+
+    public override string ToString() => Value;
+
+    /// <summary>
+    /// Parses plain decimal text (optional <c>-</c>, one or more digits, optionally <c>.</c> and one
+    /// or more digits) into canonical form: <c>"001.50"</c> becomes <c>"1.5"</c>, <c>"-0.0"</c> becomes <c>"0"</c>.
+    /// </summary>
+    /// <exception cref="FormatException">
+    /// <paramref name="text"/> is not plain decimal syntax, including <c>"NaN"</c>, <c>"Infinity"</c>
+    /// and exponent notation: a Decimal is always a finite number (§5.9).
+    /// </exception>
+    public static SnowedDecimal Parse(string text)
+        => TryParse(text, out var result)
+            ? result
+            : throw new FormatException($"Not a plain decimal number: '{Truncate(text)}'");
+
+    /// <summary>Like <see cref="Parse"/>, but returns <c>false</c> instead of throwing.</summary>
+    public static bool TryParse(string? text, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SnowedDecimal? result)
+    {
+        string? canonical = text is null ? null : Canonicalize(text);
+        result = canonical is null ? null : new SnowedDecimal(canonical);
+        return result is not null;
+    }
+
+    /// <summary>Converts to <see cref="decimal"/>.</summary>
+    /// <exception cref="SnowedException">
+    /// The value can't be held exactly by <see cref="decimal"/> (more than 28–29 significant digits,
+    /// more than 28 fractional digits, or magnitude above ±7.9×10²⁸). It is never rounded (§5.9).
+    /// </exception>
+    public decimal ToDecimal()
+        => TryGetDecimal(out decimal d)
+            ? d
+            : throw new SnowedException($"Decimal {Truncate(Value)} can't be represented exactly by System.Decimal; " +
+                                        "use SnowedDecimal to read it (§5.9)");
+
+    /// <summary>
+    /// Converts to <see cref="decimal"/> when the value fits exactly; returns <c>false</c> if it
+    /// would have to be rounded or is out of range.
+    /// </summary>
+    public bool TryGetDecimal(out decimal value)
+    {
+        // decimal.TryParse rounds excess digits silently; a round trip back to the canonical
+        // string detects that. It fails outright on overflow.
+        if (decimal.TryParse(Value, PlainStyles, System.Globalization.CultureInfo.InvariantCulture, out value) &&
+            CanonicalDecimalString(value) == Value)
+            return true;
+        value = default;
+        return false;
+    }
 
     /// <summary>
     /// Converts a decimal to the canonical Snowed string form:
@@ -132,6 +199,41 @@ public sealed class SnowedDecimal : SnowedValue
         // The # specifier suppresses trailing zeros; the leading 0 ensures "0.5" not ".5".
         return value.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture);
     }
+
+    /// <summary>
+    /// Canonical form of plain decimal text (§5.9), or <c>null</c> if <paramref name="s"/> isn't an
+    /// optional <c>-</c>, one or more ASCII digits, and optionally <c>.</c> and one or more digits.
+    /// </summary>
+    internal static string? Canonicalize(string s)
+    {
+        bool negative = s.StartsWith('-');
+        int i = negative ? 1 : 0;
+        int intStart = i;
+        while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+        int intEnd = i;
+        if (intEnd == intStart) return null;
+        int fracStart = intEnd, fracEnd = intEnd;
+        if (i < s.Length)
+        {
+            if (s[i++] != '.') return null;
+            fracStart = i;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+            fracEnd = i;
+            if (fracEnd == fracStart || i != s.Length) return null;
+        }
+
+        while (intStart < intEnd - 1 && s[intStart] == '0') intStart++;      // leading zeros, keep one
+        while (fracEnd > fracStart && s[fracEnd - 1] == '0') fracEnd--;      // trailing zeros
+
+        bool isZero = intEnd - intStart == 1 && s[intStart] == '0' && fracEnd == fracStart;
+        var sb = new StringBuilder(s.Length);
+        if (negative && !isZero) sb.Append('-');                             // -0 → 0
+        sb.Append(s, intStart, intEnd - intStart);
+        if (fracEnd > fracStart) sb.Append('.').Append(s, fracStart, fracEnd - fracStart);
+        return sb.ToString();
+    }
+
+    private static string Truncate(string s) => s.Length <= 40 ? s : s[..40] + "…";
 }
 
 // ── UUID ─────────────────────────────────────────────────────────────────────

@@ -1,8 +1,9 @@
-use alloc::{format, string::String, string::ToString};
+use alloc::{format, string::String, string::ToString, vec::Vec};
 use core::fmt;
 
 use serde::de::{self, DeserializeOwned, IntoDeserializer, Visitor};
 
+use crate::keys::{normalize_key, NormalizeError};
 use crate::serde::{DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
 
 // ── Error ─────────────────────────────────────────────────────────────────────
@@ -29,6 +30,9 @@ impl de::Error for DeError {
 
 /// Decodes Snowed binary bytes into a `Deserialize` value.
 ///
+/// Object keys are normalized to NFC before they're matched against field
+/// names (which are normalized too), and two keys in one object whose bytes
+/// differ but which are equal after normalization are an error (§6.1).
 /// Arrays and Objects nested deeper than [`crate::DEFAULT_MAX_DEPTH`] are
 /// rejected; use [`Deserializer::with_max_depth`] to change the limit.
 pub fn from_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, DeError> {
@@ -113,6 +117,20 @@ impl<'de> Deserializer<'de> {
         self.buf.first().copied().ok_or_else(|| DeError("unexpected EOF".to_string()))
     }
 
+    /// Reads an Object, matching its keys against `fields` (struct field
+    /// names; empty for maps).
+    fn deserialize_object<V: Visitor<'de>>(
+        &mut self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, DeError> {
+        let b = self.take_u8()?;
+        if Deserializer::base_type(b) != 0x80 {
+            return Err(DeError(format!("expected Object, got 0x{:02X}", b)));
+        }
+        self.nested(|de| visitor.visit_map(MapAccess::new(de, fields)))
+    }
+
     /// Compute the base type for a given type byte (forward-compat rule).
     fn base_type(b: u8) -> u8 {
         match b {
@@ -175,7 +193,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 _    => { let bs = self.take_bytes()?; visitor.visit_borrowed_bytes(bs) }
             },
             0x40 => self.nested(|de| visitor.visit_seq(SeqAccess { de, done: false })),
-            0x80 => self.nested(|de| visitor.visit_map(MapAccess { de, done: false })),
+            0x80 => self.nested(|de| visitor.visit_map(MapAccess::new(de, &[]))),
             _    => Err(DeError(format!("unexpected type byte 0x{:02X}", b))),
         }
     }
@@ -335,26 +353,22 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        let b = self.take_u8()?;
-        if Deserializer::base_type(b) != 0x80 {
-            return Err(DeError(format!("expected Object, got 0x{:02X}", b)));
-        }
-        self.nested(|de| visitor.visit_map(MapAccess { de, done: false }))
+        self.deserialize_object(&[], visitor)
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
         self,
         _name: &'static str,
-        _fields: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
-        self.deserialize_map(visitor)
+        self.deserialize_object(fields, visitor)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         _name: &'static str,
-        _variants: &'static [&'static str],
+        variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
         let peeked = self.peek()?;
@@ -364,7 +378,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             visitor.visit_enum(s.into_deserializer())
         } else if Deserializer::base_type(peeked) == 0x80 {
             self.take_u8()?;
-            self.nested(|de| visitor.visit_enum(EnumAccess { de }))
+            self.nested(|de| visitor.visit_enum(EnumAccess { de, variants }))
         } else {
             Err(DeError(format!("expected String or Object for enum, got 0x{:02X}", peeked)))
         }
@@ -459,6 +473,58 @@ impl Drop for SeqAccess<'_, '_> {
 struct MapAccess<'a, 'de> {
     de: &'a mut Deserializer<'de>,
     done: bool,
+    /// Field names the keys are matched against; empty for maps.
+    fields: &'static [&'static str],
+    /// Whether any field name is non-ASCII and so might not be in NFC.
+    fields_need_normalizing: bool,
+    /// Keys read so far, for collision detection (§6.1): raw bytes, and the
+    /// normalized form when normalization changed it.
+    keys: Vec<(&'de [u8], Option<String>)>,
+    /// Whether any key so far was changed by normalization. Until one is,
+    /// distinct raw keys can't collide.
+    any_changed: bool,
+}
+
+impl<'a, 'de> MapAccess<'a, 'de> {
+    fn new(de: &'a mut Deserializer<'de>, fields: &'static [&'static str]) -> Self {
+        let fields_need_normalizing = fields.iter().any(|f| !f.is_ascii());
+        Self { de, done: false, fields, fields_need_normalizing, keys: Vec::new(), any_changed: false }
+    }
+}
+
+/// Reads one Object key: validates UTF-8 and normalizes it to NFC (§6.1).
+/// Returns the raw bytes and the normalized key if normalization changed it.
+fn read_key<'de>(
+    de: &mut Deserializer<'de>,
+    klen: usize,
+) -> Result<(&'de [u8], &'de str, Option<String>), DeError> {
+    let key_bytes = de.take(klen)?;
+    let raw = core::str::from_utf8(key_bytes)
+        .map_err(|_| DeError("object key is not valid UTF-8".to_string()))?;
+    let normalized = normalize_key(raw).map_err(|e| match e {
+        NormalizeError::NonAsciiWithoutNormalization => DeError(format!(
+            "key {:?} is not ASCII and the unicode-normalization feature is disabled",
+            raw
+        )),
+    })?;
+    Ok((key_bytes, raw, normalized))
+}
+
+/// Maps a normalized key to the declared name it matches: a name declared
+/// in a non-NFC form still matches the NFC key (§6.1).
+fn match_name<'k>(key: &'k str, names: &'static [&'static str], need_normalizing: bool) -> &'k str {
+    if need_normalizing && !names.contains(&key) {
+        for name in names {
+            if !name.is_ascii() {
+                if let Ok(Some(n)) = normalize_key(name) {
+                    if n == key {
+                        return name;
+                    }
+                }
+            }
+        }
+    }
+    key
 }
 
 impl<'de, 'a> de::MapAccess<'de> for MapAccess<'a, 'de> {
@@ -476,10 +542,24 @@ impl<'de, 'a> de::MapAccess<'de> for MapAccess<'a, 'de> {
             return Ok(None);
         }
         self.de.take_u8()?; // consume length byte
-        let key_bytes = self.de.take(klen)?;
-        let key_str = core::str::from_utf8(key_bytes)
-            .map_err(|_| DeError("object key is not valid UTF-8".to_string()))?;
-        let k = seed.deserialize(key_str.into_deserializer())?;
+        let (raw_bytes, raw, normalized) = read_key(self.de, klen)?;
+        let changed = normalized.is_some();
+        let key: &str = normalized.as_deref().unwrap_or(raw);
+        if self.any_changed || changed {
+            for (prev_raw, prev_norm) in &self.keys {
+                let prev_key = match prev_norm {
+                    Some(n) => n.as_bytes(),
+                    None => prev_raw,
+                };
+                if prev_key == key.as_bytes() && *prev_raw != raw_bytes {
+                    return Err(DeError(format!("keys collide after NFC normalization: {:?}", key)));
+                }
+            }
+        }
+        let key = match_name(key, self.fields, self.fields_need_normalizing);
+        let k = seed.deserialize(key.into_deserializer())?;
+        self.any_changed |= changed;
+        self.keys.push((raw_bytes, normalized));
         Ok(Some(k))
     }
 
@@ -495,6 +575,7 @@ impl<'de, 'a> de::MapAccess<'de> for MapAccess<'a, 'de> {
 
 struct EnumAccess<'a, 'de> {
     de: &'a mut Deserializer<'de>,
+    variants: &'static [&'static str],
 }
 
 impl<'de, 'a> de::EnumAccess<'de> for EnumAccess<'a, 'de> {
@@ -509,10 +590,11 @@ impl<'de, 'a> de::EnumAccess<'de> for EnumAccess<'a, 'de> {
         if klen == 0 {
             return Err(DeError("empty key in enum object".to_string()));
         }
-        let key_bytes = self.de.take(klen)?;
-        let key_str = core::str::from_utf8(key_bytes)
-            .map_err(|_| DeError("enum variant key is not valid UTF-8".to_string()))?;
-        let v = seed.deserialize(key_str.into_deserializer())?;
+        let (_, raw, normalized) = read_key(self.de, klen)?;
+        let key = normalized.as_deref().unwrap_or(raw);
+        let need_normalizing = self.variants.iter().any(|v| !v.is_ascii());
+        let key = match_name(key, self.variants, need_normalizing);
+        let v = seed.deserialize(key.into_deserializer())?;
         Ok((v, VariantAccess { de: self.de }))
     }
 }

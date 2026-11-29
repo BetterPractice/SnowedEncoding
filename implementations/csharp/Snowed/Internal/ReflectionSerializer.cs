@@ -34,6 +34,7 @@ internal sealed class ReflectionSerializer
         // Built-in types
         return value switch
         {
+            SnowedValue sv     => sv,               // e.g. a SnowedDecimal property, written as-is
             bool b             => SnowedValue.Create(b),
             sbyte n            => SnowedValue.Create((long)n),
             short n            => SnowedValue.Create((long)n),
@@ -124,7 +125,7 @@ internal sealed class ReflectionSerializer
 
         // SnowedValue passthrough
         if (underlying == typeof(SnowedValue) || underlying.IsAssignableTo(typeof(SnowedValue)))
-            return value;
+            return underlying.IsInstanceOfType(value) ? value : throw Mismatch(value, underlying);
 
         return underlying switch
         {
@@ -202,13 +203,14 @@ internal sealed class ReflectionSerializer
         object instance = Activator.CreateInstance(type)
             ?? throw new SnowedException($"Cannot create instance of {type.FullName}: no parameterless constructor");
 
-        // Build a lookup of key → property
+        // Build a lookup of key → property. Keys from the wire are NFC (§6.1), so the property
+        // names are normalized too, so that one declared with a non-NFC name still matches.
         var propByKey = new Dictionary<string, PropertyInfo>(StringComparer.OrdinalIgnoreCase);
         foreach (var prop in GetProperties(type))
         {
             if (prop.GetCustomAttribute<SnowedIgnoreAttribute>() is not null) continue;
             if (prop.GetSetMethod() is null) continue;
-            propByKey[GetKeyName(prop)] = prop;
+            propByKey[KeyNormalization.Normalize(GetKeyName(prop))] = prop;
         }
 
         foreach (var kv in obj.Pairs)
@@ -284,7 +286,7 @@ internal sealed class ReflectionSerializer
 
     private static decimal CoerceToDecimal(SnowedValue v) => v switch
     {
-        SnowedDecimal d => d.Value,
+        SnowedDecimal d => d.ToDecimal(),           // exact or throws, never rounds (§5.9)
         SnowedInt64 i   => (decimal)i.Value,
         SnowedUInt64 u  => (decimal)u.Value,
         _               => throw Mismatch(v, typeof(decimal))

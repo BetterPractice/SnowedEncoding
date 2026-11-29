@@ -6,11 +6,12 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import decimal
-import re
 import struct
 import uuid
 from typing import Annotated, Any, TypeVar, get_args, get_origin, get_type_hints
 
+from ._decimal_text import PLAIN_DECIMAL
+from ._keys import nfc_key
 from ._reader import SnowedReader
 from ._types import (
     SnowedDecodeError,
@@ -23,18 +24,44 @@ from ._types import (
 
 T = TypeVar("T")
 
-# Plain decimal syntax (spec §5.9): optional '-', digits, optional '.' + digits.
-_PLAIN_DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
-
 
 def _decimal_string(data: bytes) -> str:
     try:
         s = data.decode("utf-8")
     except UnicodeDecodeError as e:
         raise SnowedDecodeError(f"Invalid UTF-8 in Decimal value: {e}") from e
-    if not _PLAIN_DECIMAL.fullmatch(s):
+    if not PLAIN_DECIMAL.fullmatch(s):
         raise SnowedDecodeError(f"Invalid Decimal string {s!r}")
     return s
+
+
+# ── Object keys (spec §6.1) ───────────────────────────────────────────────────
+
+def _read_key(reader: SnowedReader) -> tuple[str, bytes] | None:
+    """Read one object key. Returns ``None`` at the object terminator,
+    otherwise the NFC-normalized key and its raw bytes."""
+    key_len = reader.read_byte()
+    if key_len == 0x00:
+        return None
+    key_bytes = reader.read_bytes(key_len)
+    try:
+        key = key_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
+    return nfc_key(key), key_bytes
+
+
+def _check_key(key: str, key_bytes: bytes, raw_by_key: dict[str, bytes]) -> None:
+    """Fail if *key* matches an earlier key of the same object only after
+    normalization. Byte-identical keys are duplicates, handled by the caller
+    (the last value wins)."""
+    previous = raw_by_key.setdefault(key, key_bytes)
+    if previous != key_bytes:
+        raise SnowedDecodeError(
+            f"Object keys {previous!r} and {key_bytes!r} collide after NFC "
+            f"normalization ({key!r})"
+        )
+
 
 # ── Native decode (returns Python built-in types) ─────────────────────────────
 
@@ -108,18 +135,16 @@ def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> An
                 f"Maximum nesting depth {reader.max_depth} exceeded"
             )
         result_dict: dict[str, Any] = {}
+        raw_by_key: dict[str, bytes] = {}
         while True:
-            key_len = reader.read_byte()
-            if key_len == 0x00:
+            entry = _read_key(reader)
+            if entry is None:
                 break
-            key_bytes = reader.read_bytes(key_len)
-            try:
-                key = key_bytes.decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
+            key, key_bytes = entry
             vtype = reader.read_type_byte()
             if vtype == 0xFF:  # sentinel in value position ends the object
                 break
+            _check_key(key, key_bytes, raw_by_key)
             value = _decode_with_type(vtype, reader, depth=depth + 1)
             result_dict[key] = value
         return result_dict
@@ -201,18 +226,16 @@ def _decode_value_with_type(
                 f"Maximum nesting depth {reader.max_depth} exceeded"
             )
         entries: dict[str, SnowedValue] = {}
+        raw_by_key: dict[str, bytes] = {}
         while True:
-            key_len = reader.read_byte()
-            if key_len == 0x00:
+            entry = _read_key(reader)
+            if entry is None:
                 break
-            key_bytes = reader.read_bytes(key_len)
-            try:
-                key = key_bytes.decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
+            key, key_bytes = entry
             vtype = reader.read_type_byte()
             if vtype == 0xFF:
                 break
+            _check_key(key, key_bytes, raw_by_key)
             entries[key] = _decode_value_with_type(vtype, reader, depth=depth + 1)
         return _SVObject(entries)
 
@@ -247,18 +270,16 @@ def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T
 
     # Read all key-value pairs into a raw dict first (handles field reordering)
     raw: dict[str, Any] = {}
+    raw_by_key: dict[str, bytes] = {}
     while True:
-        key_len = reader.read_byte()
-        if key_len == 0x00:
+        entry = _read_key(reader)
+        if entry is None:
             break
-        key_bytes = reader.read_bytes(key_len)
-        try:
-            key = key_bytes.decode("utf-8")
-        except UnicodeDecodeError as e:
-            raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
+        key, key_bytes = entry
         vtype = reader.read_type_byte()
         if vtype == 0xFF:
             break
+        _check_key(key, key_bytes, raw_by_key)
         raw[key] = _decode_with_type(vtype, reader, depth=depth + 1)
 
     # Resolve type hints (including Annotated) to handle uint64 fields
@@ -271,8 +292,11 @@ def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T
     kwargs: dict[str, Any] = {}
 
     for f in fields:
-        if f.name in raw:
-            value = raw[f.name]
+        # Wire keys are NFC; normalize the field name so one declared in
+        # another form (e.g. via dataclasses.make_dataclass) still matches.
+        wire_name = nfc_key(f.name)
+        if wire_name in raw:
+            value = raw[wire_name]
             hint = hints.get(f.name)
             # For Annotated[int, snowed.uint64] fields, unwrap SnowedUInt64 → int
             if _is_uint64_annotated(hint) and isinstance(value, SnowedUInt64):

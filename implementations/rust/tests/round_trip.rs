@@ -611,3 +611,196 @@ fn object_sentinel_in_value_position() {
     let bytes = [0x80u8, 0x01, b'x', 0xFF];
     assert_eq!(decode(&bytes).unwrap(), SnowedValue::Object(BTreeMap::new()));
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// Key normalization (§6.1)
+// ────────────────────────────────────────────────────────────────────────────
+
+const NFC_E_ACUTE: &str = "\u{E9}"; // é, precomposed
+const NFD_E_ACUTE: &str = "e\u{301}"; // e + combining acute
+
+/// Bytes of an Object whose keys are given raw and whose values are all Null.
+fn object_with_raw_keys(keys: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = vec![0x80u8];
+    for key in keys {
+        bytes.push(key.len() as u8);
+        bytes.extend_from_slice(key);
+        bytes.push(0x00);
+    }
+    bytes.push(0x00);
+    bytes
+}
+
+fn object_of(keys: &[&str]) -> SnowedValue {
+    SnowedValue::Object(keys.iter().map(|k| (k.to_string(), SnowedValue::Null)).collect())
+}
+
+#[test]
+fn ascii_keys_unaffected_by_normalization() {
+    let value = object_of(&["a", "b", "Kelvin"]);
+    assert_eq!(round_trip(&value), value);
+}
+
+#[test]
+fn duplicate_raw_identical_keys_keep_last_value() {
+    // Byte-identical duplicates aren't collisions; they follow §5.12.
+    let bytes = [0x80u8, 0x01, b'a', 0x04, 1, 0, 0, 0, 0, 0, 0, 0, 0x01, b'a', 0x04, 2, 0, 0, 0, 0, 0, 0, 0, 0x00];
+    let mut map = BTreeMap::new();
+    map.insert("a".to_string(), SnowedValue::Int64(2));
+    assert_eq!(decode(&bytes).unwrap(), SnowedValue::Object(map));
+}
+
+#[cfg(feature = "unicode-normalization")]
+mod normalization {
+    use super::*;
+
+    #[test]
+    fn nfd_key_decodes_as_nfc() {
+        let bytes = object_with_raw_keys(&[NFD_E_ACUTE.as_bytes()]);
+        assert_eq!(decode(&bytes).unwrap(), object_of(&[NFC_E_ACUTE]));
+    }
+
+    #[test]
+    fn nfd_key_encodes_as_nfc() {
+        let encoded = encode(&object_of(&[NFD_E_ACUTE])).unwrap();
+        assert_eq!(encoded, object_with_raw_keys(&[NFC_E_ACUTE.as_bytes()]));
+    }
+
+    #[test]
+    fn nfc_non_ascii_key_round_trips_unchanged() {
+        let value = object_of(&[NFC_E_ACUTE, "日本"]);
+        assert_eq!(round_trip(&value), value);
+    }
+
+    #[test]
+    fn decode_nfc_and_nfd_forms_collide() {
+        for keys in [
+            [NFC_E_ACUTE.as_bytes(), NFD_E_ACUTE.as_bytes()],
+            [NFD_E_ACUTE.as_bytes(), NFC_E_ACUTE.as_bytes()],
+        ] {
+            assert_eq!(
+                decode(&object_with_raw_keys(&keys)),
+                Err(DecodeError::KeyCollision(NFC_E_ACUTE.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn decode_raw_identical_nfd_duplicates_are_not_collisions() {
+        let bytes = object_with_raw_keys(&[NFD_E_ACUTE.as_bytes(), NFD_E_ACUTE.as_bytes()]);
+        assert_eq!(decode(&bytes).unwrap(), object_of(&[NFC_E_ACUTE]));
+    }
+
+    #[test]
+    fn decode_ascii_key_collides_with_kelvin_sign() {
+        // U+212A KELVIN SIGN normalizes to ASCII "K".
+        let bytes = object_with_raw_keys(&[b"K", "\u{212A}".as_bytes()]);
+        assert_eq!(decode(&bytes), Err(DecodeError::KeyCollision("K".to_string())));
+    }
+
+    #[test]
+    fn encode_nfc_and_nfd_forms_collide() {
+        assert_eq!(
+            encode(&object_of(&[NFC_E_ACUTE, NFD_E_ACUTE])),
+            Err(EncodeError::KeyCollision(NFC_E_ACUTE.to_string()))
+        );
+        assert_eq!(
+            encode(&object_of(&["K", "\u{212A}"])),
+            Err(EncodeError::KeyCollision("K".to_string()))
+        );
+    }
+
+    #[test]
+    fn encode_key_length_judged_after_normalization() {
+        // 100 × (e + U+0301) is 300 bytes as written but 200 bytes in NFC.
+        let shrinks = NFD_E_ACUTE.repeat(100);
+        assert_eq!(shrinks.len(), 300);
+        let encoded = encode(&object_of(&[&shrinks])).unwrap();
+        assert_eq!(decode(&encoded).unwrap(), object_of(&[&NFC_E_ACUTE.repeat(100)]));
+
+        // U+0958 is excluded from composition: NFC is U+0915 U+093C, so
+        // 85 of them grow from 255 bytes to 510.
+        let grows = "\u{958}".repeat(85);
+        assert_eq!(grows.len(), 255);
+        assert_eq!(encode(&object_of(&[&grows])), Err(EncodeError::KeyTooLong(510)));
+    }
+
+    #[test]
+    fn encode_writes_normalized_keys_in_sorted_order() {
+        // "f" sorts before "é" either way, but NFD "e\u{301}" sorts before "f"
+        // as written; output is sorted by the normalized key.
+        let encoded = encode(&object_of(&[NFD_E_ACUTE, "f"])).unwrap();
+        assert_eq!(encoded, object_with_raw_keys(&[b"f", NFC_E_ACUTE.as_bytes()]));
+    }
+
+    #[test]
+    fn decode_key_that_grows_past_255_bytes() {
+        // A 255-byte key on the wire is valid; its NFC form is exposed even
+        // though it's 510 bytes, and re-encoding it fails on the NFC length.
+        let raw = "\u{958}".repeat(85);
+        let decoded = decode(&object_with_raw_keys(&[raw.as_bytes()])).unwrap();
+        let SnowedValue::Object(map) = &decoded else { panic!("not an object") };
+        assert_eq!(map.keys().next().unwrap().len(), 510);
+        assert_eq!(encode(&decoded), Err(EncodeError::KeyTooLong(510)));
+    }
+}
+
+#[cfg(not(feature = "unicode-normalization"))]
+mod without_normalization {
+    use super::*;
+
+    #[test]
+    fn non_ascii_key_is_a_decode_error() {
+        for key in [NFC_E_ACUTE, NFD_E_ACUTE] {
+            assert_eq!(
+                decode(&object_with_raw_keys(&[key.as_bytes()])),
+                Err(DecodeError::NonAsciiKeyWithoutNormalization)
+            );
+        }
+    }
+
+    #[test]
+    fn non_ascii_key_is_an_encode_error() {
+        for key in [NFC_E_ACUTE, NFD_E_ACUTE] {
+            assert_eq!(encode(&object_of(&[key])), Err(EncodeError::NonAsciiKeyWithoutNormalization));
+        }
+    }
+
+    #[test]
+    fn non_ascii_string_values_are_fine() {
+        let value = SnowedValue::String(NFD_E_ACUTE.to_string());
+        assert_eq!(round_trip(&value), value);
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Decimal encoding (§5.9)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn error_encode_non_finite_or_invalid_decimal() {
+    for text in ["NaN", "nan", "sNaN", "Infinity", "-Infinity", "inf", "abc", "1e5", "", "-", ".5", "1.", "+1", " 1"] {
+        assert_eq!(
+            encode(&SnowedValue::Decimal(text.to_string())),
+            Err(EncodeError::InvalidDecimal(text.to_string())),
+            "text {text:?}"
+        );
+    }
+}
+
+#[test]
+fn encode_writes_canonical_decimal() {
+    for (text, canonical) in [
+        ("1.50", "1.5"),
+        ("1.000", "1"),
+        ("007", "7"),
+        ("-0", "0"),
+        ("-0.000", "0"),
+        ("00.010", "0.01"),
+        ("-3.14159", "-3.14159"),
+        ("123456789012345678901234567890123456789012345678901", "123456789012345678901234567890123456789012345678901"),
+    ] {
+        let bytes = encode(&SnowedValue::Decimal(text.to_string())).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), SnowedValue::Decimal(canonical.to_string()), "text {text:?}");
+    }
+}

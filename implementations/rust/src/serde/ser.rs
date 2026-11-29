@@ -3,6 +3,7 @@ use core::fmt;
 
 use serde::ser::{self, Serialize};
 
+use crate::keys::{canonical_decimal, normalize_key, NormalizeError};
 use crate::serde::{DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
 
 // ── Error ─────────────────────────────────────────────────────────────────────
@@ -29,8 +30,12 @@ impl ser::Error for SerError {
 
 /// Encodes a `Serialize` value into Snowed binary bytes.
 ///
-/// Arrays and Objects nested deeper than [`crate::DEFAULT_MAX_DEPTH`] are an
-/// error (§7.2), so the output is always accepted by
+/// Object keys (struct field names, map keys and enum variant keys) are
+/// normalized to NFC, and two keys in one object that are equal after
+/// normalization are an error (§6.1). Decimal text written through
+/// [`DECIMAL_TOKEN`] must be a finite decimal in plain notation and is
+/// written in canonical form (§5.9). Arrays and Objects nested deeper than
+/// [`crate::DEFAULT_MAX_DEPTH`] are an error (§7.2), so the output is always accepted by
 /// [`from_bytes`](crate::serde::from_bytes); use [`Serializer::with_max_depth`]
 /// to change the limit.
 pub fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
@@ -46,6 +51,20 @@ pub struct Serializer {
     out: Vec<u8>,
     depth: usize,
     max_depth: usize,
+    /// One entry per open Object, innermost last, recording its keys for
+    /// collision detection (§6.1).
+    objects: Vec<ObjectKeys>,
+}
+
+/// The keys written so far in one Object.
+#[derive(Default)]
+struct ObjectKeys {
+    /// Each key's normalized bytes as `(start, len)` in `out`, and its raw
+    /// text when normalization changed it (otherwise raw == normalized).
+    keys: Vec<(usize, usize, Option<String>)>,
+    /// Whether any key so far was changed by normalization. Until one is,
+    /// all keys are already NFC and distinct raw keys can't collide.
+    any_changed: bool,
 }
 
 impl Default for Serializer {
@@ -60,7 +79,7 @@ impl Serializer {
     /// Creates a serializer that rejects Arrays and Objects nested deeper
     /// than `max_depth` (the root container is depth 1; §7.2).
     pub fn with_max_depth(max_depth: usize) -> Self {
-        Self { out: Vec::new(), depth: 0, max_depth }
+        Self { out: Vec::new(), depth: 0, max_depth, objects: Vec::new() }
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
@@ -77,6 +96,9 @@ impl Serializer {
         }
         self.depth += 1;
         self.push(type_byte);
+        if type_byte == 0x80 {
+            self.objects.push(ObjectKeys::default());
+        }
         Ok(())
     }
 
@@ -84,6 +106,9 @@ impl Serializer {
     fn close(&mut self, terminator: u8) {
         self.depth -= 1;
         self.push(terminator);
+        if terminator == 0x00 {
+            self.objects.pop();
+        }
     }
 
     fn push_le64(&mut self, v: u64) { self.out.extend_from_slice(&v.to_le_bytes()); }
@@ -93,8 +118,18 @@ impl Serializer {
         self.out.extend_from_slice(bytes);
     }
 
+    /// Writes an Object key: normalized to NFC, then checked for length
+    /// (1–255 bytes) and for colliding with an earlier key in the same
+    /// Object (§6.1).
     fn write_key(&mut self, key: &str) -> Result<(), SerError> {
-        let kb = key.as_bytes();
+        let normalized = normalize_key(key).map_err(|e| match e {
+            NormalizeError::NonAsciiWithoutNormalization => SerError(format!(
+                "key {:?} is not ASCII and the unicode-normalization feature is disabled",
+                key
+            )),
+        })?;
+        let changed = normalized.is_some();
+        let kb = normalized.as_deref().unwrap_or(key).as_bytes();
         if kb.is_empty() {
             // A 0x00 length byte is the object terminator (§6).
             return Err(SerError("object key must not be empty".to_string()));
@@ -102,8 +137,31 @@ impl Serializer {
         if kb.len() > 255 {
             return Err(SerError(format!("key {:?} exceeds 255 bytes", key)));
         }
-        self.push(kb.len() as u8);
+        if let Some(frame) = self.objects.last() {
+            if frame.any_changed || changed {
+                for (start, len, raw) in &frame.keys {
+                    let prev_norm = &self.out[*start..*start + *len];
+                    if prev_norm == kb {
+                        let prev_raw = raw.as_deref().map_or(prev_norm, str::as_bytes);
+                        if prev_raw != key.as_bytes() {
+                            return Err(SerError(format!(
+                                "keys collide after NFC normalization: {:?}",
+                                core::str::from_utf8(kb).unwrap_or_default()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let len = kb.len();
+        self.push(len as u8);
+        let start = self.out.len();
         self.out.extend_from_slice(kb);
+        let raw = if changed { Some(key.to_string()) } else { None };
+        if let Some(frame) = self.objects.last_mut() {
+            frame.any_changed |= changed;
+            frame.keys.push((start, len, raw));
+        }
         Ok(())
     }
 }
@@ -232,8 +290,13 @@ impl<'a> ser::Serializer for &'a mut Serializer {
                 let buf = serialize_to_buf(value)?;
                 // Expected: 0x11 <8-byte-len> <utf8>
                 if buf.len() >= 9 && buf[0] == 0x11 {
+                    let text = core::str::from_utf8(&buf[9..])
+                        .map_err(|_| SerError("DECIMAL_TOKEN: text is not valid UTF-8".to_string()))?;
+                    // Only finite decimals in plain notation (§5.9).
+                    let canonical = canonical_decimal(text)
+                        .ok_or_else(|| SerError(format!("invalid decimal {:?}", text)))?;
                     self.push(0x12);
-                    self.out.extend_from_slice(&buf[1..]);
+                    self.write_binary_payload(canonical.as_bytes());
                     return Ok(());
                 }
                 Err(SerError("DECIMAL_TOKEN: inner value must serialize as &str".to_string()))
@@ -418,12 +481,8 @@ impl ser::SerializeMap for MapState<'_> {
         if buf.len() >= 9 && buf[0] == 0x11 {
             let s = core::str::from_utf8(&buf[9..])
                 .map_err(|_| SerError("map key not valid UTF-8".to_string()))?;
-            if s.is_empty() {
-                return Err(SerError("map key must not be empty".to_string()));
-            }
-            if s.len() > 255 {
-                return Err(SerError(format!("map key exceeds 255 bytes: {:?}", s)));
-            }
+            // Normalization, length and collision checks happen in
+            // `write_key`, on the normalized key (§6.1).
             self.pending_key = Some(s.to_string());
             Ok(())
         } else {

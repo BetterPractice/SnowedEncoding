@@ -180,6 +180,9 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 		}
 		defer func() { r.depth-- }()
 		m := make(map[string]Value)
+		// rawKeys maps each NFC key to the raw key bytes it was read as, so
+		// keys that differ only in normalization are caught (§6.1).
+		var rawKeys map[string]string
 		for {
 			keyLen, err := r.readByte()
 			if err != nil {
@@ -195,7 +198,22 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			if !isValidUTF8(keyBytes) {
 				return Value{}, &unmarshalError{"object key contains invalid UTF-8"}
 			}
-			key := string(keyBytes)
+			raw := string(keyBytes)
+			key := normalizeKey(raw)
+			if key != raw || rawKeys != nil {
+				if rawKeys == nil {
+					// First non-NFC key: backfill the keys seen so far,
+					// which were all already NFC.
+					rawKeys = make(map[string]string, len(m)+1)
+					for k := range m {
+						rawKeys[k] = k
+					}
+				}
+				if prev, ok := rawKeys[key]; ok && prev != raw {
+					return Value{}, &unmarshalError{fmt.Sprintf("object keys %q and %q are equal after NFC normalization", prev, raw)}
+				}
+				rawKeys[key] = raw
+			}
 			vt, err := r.readByte()
 			if err != nil {
 				return Value{}, err
@@ -429,7 +447,7 @@ func assignObject(m map[string]Value, dst reflect.Value) error {
 		if tag.skip {
 			continue
 		}
-		fieldMap[tag.name] = i
+		fieldMap[normalizeKey(tag.name)] = i
 	}
 
 	for key, val := range m {

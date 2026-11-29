@@ -1,5 +1,6 @@
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
+use crate::keys::{canonical_decimal, normalize_key, NormalizeError};
 use crate::{SnowedValue, DEFAULT_MAX_DEPTH};
 
 /// Errors that can occur while encoding a [`SnowedValue`].
@@ -8,17 +9,30 @@ pub enum EncodeError {
     /// An Object key was empty. Its length byte (0x00) would terminate the
     /// object (§6).
     EmptyKey,
-    /// An Object key exceeded 255 UTF-8 bytes; holds the key's length.
+    /// An Object key exceeded 255 UTF-8 bytes after NFC normalization;
+    /// holds the normalized key's length.
     KeyTooLong(usize),
+    /// Two different keys in one Object are equal after NFC normalization
+    /// (§6.1); holds the normalized key.
+    KeyCollision(String),
+    /// A key isn't pure ASCII and the crate was built without the
+    /// `unicode-normalization` feature, so it can't be normalized (§6.1).
+    NonAsciiKeyWithoutNormalization,
+    /// A Decimal's text is not a finite decimal in plain notation (§5.9),
+    /// for example `"NaN"`, `"inf"` or `"1e5"`; holds the text.
+    InvalidDecimal(String),
     /// Arrays and Objects were nested more deeply than the maximum depth (§7.2).
     DepthLimitExceeded,
 }
 
 /// Encodes a [`SnowedValue`] into Snowed binary format.
 ///
-/// Returns the encoded bytes. Object keys are written in lexicographic order
-/// for deterministic output. Fails if an Object key is empty or longer than
-/// 255 UTF-8 bytes (§6), or with [`EncodeError::DepthLimitExceeded`] if
+/// Returns the encoded bytes. Object keys are normalized to NFC (§6.1) and
+/// written in lexicographic order of the normalized key for deterministic
+/// output. Decimal text is validated and written in canonical form (§5.9).
+/// Fails if an Object key is empty or longer than 255 UTF-8 bytes after
+/// normalization (§6), if two keys collide after normalization, if a Decimal
+/// isn't a finite decimal in plain notation, or with [`EncodeError::DepthLimitExceeded`] if
 /// containers are nested deeper than [`DEFAULT_MAX_DEPTH`] (§7.2), so the
 /// output is always accepted by [`crate::decode`].
 pub fn encode(value: &SnowedValue) -> Result<Vec<u8>, EncodeError> {
@@ -86,7 +100,8 @@ fn append_value(value: &SnowedValue, out: &mut Vec<u8>, remaining: usize) -> Res
         }
 
         SnowedValue::Decimal(s) => {
-            let utf8 = s.as_bytes();
+            let canonical = canonical_decimal(s).ok_or_else(|| EncodeError::InvalidDecimal(s.clone()))?;
+            let utf8 = canonical.as_bytes();
             out.push(0x12);
             append_le64(utf8.len() as u64, out);
             out.extend_from_slice(utf8);
@@ -110,21 +125,62 @@ fn append_value(value: &SnowedValue, out: &mut Vec<u8>, remaining: usize) -> Res
         SnowedValue::Object(map) => {
             let remaining = remaining.checked_sub(1).ok_or(EncodeError::DepthLimitExceeded)?;
             out.push(0x80);
-            // BTreeMap iterates in key-sorted order, giving deterministic output.
-            for (key, val) in map {
-                let key_bytes = key.as_bytes();
-                // Keys are 1–255 UTF-8 bytes (§6); 0x00 would end the object.
-                let len = match key_bytes.len() {
-                    0 => return Err(EncodeError::EmptyKey),
-                    n @ 1..=255 => n as u8,
-                    n => return Err(EncodeError::KeyTooLong(n)),
-                };
-                out.push(len);
-                out.extend_from_slice(key_bytes);
-                append_value(val, out, remaining)?;
+            // Fast path: when every key is already NFC (always true for
+            // ASCII keys), the keys are distinct as written and BTreeMap
+            // iteration gives sorted, deterministic output.
+            let mut any_changed = false;
+            for key in map.keys() {
+                if normalize_key(key).map_err(EncodeError::from)?.is_some() {
+                    any_changed = true;
+                    break;
+                }
+            }
+            if !any_changed {
+                for (key, val) in map {
+                    append_key(key, out)?;
+                    append_value(val, out, remaining)?;
+                }
+            } else {
+                // Re-key by the normalized form, failing on collisions (§6.1).
+                let mut normalized: BTreeMap<String, &SnowedValue> = BTreeMap::new();
+                for (key, val) in map {
+                    let nfc = normalize_key(key)
+                        .map_err(EncodeError::from)?
+                        .unwrap_or_else(|| key.clone());
+                    if normalized.contains_key(&nfc) {
+                        return Err(EncodeError::KeyCollision(nfc));
+                    }
+                    normalized.insert(nfc, val);
+                }
+                for (key, val) in normalized {
+                    append_key(&key, out)?;
+                    append_value(val, out, remaining)?;
+                }
             }
             out.push(0x00); // zero-length key terminates object
         }
     }
     Ok(())
+}
+
+/// Writes an already-normalized key with its length byte.
+fn append_key(key: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    let key_bytes = key.as_bytes();
+    // Keys are 1–255 UTF-8 bytes (§6); 0x00 would end the object.
+    let len = match key_bytes.len() {
+        0 => return Err(EncodeError::EmptyKey),
+        n @ 1..=255 => n as u8,
+        n => return Err(EncodeError::KeyTooLong(n)),
+    };
+    out.push(len);
+    out.extend_from_slice(key_bytes);
+    Ok(())
+}
+
+impl From<NormalizeError> for EncodeError {
+    fn from(e: NormalizeError) -> Self {
+        match e {
+            NormalizeError::NonAsciiWithoutNormalization => EncodeError::NonAsciiKeyWithoutNormalization,
+        }
+    }
 }

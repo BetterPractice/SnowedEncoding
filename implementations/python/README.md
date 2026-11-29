@@ -57,10 +57,10 @@ Streaming equivalents that write to / read from any file-like object (`io.IOBase
 | `datetime.datetime` | DateTime (0x09) | Must be timezone-aware; encoded as UTC ms since epoch |
 | `bytes` / `bytearray` | Binary (0x10) | |
 | `str` | String (0x11) | |
-| `decimal.Decimal` | Decimal (0x12) | Canonicalised per §5.9 |
+| `decimal.Decimal` | Decimal (0x12) | Canonicalised per §5.9, exactly at any precision; NaN, sNaN and ±Infinity raise `SnowedEncodeError` |
 | `uuid.UUID` | UUID (0x13) | `uuid.UUID.bytes` is RFC 4122 order; no swap needed |
 | `list` / `tuple` | Array (0x40) | |
-| `dict` | Object (0x80) | Keys must be `str` |
+| `dict` | Object (0x80) | Keys must be `str`; normalized to NFC (see [Object keys](#object-keys)) |
 | `@dataclass` | Object (0x80) | Fields encoded by name; see field annotations below |
 | `SnowedValue` | (dispatch) | Type-preserving value; written according to its subtype |
 
@@ -109,7 +109,7 @@ class Counter:
 
 ## Dataclasses
 
-`@dataclass` instances encode as Snowed Objects. Field names are used as keys verbatim. Decode back into a dataclass with `snowed.loads_dataclass(data, MyClass)`.
+`@dataclass` instances encode as Snowed Objects. Field names are used as keys (normalized to NFC, like every key). Decode back into a dataclass with `snowed.loads_dataclass(data, MyClass)`.
 
 ```python
 from dataclasses import dataclass, field
@@ -131,6 +131,15 @@ Fields are encoded in declaration order. Fields with default values are only enc
 
 ---
 
+## Object keys
+
+Keys are normalized to Unicode NFC (spec §6.1) with `unicodedata.normalize("NFC", ...)`; pure-ASCII keys skip the normalizer.
+
+- **Encoding** writes the NFC form of every key (`dict`, dataclass field, `SnowedValue.Object`). The 1–255 byte limit applies to the normalized UTF-8 bytes, which can be shorter or longer than the original. Two keys in one object that are equal after NFC (for example `"é"` and `"e\u0301"`) raise `SnowedEncodeError`.
+- **Decoding** returns NFC keys, and `loads_dataclass` matches them against NFC field names, so a key written as `"e\u0301"` reaches a field named `é`. Two keys in one object whose bytes differ but which are equal after NFC raise `SnowedDecodeError`. Byte-identical duplicate keys are not a collision: the last value wins.
+
+---
+
 ## Special Types
 
 ### `SnowedDecimal`
@@ -140,6 +149,10 @@ A thin wrapper over `str` for when you want to encode a decimal string directly 
 ```python
 snowed.dumps(SnowedDecimal("3.14159"))
 ```
+
+The text must be plain decimal notation (optional `-`, digits, optional `.` and digits). It is written in canonical form (`"001.50"` → `"1.5"`, `"-0"` → `"0"`); anything else, such as `"NaN"`, `"1e5"` or `"abc"`, raises `SnowedEncodeError`. The same applies to `SnowedValue.Decimal`.
+
+Decoded decimals are exact. `loads` builds `decimal.Decimal` from the wire string, which never rounds to the context precision, so a 50-digit value from another platform reads back unchanged.
 
 ### `SnowedUUID`
 

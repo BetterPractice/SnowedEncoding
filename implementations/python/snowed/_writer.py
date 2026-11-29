@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import struct
 
+from ._decimal_text import canonical_decimal_text
+from ._keys import nfc_key
 from ._types import (
     SnowedEncodeError,
     SnowedValue,
@@ -79,7 +81,18 @@ class SnowedWriter:
         self._buf += encoded
 
     def write_decimal(self, value: str) -> None:
-        encoded = value.encode("utf-8")
+        """Write a Decimal from its text, validated and canonicalised (§5.9).
+
+        Raises :exc:`SnowedEncodeError` if *value* isn't plain decimal
+        notation (for example ``"NaN"``, ``"1e5"`` or ``"abc"``).
+        """
+        canonical = canonical_decimal_text(value)
+        if canonical is None:
+            raise SnowedEncodeError(
+                f"Invalid Decimal string {value!r}: expected plain decimal "
+                "notation (optional '-', digits, optional '.' and digits)"
+            )
+        encoded = canonical.encode("utf-8")
         self._buf.append(0x12)
         self._buf += struct.pack("<Q", len(encoded))
         self._buf += encoded
@@ -105,15 +118,29 @@ class SnowedWriter:
     def write_object_end(self) -> None:
         self._buf.append(0x00)  # zero-length key terminates the object
 
-    def write_key(self, key: str) -> None:
-        encoded = key.encode("utf-8")
+    def write_key(self, key: str, seen: set[str] | None = None) -> None:
+        """Write an object key, normalized to NFC (spec §6.1).
+
+        The 1–255 byte limit applies to the normalized bytes. Pass the same
+        *seen* set for every key of one object to reject keys that are equal
+        after normalization.
+        """
+        normalized = nfc_key(key)
+        if seen is not None:
+            if normalized in seen:
+                raise SnowedEncodeError(
+                    f"Object key {key!r} collides with another key in the same "
+                    f"object after NFC normalization ({normalized!r})"
+                )
+            seen.add(normalized)
+        encoded = normalized.encode("utf-8")
         if not encoded:
             # A zero length byte is the object terminator (spec §6).
             raise SnowedEncodeError("Object key must not be empty")
         if len(encoded) > 255:
             raise SnowedEncodeError(
                 f"Object key {key!r} exceeds the 255-byte UTF-8 limit "
-                f"({len(encoded)} bytes)"
+                f"({len(encoded)} bytes after NFC normalization)"
             )
         self._buf.append(len(encoded))
         self._buf += encoded
@@ -155,8 +182,9 @@ class SnowedWriter:
         elif isinstance(value, _SVObject):
             _check_depth(depth, max_depth)
             self.write_object_begin()
+            seen: set[str] = set()
             for k, v in value.entries.items():
-                self.write_key(k)
+                self.write_key(k, seen)
                 self.write_value(v, depth=depth + 1, max_depth=max_depth)
             self.write_object_end()
         else:

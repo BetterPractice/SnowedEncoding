@@ -45,7 +45,7 @@ public static class SnowedSerializer
     public static T? Deserialize<T>(byte[] bytes, SnowedSerializerOptions? options = null)
     {
         var opts = options ?? SnowedSerializerOptions.Default;
-        var snowedValue = new SnowedReader(bytes, opts.MaxDepth).ReadRoot();
+        var snowedValue = new SnowedReader(bytes, opts.MaxDepth, opts.DuplicateKeyHandling).ReadRoot();
         return (T?)new ReflectionSerializer(opts).Deserialize(snowedValue, typeof(T));
     }
 
@@ -72,7 +72,7 @@ public static class SnowedSerializer
     public static SnowedValue DeserializeValue(byte[] bytes, SnowedSerializerOptions? options = null)
     {
         var opts = options ?? SnowedSerializerOptions.Default;
-        return new SnowedReader(bytes, opts.MaxDepth).ReadRoot();
+        return new SnowedReader(bytes, opts.MaxDepth, opts.DuplicateKeyHandling).ReadRoot();
     }
 
     /// <summary>Parses a Snowed stream into a <see cref="SnowedValue"/> asynchronously.</summary>

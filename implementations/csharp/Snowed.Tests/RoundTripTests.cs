@@ -120,7 +120,8 @@ public class RoundTripTests
         // 1.00 and 1.0 and 1 all encode to "1"
         var bytes = SnowedSerializer.Encode(SnowedValue.Create(1.00m));
         var rt = (SnowedDecimal)SnowedSerializer.DeserializeValue(bytes);
-        Assert.Equal(1m, rt.Value);
+        Assert.Equal("1", rt.Value);
+        Assert.Equal(1m, rt.ToDecimal());
     }
 
     // ── UUID ─────────────────────────────────────────────────────────────
@@ -271,7 +272,8 @@ public class RoundTripTests
     public void Decimal_NonCanonical_Accepted()
     {
         var value = Assert.IsType<SnowedDecimal>(SnowedSerializer.DeserializeValue(DecimalBytes("1.50")));
-        Assert.Equal(1.5m, value.Value);
+        Assert.Equal("1.5", value.Value);
+        Assert.Equal(1.5m, value.ToDecimal());
     }
 
     private static byte[] DecimalBytes(string payload)

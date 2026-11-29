@@ -85,9 +85,10 @@ internal sealed class SnowedWriter
         _stream.Write(utf8);
     }
 
-    internal void WriteDecimal(decimal v)
+    /// <param name="canonical">A canonical decimal string; <see cref="SnowedDecimal"/> only holds those.</param>
+    internal void WriteDecimal(string canonical)
     {
-        byte[] utf8 = Encoding.UTF8.GetBytes(SnowedDecimal.CanonicalDecimalString(v));
+        byte[] utf8 = Encoding.UTF8.GetBytes(canonical);
         _stream.WriteByte(0x12);
         WriteLE64((ulong)utf8.Length);
         _stream.Write(utf8);
@@ -115,8 +116,26 @@ internal sealed class SnowedWriter
     {
         EnterDepth();
         _stream.WriteByte(0x80);
+        // Keys are written in NFC (§6.1). Raw keys are distinct (it's a dictionary), so a
+        // collision needs a key that NFC changes: its NFC form is another raw key, or another
+        // changed key's NFC form. All-ASCII objects skip the check entirely.
+        var entries = new List<KeyValuePair<string, SnowedValue>>(obj.Count);
+        Dictionary<string, string>? changedByNfc = null;
+        foreach (var kv in obj.Pairs)
+        {
+            string nfc = KeyNormalization.Normalize(kv.Key);
+            if (nfc != kv.Key)
+            {
+                changedByNfc ??= new Dictionary<string, string>();
+                if (obj.ContainsKey(nfc)) throw KeyNormalization.Collision(nfc, kv.Key, nfc);
+                if (!changedByNfc.TryAdd(nfc, kv.Key))
+                    throw KeyNormalization.Collision(changedByNfc[nfc], kv.Key, nfc);
+            }
+            entries.Add(new(nfc, kv.Value));
+        }
         // Sort keys for deterministic output
-        foreach (var kv in obj.Pairs.OrderBy(p => p.Key, StringComparer.Ordinal))
+        entries.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+        foreach (var kv in entries)
         {
             WriteObjectKey(kv.Key);
             Write(kv.Value);
@@ -137,6 +156,7 @@ internal sealed class SnowedWriter
 
     // ── Helpers ───────────────────────────────────────────────────────────
 
+    /// <param name="key">An object key already in NFC; the byte limits apply to this form (§6.1).</param>
     private void WriteObjectKey(string key)
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(key);

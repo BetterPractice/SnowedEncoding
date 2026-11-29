@@ -272,7 +272,13 @@ fn run_case(case: &Json) -> Result<(), String> {
         .ok_or("case has neither \"decoded\" nor \"error\": true")?;
     let canonical = case.get("canonical").and_then(Json::as_bool).unwrap_or(true);
 
-    // 1. Decode and compare.
+    // 1. Decode and compare. Without the `unicode-normalization` feature a
+    //    non-ASCII key can't be normalized, so it must be a decode error
+    //    rather than a silent mismatch (§6.1).
+    #[cfg(not(feature = "unicode-normalization"))]
+    if let Err(snowed::DecodeError::NonAsciiKeyWithoutNormalization) = decode(&bytes) {
+        return Ok(());
+    }
     let value = decode(&bytes).map_err(|e| format!("decode failed: {e:?}"))?;
     check(expected, &value, "decoded")?;
 

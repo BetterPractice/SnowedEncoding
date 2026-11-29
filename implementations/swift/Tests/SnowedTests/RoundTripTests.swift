@@ -121,24 +121,24 @@ struct RoundTripTests {
     }
 
     @Test func decimalInteger() throws {
-        #expect(try roundTrip(.decimal(Decimal(42))) == .decimal(Decimal(42)))
+        #expect(try roundTrip(.decimal(SnowedDecimal(Decimal(42))!)) == .decimal(SnowedDecimal("42")!))
     }
 
     @Test func decimalFractional() throws {
-        let d = Decimal(string: "3.14159")!
+        let d = SnowedDecimal("3.14159")!
         #expect(try roundTrip(.decimal(d)) == .decimal(d))
     }
 
     @Test func decimalNegative() throws {
-        let d = Decimal(string: "-99.99")!
+        let d = SnowedDecimal("-99.99")!
         #expect(try roundTrip(.decimal(d)) == .decimal(d))
     }
 
     @Test func decimalScaleNotPreserved() throws {
         // 1.00 and 1.0 and 1 all canonicalize to "1"
-        let rt = try roundTrip(.decimal(Decimal(string: "1.00")!))
-        #expect(rt == .decimal(Decimal(1)))
-        #expect(rt == .decimal(Decimal(string: "1.0")!))
+        let rt = try roundTrip(.decimal(SnowedDecimal("1.00")!))
+        #expect(rt == .decimal(SnowedDecimal(Decimal(1))!))
+        #expect(rt == .decimal(SnowedDecimal("1.0")!))
     }
 
     @Test func uuidRoundTrip() throws {
@@ -275,7 +275,7 @@ struct RoundTripTests {
         var bytes: [UInt8] = [0x12]
         bytes += withUnsafeBytes(of: UInt64(4).littleEndian) { Array($0) }
         bytes += Array("1.50".utf8)
-        #expect(try decoder.decode(from: Data(bytes)) == .decimal(Decimal(string: "1.5")!))
+        #expect(try decoder.decode(from: Data(bytes)) == .decimal(SnowedDecimal("1.5")!))
     }
 
     private func nestedArrays(_ depth: Int, innermost: [UInt8] = []) -> Data {

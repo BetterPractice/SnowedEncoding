@@ -137,9 +137,7 @@ private struct _SnowedParser {
             return .string(s)
         case 0x12:
             let data = try readLengthPrefixed()
-            guard let s = String(data: data, encoding: .utf8),
-                  isPlainDecimal(s),
-                  let d = Decimal(string: s) else {
+            guard let s = String(data: data, encoding: .utf8), let d = SnowedDecimal(s) else {
                 throw corrupted("Invalid Decimal string")
             }
             return .decimal(d)
@@ -186,20 +184,6 @@ private struct _SnowedParser {
         depth += 1
     }
 
-    /// Plain decimal syntax (spec §5.9): optional `-`, 1+ digits, optionally `.` and 1+ digits.
-    private func isPlainDecimal(_ s: String) -> Bool {
-        var u = Substring(s).utf8[...]
-        if u.first == UInt8(ascii: "-") { u = u.dropFirst() }
-        let isDigit = { (b: UInt8) in b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") }
-        let intPart = u.prefix(while: isDigit)
-        guard !intPart.isEmpty else { return false }
-        u = u.dropFirst(intPart.count)
-        if u.isEmpty { return true }
-        guard u.first == UInt8(ascii: ".") else { return false }
-        u = u.dropFirst()
-        return !u.isEmpty && u.allSatisfy(isDigit)
-    }
-
     private mutating func readLengthPrefixed() throws -> Data {
         let len = try readLE64()
         guard len <= Int.max else { throw corrupted("Binary/String length exceeds platform maximum") }
@@ -218,15 +202,24 @@ private struct _SnowedParser {
 
     private mutating func readObjectPairs() throws -> [String: SnowedValue] {
         var dict: [String: SnowedValue] = [:]
+        // Raw bytes of each key seen. Swift's String equality already treats NFC and NFD
+        // forms as equal, so the dictionary would merge them silently; comparing raw bytes
+        // tells a real duplicate (last one wins) from a normalization collision (§6.1).
+        var rawKeys: [String: Data] = [:]
         while true {
             let keyLen = try readByte()
             if keyLen == 0x00 { break }                     // zero-length key terminates
             let keyData = try readBytes(Int(keyLen))
-            guard let key = String(data: keyData, encoding: .utf8) else {
+            guard let raw = String(data: keyData, encoding: .utf8) else {
                 throw corrupted("Invalid UTF-8 in object key")
             }
+            let key = normalizedKey(raw)
             let valueTypeByte = try readByte()
             if valueTypeByte == 0xFF { break }              // Sentinel in value position terminates
+            if let earlier = rawKeys[key], earlier != keyData {
+                throw corrupted("Two object keys are both \"\(key)\" after NFC normalization (§6.1)")
+            }
+            rawKeys[key] = keyData
             dict[key] = try parseValue(typeByte: valueTypeByte)
         }
         return dict
@@ -604,13 +597,21 @@ private func decodeTyped<T: Decodable>(
         }
         return d as! T
     }
-    if type == Decimal.self {
+    if type == Decimal.self || type == SnowedDecimal.self {
         guard case .decimal(let d) = value else {
-            throw DecodingError.typeMismatch(Decimal.self, DecodingError.Context(
+            throw DecodingError.typeMismatch(T.self, DecodingError.Context(
                 codingPath: codingPath, debugDescription: "Expected Decimal (0x12)"
             ))
         }
-        return d as! T
+        if type == SnowedDecimal.self { return d as! T }
+        guard let exact = d.decimalValue else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: codingPath,
+                debugDescription: "Decimal \(d.value.prefix(60)) can't be represented exactly by Foundation's "
+                    + "Decimal (38 significant digits); decode it as SnowedDecimal"
+            ))
+        }
+        return exact as! T
     }
     if type == UUID.self {
         guard case .uuid(let u) = value else {

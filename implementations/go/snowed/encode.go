@@ -6,10 +6,8 @@ import (
 	"io"
 	"math"
 	"reflect"
-	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // marshalError is returned when a value cannot be encoded.
@@ -112,10 +110,14 @@ func encodeValue(w *encodeState, v Value) error {
 		return writeBytesWithLength(w, []byte(v.String))
 
 	case TypeDecimal:
+		canon, err := canonicalDecimal(v.Decimal)
+		if err != nil {
+			return err
+		}
 		if err := writeByte(w, 0x12); err != nil {
 			return err
 		}
-		return writeBytesWithLength(w, []byte(v.Decimal))
+		return writeBytesWithLength(w, []byte(canon))
 
 	case TypeUUID:
 		if err := writeByte(w, 0x13); err != nil {
@@ -150,27 +152,20 @@ func encodeValue(w *encodeState, v Value) error {
 		if err := writeByte(w, 0x80); err != nil {
 			return err
 		}
-		// Sort keys for deterministic output.
-		keys := make([]string, 0, len(v.Object))
+		// Normalize keys to NFC (§6.1) and sort for deterministic output.
+		raw := make([]string, 0, len(v.Object))
 		for k := range v.Object {
-			keys = append(keys, k)
+			raw = append(raw, k)
 		}
-		sort.Strings(keys)
+		keys, err := normalizeEncodeKeys(raw, "object")
+		if err != nil {
+			return err
+		}
 		for _, k := range keys {
-			kb := []byte(k)
-			if len(kb) == 0 {
-				return &marshalError{"object key must not be empty"}
-			}
-			if len(kb) > 255 {
-				return &marshalError{fmt.Sprintf("object key %q exceeds 255 bytes", k)}
-			}
-			if err := writeByte(w, byte(len(kb))); err != nil {
+			if err := writeKey(w, k.nfc); err != nil {
 				return err
 			}
-			if _, err := w.Write(kb); err != nil {
-				return err
-			}
-			if err := encodeValue(w, v.Object[k]); err != nil {
+			if err := encodeValue(w, v.Object[k.raw]); err != nil {
 				return err
 			}
 		}
@@ -330,27 +325,21 @@ func encodeMap(w *encodeState, v reflect.Value) error {
 	if err := writeByte(w, 0x80); err != nil {
 		return err
 	}
-	// Sort keys for deterministic output.
-	keys := make([]string, 0, v.Len())
+	// Normalize keys to NFC (§6.1) and sort for deterministic output.
+	raw := make([]string, 0, v.Len())
 	for _, k := range v.MapKeys() {
-		keys = append(keys, k.String())
+		raw = append(raw, k.String())
 	}
-	sort.Strings(keys)
+	keys, err := normalizeEncodeKeys(raw, "map")
+	if err != nil {
+		return err
+	}
+	keyType := v.Type().Key()
 	for _, k := range keys {
-		kb := []byte(k)
-		if len(kb) == 0 {
-			return &marshalError{"map key must not be empty"}
-		}
-		if len(kb) > 255 {
-			return &marshalError{fmt.Sprintf("map key %q exceeds 255 bytes", k)}
-		}
-		if err := writeByte(w, byte(len(kb))); err != nil {
+		if err := writeKey(w, k.nfc); err != nil {
 			return err
 		}
-		if _, err := w.Write(kb); err != nil {
-			return err
-		}
-		if err := encodeReflect(w, v.MapIndex(reflect.ValueOf(k))); err != nil {
+		if err := encodeReflect(w, v.MapIndex(reflect.ValueOf(k.raw).Convert(keyType))); err != nil {
 			return err
 		}
 	}
@@ -388,24 +377,25 @@ func encodeStruct(w *encodeState, v reflect.Value) error {
 		fields = append(fields, fieldEntry{key: tag.name, val: fv, tag: tag})
 	}
 
-	// Sort for deterministic output.
-	sort.Slice(fields, func(i, j int) bool { return fields[i].key < fields[j].key })
+	// Normalize field names to NFC (§6.1), reject collisions, and sort for
+	// deterministic output.
+	raw := make([]string, len(fields))
+	byName := make(map[string]fieldEntry, len(fields))
+	for i, fe := range fields {
+		raw[i] = fe.key
+		byName[fe.key] = fe
+	}
+	keys, err := normalizeEncodeKeys(raw, "field")
+	if err != nil {
+		return err
+	}
 
 	if err := writeByte(w, 0x80); err != nil {
 		return err
 	}
-	for _, fe := range fields {
-		kb := []byte(fe.key)
-		if len(kb) == 0 {
-			return &marshalError{"field key must not be empty"}
-		}
-		if len(kb) > 255 {
-			return &marshalError{fmt.Sprintf("field key %q exceeds 255 bytes", fe.key)}
-		}
-		if err := writeByte(w, byte(len(kb))); err != nil {
-			return err
-		}
-		if _, err := w.Write(kb); err != nil {
+	for _, k := range keys {
+		fe := byName[k.raw]
+		if err := writeKey(w, k.nfc); err != nil {
 			return err
 		}
 		if err := encodeFieldValue(w, fe.val, fe.tag); err != nil {
@@ -429,14 +419,14 @@ func encodeFieldValue(w *encodeState, v reflect.Value, tag fieldTag) error {
 		if v.Kind() != reflect.String {
 			return &marshalError{"decimal tag requires a string field"}
 		}
-		s := v.String()
-		if err := validateDecimalString(s); err != nil {
-			return err
+		canon, err := canonicalDecimal(v.String())
+		if err != nil {
+			return &marshalError{fmt.Sprintf("field %q: %v", tag.name, err)}
 		}
 		if err := writeByte(w, 0x12); err != nil {
 			return err
 		}
-		return writeBytesWithLength(w, []byte(s))
+		return writeBytesWithLength(w, []byte(canon))
 	}
 
 	if tag.uuid {
@@ -508,20 +498,4 @@ func isEmptyValue(v reflect.Value) bool {
 		return v.IsNil()
 	}
 	return false
-}
-
-// validateDecimalString checks that s conforms to the canonical decimal rules
-// in §5.9. It does not parse the number — it validates the string form only.
-func validateDecimalString(s string) error {
-	if s == "" {
-		return &marshalError{"decimal string must not be empty"}
-	}
-	if !utf8.ValidString(s) {
-		return &marshalError{"decimal string must be valid UTF-8"}
-	}
-	// Reject exponent notation.
-	if strings.ContainsAny(s, "eE") {
-		return &marshalError{fmt.Sprintf("decimal string %q must not use exponent notation", s)}
-	}
-	return nil
 }

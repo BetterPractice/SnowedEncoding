@@ -89,12 +89,13 @@ def encode(obj: object, writer: SnowedWriter, *, depth: int = 0, max_depth: int 
     elif isinstance(obj, dict):
         _check_depth(depth, max_depth)
         writer.write_object_begin()
+        seen: set[str] = set()
         for k, v in obj.items():
             if not isinstance(k, str):
                 raise SnowedEncodeError(
                     f"Object keys must be str, got {type(k).__name__}"
                 )
-            writer.write_key(k)
+            writer.write_key(k, seen)
             encode(v, writer, depth=depth + 1, max_depth=max_depth)
         writer.write_object_end()
 
@@ -130,10 +131,11 @@ def _encode_dataclass(
 
     _check_depth(depth, max_depth)
     writer.write_object_begin()
+    seen: set[str] = set()
     for f in dataclasses.fields(obj):  # type: ignore[arg-type]
         value = getattr(obj, f.name)
         hint = hints.get(f.name)
-        writer.write_key(f.name)
+        writer.write_key(f.name, seen)
         if _is_uint64_annotated(hint):
             if not isinstance(value, int) or isinstance(value, bool):
                 raise SnowedEncodeError(
@@ -157,6 +159,7 @@ def _canonical_decimal(value: decimal.Decimal) -> str:
     Convert a ``decimal.Decimal`` to a canonical Snowed Decimal string per §5.9:
     plain notation, no exponent, no trailing zeros, negative zero → "0".
     """
+    # is_nan() covers both quiet NaN and signalling NaN (sNaN).
     if value.is_nan() or value.is_infinite():
         raise SnowedEncodeError(
             f"Cannot encode {value} as Snowed Decimal (NaN and Infinity are not supported)"
@@ -164,8 +167,14 @@ def _canonical_decimal(value: decimal.Decimal) -> str:
     if value.is_zero():
         return "0"
 
-    sign, digits, exp = value.normalize().as_tuple()
-    digit_str = "".join(str(d) for d in digits)
+    # Strip trailing zeros from the coefficient by hand. Decimal.normalize()
+    # would round to the context precision (28 digits by default), silently
+    # changing values with more significant digits.
+    sign, digits, exp = value.as_tuple()
+    digit_str = "".join(str(d) for d in digits).lstrip("0")
+    stripped = digit_str.rstrip("0")
+    exp += len(digit_str) - len(stripped)
+    digit_str = stripped
 
     if exp >= 0:
         # e.g. digits=(1,2,3), exp=2  → "12300"

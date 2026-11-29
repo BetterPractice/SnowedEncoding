@@ -68,8 +68,8 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
         depth--
     }
 
-    /** Writes an object key: 1–255 UTF-8 bytes (§6). An empty key would terminate the object. */
-    fun writeKey(key: String) = writeKeyBytes(keyBytes(key))
+    /** Writes an object key in NFC (§6.1): 1–255 UTF-8 bytes (§6). */
+    fun writeKey(key: String) = writeKeyBytes(keyBytes(normalizeKey(key)))
 
     /** Writes a key already checked by [keyBytes]. */
     fun writeKeyBytes(bytes: ByteArray) {
@@ -98,8 +98,16 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
             }
             is SnowedValue.Object   -> {
                 writeObjectBegin()
+                // Raw keys are distinct (it's a Map), so a collision needs a key that NFC changes:
+                // its NFC form is another raw key, or another changed key's NFC form.
+                var changed: HashSet<String>? = null
                 value.entries.forEach { (k, v) ->
-                    writeKey(k)
+                    val nfc = normalizeKey(k)
+                    if (nfc != k) {
+                        val set = changed ?: HashSet<String>().also { changed = it }
+                        if (nfc in value.entries || !set.add(nfc)) throw keyCollision(nfc)
+                    }
+                    writeKeyBytes(keyBytes(nfc))
                     writeValue(v)
                 }
                 writeObjectEnd()
@@ -121,7 +129,14 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
     }
 }
 
-/** UTF-8 bytes of an object key, checked against §6: 1–255 bytes, no lone surrogates. */
+internal fun keyCollision(nfc: String) = SnowedEncodeException(
+    "Two object keys are both \"${nfc.take(60)}\" after NFC normalization (§6.1)"
+)
+
+/**
+ * UTF-8 bytes of an object key that is already in NFC, checked against §6: 1–255 bytes (of
+ * the normalized form), no lone surrogates.
+ */
 internal fun keyBytes(key: String): ByteArray {
     val bytes = utf8(key, "Object key")
     if (bytes.isEmpty()) throw SnowedEncodeException("Object key must not be empty (§6)")

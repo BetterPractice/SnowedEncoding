@@ -14,13 +14,16 @@ internal sealed class SnowedReader
     private readonly byte[] _data;
     private int _pos;
     private readonly int _maxDepth;
+    private readonly DuplicateKeyHandling _duplicateKeys;
     private int _depth;
 
-    internal SnowedReader(byte[] data, int maxDepth = 64)
+    internal SnowedReader(byte[] data, int maxDepth = 64,
+                          DuplicateKeyHandling duplicateKeys = DuplicateKeyHandling.LastWins)
     {
         _data    = data;
         _pos     = 0;
         _maxDepth = maxDepth;
+        _duplicateKeys = duplicateKeys;
         _depth   = 0;
     }
 
@@ -96,25 +99,11 @@ internal sealed class SnowedReader
         string s;
         try { s = StrictUtf8.GetString(utf8); }
         catch (DecoderFallbackException ex) { throw Corrupted("Invalid UTF-8 in Decimal value", ex); }
-        if (!IsPlainDecimal(s) ||
-            !decimal.TryParse(s, System.Globalization.NumberStyles.AllowLeadingSign | System.Globalization.NumberStyles.AllowDecimalPoint,
-                              System.Globalization.CultureInfo.InvariantCulture, out decimal d))
-            throw Corrupted($"Invalid Decimal string: '{s}'");
-        return SnowedValue.Create(d);
-    }
-
-    // Plain decimal syntax (§5.9): optional '-', one or more digits, optionally '.' and one or more digits.
-    private static bool IsPlainDecimal(string s)
-    {
-        int i = s.StartsWith('-') ? 1 : 0;
-        int intStart = i;
-        while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
-        if (i == intStart) return false;
-        if (i == s.Length) return true;
-        if (s[i++] != '.') return false;
-        int fracStart = i;
-        while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
-        return i > fracStart && i == s.Length;
+        // Kept as the canonical string, so values beyond System.Decimal's precision or range
+        // still decode; converting to decimal is exact or fails (§5.9).
+        if (!SnowedDecimal.TryParse(s, out var d))
+            throw Corrupted($"Invalid Decimal string: '{(s.Length <= 40 ? s : s[..40] + "…")}'");
+        return d;
     }
 
     private SnowedArray ReadArray()
@@ -135,19 +124,40 @@ internal sealed class SnowedReader
     {
         EnterDepth();
         var obj = new SnowedObject();
+        // Raw form of each key that NFC changed, by its NFC form. Stays null for all-ASCII
+        // objects, so the common case costs nothing beyond the ASCII scan.
+        Dictionary<string, string>? rawByNfc = null;
         while (true)
         {
             byte keyLen = ReadByte();
             if (keyLen == 0x00) break;                                  // zero-length key
             byte[] keyBytes = ReadBytes(keyLen);
-            string key;
-            try { key = StrictUtf8.GetString(keyBytes); }
+            string raw;
+            try { raw = StrictUtf8.GetString(keyBytes); }
             catch (DecoderFallbackException ex) { throw Corrupted("Invalid UTF-8 in object key", ex); }
+            string key = KeyNormalization.Normalize(raw);               // §6.1
 
             byte valueTypeByte = ReadByte();
             if (valueTypeByte == 0xFF) break;                           // Sentinel in value position
 
             SnowedValue val = ReadValueWithTypeByte(valueTypeByte);
+
+            if (obj.ContainsKey(key))
+            {
+                string previousRaw = rawByNfc is not null && rawByNfc.TryGetValue(key, out var p) ? p : key;
+                if (previousRaw != raw)                                 // different bytes, same NFC
+                    throw KeyNormalization.Collision(previousRaw, raw, key);
+                switch (_duplicateKeys)                                 // identical bytes (§5.12)
+                {
+                    case DuplicateKeyHandling.FirstWins: continue;
+                    case DuplicateKeyHandling.Error:
+                        throw Corrupted($"Duplicate object key '{key}'");
+                }
+            }
+            else if (key != raw)                                        // NFC changed it
+            {
+                (rawByNfc ??= new Dictionary<string, string>())[key] = raw;
+            }
             obj[key] = val;
         }
         ExitDepth();
