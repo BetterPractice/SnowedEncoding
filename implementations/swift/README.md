@@ -40,10 +40,15 @@ if case .object(let obj) = value,
 }
 ```
 
-Decoding rejects trailing bytes after the root value and Arrays/Objects nested
-more than `maxDepth` levels deep (default 64, the root container is depth 1):
+Decoding rejects trailing bytes after the root value. Both directions reject
+Arrays/Objects nested more than `maxDepth` levels deep (default 64; the root
+container is depth 1 and scalars don't count). Because the encoder enforces the
+same limit, it never writes data that a default decoder can't read. Raise the
+limit on both sides together:
 
 ```swift
+let encoder = SnowedEncoder()
+encoder.maxDepth = 128
 let decoder = SnowedDecoder()
 decoder.maxDepth = 128
 ```
@@ -64,6 +69,7 @@ case .string(let s): print(s)
 
 See [../../spec/platform-limitations.md](../../spec/platform-limitations.md) for the full list. Key points:
 
+- `Date`, `Data`, `Decimal` and `UUID` always use the native Snowed types (DateTime, Binary, Decimal, UUID), including when one is the root value, not their own `Codable` forms.
 - `Decimal` encodes as Snowed Decimal (0x12) via canonical string; scale is not preserved across round-trips.
 - `Float` values are widened to `Double` on encode.
 

@@ -10,39 +10,70 @@ import Foundation
 /// let data = try encoder.encode(myValue)
 /// ```
 ///
-/// `Date`, `Data`, and `Decimal` values are intercepted and encoded as their
-/// native Snowed types (DateTime 0x09, Binary 0x10, Decimal 0x12) regardless
-/// of how the type's own `Encodable` conformance would otherwise encode them.
+/// `Date`, `Data`, `Decimal` and `UUID` values are intercepted and encoded as
+/// their native Snowed types (DateTime 0x09, Binary 0x10, Decimal 0x12,
+/// UUID 0x13) regardless of how the type's own `Encodable` conformance would
+/// otherwise encode them, at the root as well as inside containers.
 public final class SnowedEncoder {
 
     /// Contextual user info passed to encoding containers.
     public var userInfo: [CodingUserInfoKey: Any] = [:]
 
+    /// The maximum nesting depth of Arrays and Objects (spec §7.2). The root
+    /// container counts as depth 1; scalars don't count. Exceeding it is an
+    /// encode error, so the encoder never writes a document that a decoder
+    /// with the same limit rejects. Defaults to 64.
+    public var maxDepth: Int = 64
+
     public init() {}
 
     /// Encodes a `Codable` value into Snowed binary data.
     public func encode<T: Encodable>(_ value: T) throws -> Data {
+        if let native = nativeSnowedValue(value) {
+            return Data(try serializeValue(native, maxDepth: maxDepth))
+        }
         let enc = _SnowedEncoder(codingPath: [], userInfo: userInfo)
         try value.encode(to: enc)
-        return Data(try serializeValue(enc.storage))
+        return Data(try serializeValue(enc.storage, maxDepth: maxDepth))
     }
 
     /// Encodes a ``SnowedValue`` directly into Snowed binary data,
     /// bypassing the `Codable` system.
     public func encode(_ value: SnowedValue) throws -> Data {
-        Data(try serializeValue(value))
+        Data(try serializeValue(value, maxDepth: maxDepth))
+    }
+}
+
+/// The native Snowed value for Foundation types whose own `Encodable`
+/// conformance would write something else (e.g. `Date` as seconds since 2001).
+private func nativeSnowedValue<T: Encodable>(_ value: T) -> SnowedValue? {
+    switch value {
+    case let v as Data:    return .binary(v)
+    case let v as Date:    return .dateTime(v)
+    case let v as Decimal: return .decimal(v)
+    case let v as UUID:    return .uuid(v)
+    default:               return nil
     }
 }
 
 // MARK: - Serialization
 
-private func serializeValue(_ value: SnowedValue) throws -> [UInt8] {
+private func serializeValue(_ value: SnowedValue, maxDepth: Int) throws -> [UInt8] {
     var out: [UInt8] = []
-    try appendValue(value, to: &out, codingPath: [])
+    try appendValue(value, to: &out, codingPath: [], depth: 0, maxDepth: maxDepth)
     return out
 }
 
-private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath: [CodingKey]) throws {
+private func depthExceeded(_ value: SnowedValue, _ maxDepth: Int, _ codingPath: [CodingKey]) -> EncodingError {
+    EncodingError.invalidValue(value, EncodingError.Context(
+        codingPath: codingPath,
+        debugDescription: "Maximum nesting depth (\(maxDepth)) exceeded"
+    ))
+}
+
+private func appendValue(
+    _ value: SnowedValue, to out: inout [UInt8], codingPath: [CodingKey], depth: Int, maxDepth: Int
+) throws {
     switch value {
     case .null:
         out.append(0x00)
@@ -89,13 +120,15 @@ private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath
         withUnsafeBytes(of: u.uuid) { out.append(contentsOf: $0) }
 
     case .array(let elements):
+        guard depth < maxDepth else { throw depthExceeded(value, maxDepth, codingPath) }
         out.append(0x40)
         for element in elements {
-            try appendValue(element, to: &out, codingPath: codingPath)
+            try appendValue(element, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth)
         }
         out.append(0xFF)
 
     case .object(let dict):
+        guard depth < maxDepth else { throw depthExceeded(value, maxDepth, codingPath) }
         out.append(0x80)
         for key in dict.keys.sorted() {         // sorted for deterministic output
             let keyUTF8 = Array(key.utf8)
@@ -120,7 +153,7 @@ private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath
             }
             out.append(UInt8(keyUTF8.count))
             out.append(contentsOf: keyUTF8)
-            try appendValue(dict[key]!, to: &out, codingPath: codingPath)
+            try appendValue(dict[key]!, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth)
         }
         out.append(0x00)                        // zero-length key terminator
     }
@@ -218,13 +251,7 @@ private final class _SnowedKeyedEncodingContainer<Key: CodingKey>: KeyedEncoding
     func encode(_ v: String, forKey key: Key)   throws { set(.string(v),     key: key) }
 
     func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
-        switch value {
-        case let v as Data:    set(.binary(v),   key: key); return
-        case let v as Date:    set(.dateTime(v), key: key); return
-        case let v as Decimal: set(.decimal(v),  key: key); return
-        case let v as UUID:    set(.uuid(v),     key: key); return
-        default: break
-        }
+        if let native = nativeSnowedValue(value) { set(native, key: key); return }
         let sub = _SnowedEncoder(codingPath: codingPath + [key], userInfo: userInfo)
         try value.encode(to: sub)
         set(sub.storage, keyStr: key.stringValue)
@@ -299,13 +326,7 @@ private final class _SnowedUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     func encode(_ v: String)     throws { push(.string(v)) }
 
     func encode<T: Encodable>(_ value: T) throws {
-        switch value {
-        case let v as Data:    push(.binary(v));   return
-        case let v as Date:    push(.dateTime(v)); return
-        case let v as Decimal: push(.decimal(v));  return
-        case let v as UUID:    push(.uuid(v));     return
-        default: break
-        }
+        if let native = nativeSnowedValue(value) { push(native); return }
         let idx = elements.count
         elements.append(.null)                      // reserve slot
         let sub = _SnowedEncoder(codingPath: codingPath + [_SnowedKey(intValue: idx)], userInfo: userInfo)
@@ -373,13 +394,7 @@ private final class _SnowedSingleValueEncodingContainer: SingleValueEncodingCont
     func encode(_ v: String) throws { commit(.string(v)) }
 
     func encode<T: Encodable>(_ value: T) throws {
-        switch value {
-        case let v as Data:    commit(.binary(v));   return
-        case let v as Date:    commit(.dateTime(v)); return
-        case let v as Decimal: commit(.decimal(v));  return
-        case let v as UUID:    commit(.uuid(v));     return
-        default: break
-        }
+        if let native = nativeSnowedValue(value) { commit(native); return }
         let sub = _SnowedEncoder(codingPath: codingPath, userInfo: userInfo)
         try value.encode(to: sub)
         commit(sub.storage)

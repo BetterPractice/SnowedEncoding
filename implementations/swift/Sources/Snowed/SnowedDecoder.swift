@@ -12,8 +12,9 @@ import Foundation
 ///
 /// When decoding numeric types, sane cross-type conversions are attempted
 /// (e.g. a Snowed Int64 can be decoded as `Int32` if the value fits).
-/// `Date`, `Data`, and `Decimal` are always decoded from their native Snowed
-/// types and are not subject to general numeric coercion.
+/// `Date`, `Data`, `Decimal` and `UUID` are always decoded from their native
+/// Snowed types, at the root as well as inside containers, and are not subject
+/// to general numeric coercion.
 public final class SnowedDecoder {
 
     /// Contextual user info passed to decoding containers.
@@ -30,8 +31,7 @@ public final class SnowedDecoder {
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         var parser = _SnowedParser(data: data, maxDepth: maxDepth)
         let value = try parser.parseRoot()
-        let dec = _SnowedDecoder(value: value, codingPath: [], userInfo: userInfo)
-        return try T(from: dec)
+        return try decodeTyped(value, as: type, codingPath: [], userInfo: userInfo)
     }
 
     /// Parses Snowed binary data into a ``SnowedValue`` without going through
