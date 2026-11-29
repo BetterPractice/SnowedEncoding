@@ -281,6 +281,10 @@ Encodes an arbitrary-precision decimal number as a UTF-8 string in canonical for
 | Kotlin (JVM) | `value.stripTrailingZeros().toPlainString()` |
 | Swift | `value.description` — verify no trailing zeros in output |
 
+**Finite values only.** A Decimal is always a finite number. NaN, signalling NaN and the infinities have no Snowed representation. Encoders must reject them with an encode error rather than write a substitute such as `"0"`.
+
+**Exact values only.** Some platforms' native decimal types have limited precision or range: C# `decimal` holds 28–29 significant digits, and Swift `Decimal` holds 38 digits with a base-10 exponent of −128 to 127. When decoding into such a type, a value that it can't hold exactly is a decode error. It must not be rounded. Implementations whose native decimal type is limited should also provide a decimal type that holds the canonical string, so that any valid value can be read.
+
 **Decoding.** A decoder that exposes Decimal values must reject a payload that is not a decimal number in plain notation: an optional `-`, one or more digits, and optionally a `.` followed by one or more digits. A decoder may accept a payload that is syntactically valid but not canonical (for example `"1.50"`). Encoders must always write the canonical form.
 
 A parser without Decimal support parses `0x12` as Binary — the raw UTF-8 bytes are preserved and remain decodeable as a decimal string. Implementations without a native decimal type should decode `0x12` as `String`.
@@ -439,7 +443,7 @@ A conformant Snowed implementation must:
 5. Validate that **String values** (0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
 6. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
 7. **Not** require a document envelope; the first byte of any input is the root type indicator.
-8. Have **no runtime dependencies** beyond the host language's standard library.
+8. Have **no runtime dependencies** beyond the host language's standard library, with one exception: where the standard library has no Unicode normalization (§6.1), an implementation may depend on its platform's established normalization package. See [platform-limitations.md](platform-limitations.md).
 
 ---
 
