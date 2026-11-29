@@ -355,6 +355,7 @@ An associative collection of key-value pairs. Keys use a compact string encoding
 - Mixed value types are permitted.
 - Key ordering is not significant. Implementations may return keys in any order.
 - **Duplicate keys:** behavior is implementation-defined. Implementations must document whether they use first or last occurrence. Encoders should not produce duplicate keys.
+- **Keys that collide only after Unicode normalization** are an error, not duplicates (§6.1).
 
 **Empty object:**
 ```
@@ -392,6 +393,17 @@ Object keys use a compact encoding distinct from the general Binary/String encod
 - **Key length:** 1 to 255 bytes (UTF-8 encoded).
 - **The empty key cannot be represented.** Its length byte (`0x00`) is the object terminator. Encoders must reject an empty key with an encode error rather than write it, because the output would end the object early and the remaining bytes would be misparsed.
 
+### 6.1 Key Normalization
+
+Object keys are compared in Unicode **Normalization Form C** (NFC). Without this, a key typed as `é` (U+00E9) and one typed as `e` + U+0301 would be different keys on one platform and the same key on another, and a value could be silently lost.
+
+- **Encoders** must convert each key to NFC before writing it. The 1–255 byte limit applies to the normalized UTF-8 bytes. Normalization can change the length.
+- **Decoders** must convert each key to NFC before exposing it to application code or matching it against field names.
+- **Collisions are errors.** If two keys in the same object are different byte sequences but equal after normalization, the encoder or decoder must fail with an encode or decode error. Neither key may be discarded. Keys that are identical before normalization are duplicates and follow §5.12 instead.
+- **String values are not normalized.** Only object keys are.
+
+A key that is entirely ASCII is already in NFC, so implementations can skip normalization for it.
+
 > **Rationale:** Object keys are always strings. The compact single-byte length prefix avoids the 8-byte overhead of the general Binary encoding for what are typically short keys.
 
 ---
@@ -410,7 +422,9 @@ When reading from a stream, a parser reads and returns exactly one complete root
 
 ### 7.2 Nesting Depth
 
-Decoders should enforce a maximum nesting depth for Arrays and Objects, so that a hostile document cannot exhaust the stack. The recommended default is **64**, counting the root value as depth 1. Exceeding the limit is a decode error. Implementations should let callers change the limit.
+Decoders should enforce a maximum nesting depth for Arrays and Objects, so that a hostile document cannot exhaust the stack. The recommended default is **64**, counting the root value as depth 1. Scalars don't count. Exceeding the limit is a decode error. Implementations should let callers change the limit.
+
+Encoders must enforce the same limit, with the same default. Exceeding it is an encode error. An encoder therefore never writes a document that a decoder using the default limit would reject.
 
 ---
 
@@ -423,8 +437,9 @@ A conformant Snowed implementation must:
 3. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout.
 4. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
 5. Validate that **String values** (0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
-6. **Not** require a document envelope; the first byte of any input is the root type indicator.
-7. Have **no runtime dependencies** beyond the host language's standard library.
+6. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
+7. **Not** require a document envelope; the first byte of any input is the root type indicator.
+8. Have **no runtime dependencies** beyond the host language's standard library.
 
 ---
 
