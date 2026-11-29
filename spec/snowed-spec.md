@@ -281,6 +281,8 @@ Encodes an arbitrary-precision decimal number as a UTF-8 string in canonical for
 | Kotlin (JVM) | `value.stripTrailingZeros().toPlainString()` |
 | Swift | `value.description` — verify no trailing zeros in output |
 
+**Decoding.** A decoder that exposes Decimal values must reject a payload that is not a decimal number in plain notation: an optional `-`, one or more digits, and optionally a `.` followed by one or more digits. A decoder may accept a payload that is syntactically valid but not canonical (for example `"1.50"`). Encoders must always write the canonical form.
+
 A parser without Decimal support parses `0x12` as Binary — the raw UTF-8 bytes are preserved and remain decodeable as a decimal string. Implementations without a native decimal type should decode `0x12` as `String`.
 
 ### 5.10 UUID
@@ -387,7 +389,8 @@ Object keys use a compact encoding distinct from the general Binary/String encod
 - A `length` of `0x00` terminates the object (see §5.12). No key bytes follow.
 - A `length` of `0xFF` (255) is valid and indicates a 255-byte key. The Sentinel (also `0xFF`) can only appear where a **value type byte** is expected, not where a key length byte is expected; there is no ambiguity.
 - Keys must be valid UTF-8.
-- **Maximum key length:** 255 bytes (UTF-8 encoded).
+- **Key length:** 1 to 255 bytes (UTF-8 encoded).
+- **The empty key cannot be represented.** Its length byte (`0x00`) is the object terminator. Encoders must reject an empty key with an encode error rather than write it, because the output would end the object early and the remaining bytes would be misparsed.
 
 > **Rationale:** Object keys are always strings. The compact single-byte length prefix avoids the 8-byte overhead of the general Binary encoding for what are typically short keys.
 
@@ -399,9 +402,15 @@ A Snowed document is a **single encoded value** of any type. There is no file he
 
 **Any type** may be the root value, including Null, scalars, Arrays, and Objects.
 
+When decoding a complete buffer (as opposed to reading from a stream, §7.1), a decoder must fail if any bytes remain after the root value.
+
 ### 7.1 Streaming
 
 When reading from a stream, a parser reads and returns exactly one complete root value. The parser must not consume any bytes beyond the end of that root value. The caller is responsible for reading subsequent values from the stream when the stream carries more than one.
+
+### 7.2 Nesting Depth
+
+Decoders should enforce a maximum nesting depth for Arrays and Objects, so that a hostile document cannot exhaust the stack. The recommended default is **64**, counting the root value as depth 1. Exceeding the limit is a decode error. Implementations should let callers change the limit.
 
 ---
 
