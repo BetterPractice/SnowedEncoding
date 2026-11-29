@@ -40,6 +40,10 @@ def UU(s): return {"type": "uuid", "value": s}
 def A(*v): return {"type": "array", "value": list(v)}
 def O(**kv): return {"type": "object", "value": kv}
 def Od(d): return {"type": "object", "value": d}
+def nest(depth, inner):
+    for _ in range(depth):
+        inner = A(inner)
+    return inner
 
 def case(name, desc, data, decoded=None, canonical=True, error=False):
     c = {"name": name, "description": desc, "hex": hx(data)}
@@ -161,6 +165,8 @@ suites["nested"] = [
          O(tags=A(S("a"), S("b")))),
     case("deep", "Four levels: {\"a\": [{\"b\": [null]}]}", obj(("a", arr(obj(("b", arr(b"\x00")))))),
          O(a=A(O(b=A(N))))),
+    case("max_depth", "64 nested Arrays (the default maximum depth, §7.2) with an Int64 innermost",
+         b"\x40" * 64 + i64(1) + b"\xff" * 64, nest(64, I(1))),
     case("record", "A realistic record mixing every type",
          obj(("id", blob(0x13, uuid.UUID("550e8400-e29b-41d4-a716-446655440000").bytes)),
              ("name", blob(0x11, b"Ada")),
@@ -214,6 +220,17 @@ suites["invalid"] = [
     case("truncated_object_key", "Object key length 5 with only 2 key bytes", b"\x80\x05ab", error=True),
     case("unterminated_object", "Object with a key-value pair and no terminator", b"\x80" + key("x") + b"\x00", error=True),
     case("truncated_nested", "Array ending inside a nested object", b"\x40\x80" + key("x"), error=True),
+    case("length_near_int32_max", "Binary claiming 2^31-1 bytes with none present (guards against `pos + len` overflow)",
+         b"\x10" + struct.pack("<Q", 2**31 - 1), error=True),
+    case("trailing_bytes", "A complete Null root followed by an extra byte (§7)", b"\x00\x00", error=True),
+    case("invalid_decimal", "Decimal payload that is not a number (§5.9)", blob(0x12, b"abc"), error=True),
+    case("invalid_decimal_exponent", "Decimal payload in exponent notation (§5.9)", blob(0x12, b"1e5"), error=True),
+    case("invalid_decimal_empty", "Decimal with an empty payload (§5.9)", blob(0x12, b""), error=True),
+    case("invalid_decimal_no_fraction_digits", "Decimal with a '.' and no digits after it (§5.9)", blob(0x12, b"1."), error=True),
+    case("deep_nesting", "65 nested Arrays: exceeds the default maximum depth of 64 (§7.2)",
+         b"\x40" * 65 + b"\xff" * 65, error=True),
+    case("deep_nesting_object", "64 nested Arrays around an Object: the Object is at depth 65 (§7.2)",
+         b"\x40" * 64 + obj() + b"\xff" * 64, error=True),
 ]
 
 OUT.mkdir(parents=True, exist_ok=True)

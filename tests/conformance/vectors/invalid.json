@@ -102,6 +102,54 @@
       "description": "Array ending inside a nested object",
       "hex": "40 80 01 78",
       "error": true
+    },
+    {
+      "name": "length_near_int32_max",
+      "description": "Binary claiming 2^31-1 bytes with none present (guards against `pos + len` overflow)",
+      "hex": "10 FF FF FF 7F 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "trailing_bytes",
+      "description": "A complete Null root followed by an extra byte (§7)",
+      "hex": "00 00",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal",
+      "description": "Decimal payload that is not a number (§5.9)",
+      "hex": "12 03 00 00 00 00 00 00 00 61 62 63",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal_exponent",
+      "description": "Decimal payload in exponent notation (§5.9)",
+      "hex": "12 03 00 00 00 00 00 00 00 31 65 35",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal_empty",
+      "description": "Decimal with an empty payload (§5.9)",
+      "hex": "12 00 00 00 00 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal_no_fraction_digits",
+      "description": "Decimal with a '.' and no digits after it (§5.9)",
+      "hex": "12 02 00 00 00 00 00 00 00 31 2E",
+      "error": true
+    },
+    {
+      "name": "deep_nesting",
+      "description": "65 nested Arrays: exceeds the default maximum depth of 64 (§7.2)",
+      "hex": "40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
+      "error": true
+    },
+    {
+      "name": "deep_nesting_object",
+      "description": "64 nested Arrays around an Object: the Object is at depth 65 (§7.2)",
+      "hex": "40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 80 00 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
+      "error": true
     }
   ]
 }

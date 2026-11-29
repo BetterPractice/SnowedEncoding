@@ -95,6 +95,8 @@ Notes:
 - **Decimal** is compared as its canonical string. Implementations without a native decimal type (§5.9) compare the decoded string directly.
 - **Integers**: a runner must parse string-form values exactly (as 64-bit integers), not through a floating-point type.
 - **Duplicate keys** are implementation-defined (§5.12) and are not covered by the vectors.
+- **Nesting depth**: the vectors assume the recommended default maximum depth of 64 (§7.2), with the root container at depth 1. `nested/max_depth` must decode and `invalid/deep_nesting*` must fail, so runners must decode with the default limit.
+- **Trailing bytes**: `hex` is a complete buffer, so bytes after the root value are a decode error (§7).
 
 ## Running Conformance Tests
 
@@ -115,4 +117,4 @@ Each implementation provides a conformance test runner as part of its normal tes
 | Python | `implementations/python/tests/test_conformance.py` |
 | Kotlin | `implementations/kotlin/src/jvmTest/kotlin/io/snowed/ConformanceTest.kt` |
 | Rust | `implementations/rust/tests/conformance.rs` |
-| C# | Not yet provided |
+| C# | `implementations/csharp/Snowed.Tests/ConformanceTests.cs` |
