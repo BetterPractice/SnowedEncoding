@@ -36,7 +36,7 @@ import kotlin.math.roundToLong
  */
 fun <T> SnowedFormat.encodeTo(stream: OutputStream, serializer: SerializationStrategy<T>, value: T) {
     val sink = OutputStreamSink(stream)
-    encodeTo(SnowedWriter(sink), serializer, value)
+    encodeTo(SnowedWriter(sink, configuration.maxDepth), serializer, value)
     sink.drain()
 }
 

@@ -7,8 +7,16 @@ namespace Snowed.Internal;
 internal sealed class SnowedWriter
 {
     private readonly Stream _stream;
+    private readonly int _maxDepth;
+    private int _depth;
 
-    internal SnowedWriter(Stream stream) { _stream = stream; }
+    /// <param name="stream">Destination stream.</param>
+    /// <param name="maxDepth">
+    /// Maximum nesting depth of Arrays and Objects (§7.2). The root container is depth 1;
+    /// scalars don't count. Matches <see cref="SnowedReader"/> so the writer never produces
+    /// a document the reader rejects.
+    /// </param>
+    internal SnowedWriter(Stream stream, int maxDepth) { _stream = stream; _maxDepth = maxDepth; }
 
     // ── Top-level dispatch ────────────────────────────────────────────────
 
@@ -95,14 +103,17 @@ internal sealed class SnowedWriter
 
     internal void WriteArray(SnowedArray arr)
     {
+        EnterDepth();
         _stream.WriteByte(0x40);
         foreach (var item in arr.Items)
             Write(item);
         _stream.WriteByte(0xFF);                            // Sentinel
+        ExitDepth();
     }
 
     internal void WriteObject(SnowedObject obj)
     {
+        EnterDepth();
         _stream.WriteByte(0x80);
         // Sort keys for deterministic output
         foreach (var kv in obj.Pairs.OrderBy(p => p.Key, StringComparer.Ordinal))
@@ -111,7 +122,18 @@ internal sealed class SnowedWriter
             Write(kv.Value);
         }
         _stream.WriteByte(0x00);                            // zero-length key terminator
+        ExitDepth();
     }
+
+    // ── Depth tracking ────────────────────────────────────────────────────
+
+    private void EnterDepth()
+    {
+        if (++_depth > _maxDepth)
+            throw new SnowedException($"Maximum nesting depth {_maxDepth} exceeded");
+    }
+
+    private void ExitDepth() => _depth--;
 
     // ── Helpers ───────────────────────────────────────────────────────────
 

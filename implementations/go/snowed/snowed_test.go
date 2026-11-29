@@ -522,6 +522,136 @@ func TestDecoderSetMaxDepth(t *testing.T) {
 	}
 }
 
+// depthNode is a recursive struct reached through a pointer, the shape that
+// would overflow the stack without an encode-side depth limit.
+type depthNode struct {
+	Child *depthNode `snowed:"child,omitempty"`
+}
+
+func nestedNodes(depth int) *depthNode {
+	n := &depthNode{}
+	for i := 1; i < depth; i++ {
+		n = &depthNode{Child: n}
+	}
+	return n
+}
+
+func nestedSlices(depth int) any {
+	var v any = true
+	for range depth {
+		v = []any{v}
+	}
+	return v
+}
+
+func nestedMaps(depth int) any {
+	var v any = 1
+	for range depth {
+		v = map[string]any{"x": v}
+	}
+	return v
+}
+
+func nestedValues(depth int) snowed.Value {
+	v := snowed.BoolValue(true)
+	for i := range depth {
+		if i%2 == 0 {
+			v = snowed.ObjectValue(map[string]snowed.Value{"x": v})
+		} else {
+			v = snowed.ArrayValue([]snowed.Value{v})
+		}
+	}
+	return v
+}
+
+var depthBuilders = []struct {
+	name  string
+	build func(int) any
+}{
+	{"struct", func(d int) any { return nestedNodes(d) }},
+	{"slice", nestedSlices},
+	{"map", nestedMaps},
+	{"Value", func(d int) any { return nestedValues(d) }},
+}
+
+func TestEncodeMaxDepth(t *testing.T) {
+	for _, tc := range depthBuilders {
+		t.Run(tc.name, func(t *testing.T) {
+			// 64 nested containers encode and decode back.
+			b, err := snowed.Marshal(tc.build(64))
+			if err != nil {
+				t.Fatalf("64 deep: %v", err)
+			}
+			var v snowed.Value
+			mustUnmarshal(t, b, &v)
+
+			// A 65th container is an encode error.
+			if _, err := snowed.Marshal(tc.build(65)); err == nil {
+				t.Error("expected encode error for 65 nested containers")
+			}
+			if err := snowed.NewEncoder(&bytes.Buffer{}).Encode(tc.build(65)); err == nil {
+				t.Error("expected Encoder error for 65 nested containers")
+			}
+		})
+	}
+}
+
+func TestEncoderSetMaxDepth(t *testing.T) {
+	for _, tc := range depthBuilders {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := snowed.NewEncoder(&bytes.Buffer{})
+			enc.SetMaxDepth(3)
+			if err := enc.Encode(tc.build(3)); err != nil {
+				t.Errorf("3 deep with max 3: %v", err)
+			}
+			if err := enc.Encode(tc.build(4)); err == nil {
+				t.Error("expected error for 4 deep with max 3")
+			}
+
+			var buf bytes.Buffer
+			enc = snowed.NewEncoder(&buf)
+			enc.SetMaxDepth(100)
+			if err := enc.Encode(tc.build(100)); err != nil {
+				t.Fatalf("100 deep with max 100: %v", err)
+			}
+			var v snowed.Value
+			dec := snowed.NewDecoder(&buf)
+			dec.SetMaxDepth(100)
+			if err := dec.Decode(&v); err != nil {
+				t.Errorf("decode 100 deep: %v", err)
+			}
+		})
+	}
+}
+
+func TestEncodeScalarsDoNotCountTowardDepth(t *testing.T) {
+	enc := snowed.NewEncoder(&bytes.Buffer{})
+	enc.SetMaxDepth(1)
+	if err := enc.Encode([]any{1, "a", nil}); err != nil {
+		t.Errorf("one container of scalars with max 1: %v", err)
+	}
+	if err := enc.Encode([]any{[]any{1}}); err == nil {
+		t.Error("expected error for 2 containers with max 1")
+	}
+	enc.SetMaxDepth(0)
+	if err := enc.Encode(5); err != nil {
+		t.Errorf("scalar root with max 0: %v", err)
+	}
+}
+
+func TestEncodeSelfReferenceErrors(t *testing.T) {
+	m := map[string]any{}
+	m["self"] = m
+	if _, err := snowed.Marshal(m); err == nil {
+		t.Error("expected error for self-referential map")
+	}
+	n := &depthNode{}
+	n.Child = n
+	if _, err := snowed.Marshal(n); err == nil {
+		t.Error("expected error for self-referential struct")
+	}
+}
+
 func TestEncodeEmptyKeyRejected(t *testing.T) {
 	if _, err := snowed.Marshal(snowed.ObjectValue(map[string]snowed.Value{"": snowed.NullValue()})); err == nil {
 		t.Error("expected error for empty object key")

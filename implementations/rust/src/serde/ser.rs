@@ -28,6 +28,11 @@ impl ser::Error for SerError {
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Encodes a `Serialize` value into Snowed binary bytes.
+///
+/// Arrays and Objects nested deeper than [`crate::DEFAULT_MAX_DEPTH`] are an
+/// error (§7.2), so the output is always accepted by
+/// [`from_bytes`](crate::serde::from_bytes); use [`Serializer::with_max_depth`]
+/// to change the limit.
 pub fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
     let mut s = Serializer::new();
     value.serialize(&mut s)?;
@@ -39,9 +44,8 @@ pub fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
 /// A serde `Serializer` that writes Snowed binary data.
 pub struct Serializer {
     out: Vec<u8>,
-    // For tuple-variant: we need to close an outer object after the inner array.
-    // We use a stack of pending closers.
-    closers: Vec<u8>,
+    depth: usize,
+    max_depth: usize,
 }
 
 impl Default for Serializer {
@@ -50,7 +54,13 @@ impl Default for Serializer {
 
 impl Serializer {
     pub fn new() -> Self {
-        Self { out: Vec::new(), closers: Vec::new() }
+        Self::with_max_depth(crate::DEFAULT_MAX_DEPTH)
+    }
+
+    /// Creates a serializer that rejects Arrays and Objects nested deeper
+    /// than `max_depth` (the root container is depth 1; §7.2).
+    pub fn with_max_depth(max_depth: usize) -> Self {
+        Self { out: Vec::new(), depth: 0, max_depth }
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
@@ -58,6 +68,23 @@ impl Serializer {
     }
 
     fn push(&mut self, b: u8) { self.out.push(b); }
+
+    /// Writes a container's type byte one level deeper, failing past
+    /// `max_depth`. Every call is paired with a `close`.
+    fn open(&mut self, type_byte: u8) -> Result<(), SerError> {
+        if self.depth >= self.max_depth {
+            return Err(SerError(format!("nesting depth exceeds maximum of {}", self.max_depth)));
+        }
+        self.depth += 1;
+        self.push(type_byte);
+        Ok(())
+    }
+
+    /// Writes a container's terminator and leaves its level.
+    fn close(&mut self, terminator: u8) {
+        self.depth -= 1;
+        self.push(terminator);
+    }
 
     fn push_le64(&mut self, v: u64) { self.out.extend_from_slice(&v.to_le_bytes()); }
 
@@ -222,15 +249,15 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         variant: &'static str,
         value: &T,
     ) -> Result<(), SerError> {
-        self.push(0x80);
+        self.open(0x80)?;
         self.write_key(variant)?;
         value.serialize(&mut *self)?;
-        self.push(0x00);
+        self.close(0x00);
         Ok(())
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self, SerError> {
-        self.push(0x40);
+        self.open(0x40)?;
         Ok(self)
     }
 
@@ -249,22 +276,20 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         variant: &'static str,
         _len: usize,
     ) -> Result<Self, SerError> {
-        // Encode as { variant: [ ... ] }
-        self.push(0x80);
+        // Encode as { variant: [ ... ] }; SerializeTupleVariant::end closes both.
+        self.open(0x80)?;
         self.write_key(variant)?;
-        self.push(0x40); // inner array
-        // After the array ends we need to close the outer object.
-        self.closers.push(0x00);
+        self.open(0x40)?;
         Ok(self)
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<MapState<'a>, SerError> {
-        self.push(0x80);
+        self.open(0x80)?;
         Ok(MapState { ser: self, pending_key: None })
     }
 
     fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self, SerError> {
-        self.push(0x80);
+        self.open(0x80)?;
         Ok(self)
     }
 
@@ -275,11 +300,10 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         variant: &'static str,
         _len: usize,
     ) -> Result<Self, SerError> {
-        // Encode as { variant: { ... } }
-        self.push(0x80);
+        // Encode as { variant: { ... } }; SerializeStructVariant::end closes both.
+        self.open(0x80)?;
         self.write_key(variant)?;
-        self.push(0x80); // inner struct object
-        self.closers.push(0x00); // outer object closer
+        self.open(0x80)?;
         Ok(self)
     }
 
@@ -300,11 +324,7 @@ impl ser::SerializeSeq for &mut Serializer {
     }
 
     fn end(self) -> Result<(), SerError> {
-        self.push(0xFF); // sentinel
-        // Apply any pending closers (e.g. outer object for tuple_variant).
-        while let Some(closer) = self.closers.pop() {
-            self.push(closer);
-        }
+        self.close(0xFF); // sentinel
         Ok(())
     }
 }
@@ -333,7 +353,11 @@ impl ser::SerializeTupleVariant for &mut Serializer {
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
         ser::SerializeSeq::serialize_element(self, value)
     }
-    fn end(self) -> Result<(), SerError> { ser::SerializeSeq::end(self) }
+    fn end(self) -> Result<(), SerError> {
+        self.close(0xFF); // inner array
+        self.close(0x00); // outer { variant: ... } object
+        Ok(())
+    }
 }
 
 // ── SerializeStruct / StructVariant (use `Self`) ──────────────────────────────
@@ -352,11 +376,7 @@ impl ser::SerializeStruct for &mut Serializer {
     }
 
     fn end(self) -> Result<(), SerError> {
-        self.push(0x00);
-        // Apply any pending closers (outer object for struct_variant).
-        while let Some(closer) = self.closers.pop() {
-            self.push(closer);
-        }
+        self.close(0x00);
         Ok(())
     }
 }
@@ -374,7 +394,9 @@ impl ser::SerializeStructVariant for &mut Serializer {
     }
 
     fn end(self) -> Result<(), SerError> {
-        ser::SerializeStruct::end(self)
+        self.close(0x00); // inner struct object
+        self.close(0x00); // outer { variant: ... } object
+        Ok(())
     }
 }
 
@@ -417,7 +439,7 @@ impl ser::SerializeMap for MapState<'_> {
     }
 
     fn end(self) -> Result<(), SerError> {
-        self.ser.push(0x00);
+        self.ser.close(0x00);
         Ok(())
     }
 }

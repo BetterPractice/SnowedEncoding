@@ -42,7 +42,7 @@ class SnowedFormat(
     // ── BinaryFormat ──────────────────────────────────────────────────────────
 
     override fun <T> encodeToByteArray(serializer: SerializationStrategy<T>, value: T): ByteArray {
-        val writer = SnowedWriter()
+        val writer = SnowedWriter(configuration.maxDepth)
         encodeTo(writer, serializer, value)
         return writer.toByteArray()
     }

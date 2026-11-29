@@ -40,7 +40,7 @@ Patient? back = SnowedSerializer.Deserialize<Patient>(bytes);
 
 Stream overloads exist for both directions, including `SerializeAsync` and `DeserializeAsync`, so large payloads never need to be buffered in full.
 
-`SnowedSerializerOptions` controls naming policy, converters, and how unknown fields and duplicate keys are handled. Custom types implement `SnowedConverter<T>`.
+`SnowedSerializerOptions` controls naming policy, converters, how unknown fields and duplicate keys are handled, and `MaxDepth` (default 64), the maximum nesting of Arrays and Objects. `MaxDepth` applies to encoding as well as decoding, so `Serialize` and `Encode` throw `SnowedException` rather than write a document that `Deserialize` with the same options would reject. Custom types implement `SnowedConverter<T>`.
 
 ## Document model
 

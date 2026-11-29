@@ -15,11 +15,14 @@ internal sealed class ReflectionSerializer
 
     // ── Serialization ─────────────────────────────────────────────────────
 
+    /// <param name="value">The CLR value to convert.</param>
+    /// <param name="depth">
+    /// Number of containers enclosing <paramref name="value"/>. Only Arrays and Objects count
+    /// (§7.2), so the check lives in <see cref="SerializeComplex"/>. Checking here, while the
+    /// tree is built, also stops a self-referential object graph before it overflows the stack.
+    /// </param>
     internal SnowedValue Serialize(object? value, int depth = 0)
     {
-        if (depth > _options.MaxDepth)
-            throw new SnowedException($"Maximum serialization depth {_options.MaxDepth} exceeded");
-
         if (value is null) return SnowedNull.Instance;
 
         Type type = value.GetType();
@@ -57,6 +60,10 @@ internal sealed class ReflectionSerializer
     private SnowedValue SerializeComplex(object value, Type type, int depth)
     {
         // Nullable<T> is unwrapped before this point (null check at top handles null)
+
+        // Every path below produces an Array or Object; the root container is depth 1.
+        if (depth >= _options.MaxDepth)
+            throw new SnowedException($"Maximum nesting depth {_options.MaxDepth} exceeded");
 
         // Dictionary<string, TValue>
         if (TryGetStringDictionary(value, type, out var dictItems))

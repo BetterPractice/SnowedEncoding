@@ -17,6 +17,28 @@ type marshalError struct{ msg string }
 
 func (e *marshalError) Error() string { return "snowed: " + e.msg }
 
+// encodeState carries the output stream and the current nesting depth through
+// an encode. It embeds the io.Writer so the write helpers accept it directly.
+type encodeState struct {
+	io.Writer
+	depth    int
+	maxDepth int
+}
+
+// enter records entry into an Array or Object, failing past maxDepth (§7.2).
+// The root container is depth 1; scalars don't count. Because pointers are
+// followed during reflection, this also stops a self-referential structure
+// before it can exhaust the stack. Callers must defer w.leave().
+func (w *encodeState) enter() error {
+	if w.depth >= w.maxDepth {
+		return &marshalError{fmt.Sprintf("nesting depth exceeds maximum of %d", w.maxDepth)}
+	}
+	w.depth++
+	return nil
+}
+
+func (w *encodeState) leave() { w.depth-- }
+
 // ── Low-level write helpers ──────────────────────────────────────────────────
 
 func writeByte(w io.Writer, b byte) error {
@@ -42,7 +64,7 @@ func writeBytesWithLength(w io.Writer, b []byte) error {
 // ── Value encoder ────────────────────────────────────────────────────────────
 
 // encodeValue writes a snowed.Value to w.
-func encodeValue(w io.Writer, v Value) error {
+func encodeValue(w *encodeState, v Value) error {
 	switch v.Type {
 	case TypeNull:
 		return writeByte(w, 0x00)
@@ -106,6 +128,10 @@ func encodeValue(w io.Writer, v Value) error {
 		return err
 
 	case TypeArray:
+		if err := w.enter(); err != nil {
+			return err
+		}
+		defer w.leave()
 		if err := writeByte(w, 0x40); err != nil {
 			return err
 		}
@@ -117,6 +143,10 @@ func encodeValue(w io.Writer, v Value) error {
 		return writeByte(w, 0xFF)
 
 	case TypeObject:
+		if err := w.enter(); err != nil {
+			return err
+		}
+		defer w.leave()
 		if err := writeByte(w, 0x80); err != nil {
 			return err
 		}
@@ -154,7 +184,7 @@ func encodeValue(w io.Writer, v Value) error {
 // ── Reflection-based struct encoder ─────────────────────────────────────────
 
 // encodeReflect encodes an arbitrary Go value via reflection.
-func encodeReflect(w io.Writer, v reflect.Value) error {
+func encodeReflect(w *encodeState, v reflect.Value) error {
 	// Dereference pointers; nil pointer → Null.
 	for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
 		if v.IsNil() {
@@ -273,7 +303,11 @@ func encodeString(w io.Writer, s string) error {
 	return writeBytesWithLength(w, []byte(s))
 }
 
-func encodeSlice(w io.Writer, v reflect.Value) error {
+func encodeSlice(w *encodeState, v reflect.Value) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
 	if err := writeByte(w, 0x40); err != nil {
 		return err
 	}
@@ -285,10 +319,14 @@ func encodeSlice(w io.Writer, v reflect.Value) error {
 	return writeByte(w, 0xFF)
 }
 
-func encodeMap(w io.Writer, v reflect.Value) error {
+func encodeMap(w *encodeState, v reflect.Value) error {
 	if v.Type().Key().Kind() != reflect.String {
 		return &marshalError{fmt.Sprintf("map key type must be string, got %s", v.Type().Key())}
 	}
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
 	if err := writeByte(w, 0x80); err != nil {
 		return err
 	}
@@ -319,7 +357,11 @@ func encodeMap(w io.Writer, v reflect.Value) error {
 	return writeByte(w, 0x00)
 }
 
-func encodeStruct(w io.Writer, v reflect.Value) error {
+func encodeStruct(w *encodeState, v reflect.Value) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
 	t := v.Type()
 
 	// Collect fields that will be written.
@@ -374,7 +416,7 @@ func encodeStruct(w io.Writer, v reflect.Value) error {
 }
 
 // encodeFieldValue applies tag modifiers (decimal, uuid) before encoding.
-func encodeFieldValue(w io.Writer, v reflect.Value, tag fieldTag) error {
+func encodeFieldValue(w *encodeState, v reflect.Value, tag fieldTag) error {
 	// Dereference pointers.
 	for v.Kind() == reflect.Ptr {
 		if v.IsNil() {

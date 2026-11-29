@@ -22,7 +22,7 @@ mod encode;
 mod value;
 
 pub use decode::{decode, decode_with_max_depth, DecodeError, DEFAULT_MAX_DEPTH};
-pub use encode::{encode, EncodeError};
+pub use encode::{encode, encode_with_max_depth, EncodeError};
 pub use value::SnowedValue;
 
 #[cfg(feature = "serde")]

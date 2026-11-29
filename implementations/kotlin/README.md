@@ -305,10 +305,12 @@ This is useful for schema evolution, e.g. when a peer adds an enum constant.
 **Type:** `Int`
 **Default:** `64`
 
-Maximum nesting depth of Arrays and Objects (spec §7.2). The root container is
-depth 1, and scalars don't count. Exceeding it is a `SnowedDecodeException`.
-This guards against stack overflows from pathologically or maliciously nested
-documents. Must be at least 1.
+Maximum nesting depth of Arrays and Objects (spec §7.2), enforced in both
+directions. The root container is depth 1, and scalars don't count. Exceeding
+it is a `SnowedDecodeException` when decoding, which guards against stack
+overflows from malicious documents, and a `SnowedEncodeException` when
+encoding, so you never write data that a default decoder (Kotlin or any other
+implementation) can't read. Raise it on every side together. Must be at least 1.
 
 ### `classDiscriminator`
 

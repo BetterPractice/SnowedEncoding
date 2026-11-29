@@ -42,8 +42,11 @@ public sealed class SnowedSerializerOptions
     public DuplicateKeyHandling DuplicateKeyHandling { get; set; } = DuplicateKeyHandling.LastWins;
 
     /// <summary>
-    /// Maximum nesting depth before a <see cref="SnowedException"/> is thrown.
-    /// Guards against stack overflows from pathologically nested documents.
+    /// Maximum nesting depth of Arrays and Objects (§7.2) before a <see cref="SnowedException"/>
+    /// is thrown, when encoding as well as decoding. The root container is depth 1; scalars don't
+    /// count. Because both directions use the same limit, the serializer never writes a document
+    /// that it would refuse to read back. Guards against stack overflows from pathologically
+    /// nested documents and self-referential object graphs.
     /// </summary>
     public int MaxDepth { get; set; } = 64;
 

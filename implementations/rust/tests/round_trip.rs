@@ -7,7 +7,9 @@ use alloc::{
     vec::Vec,
 };
 
-use snowed::{decode, decode_with_max_depth, encode, DecodeError, EncodeError, SnowedValue};
+use snowed::{
+    decode, decode_with_max_depth, encode, encode_with_max_depth, DecodeError, EncodeError, SnowedValue,
+};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -529,6 +531,55 @@ fn error_depth_limit_exceeded() {
 fn depth_limit_configurable() {
     assert_eq!(decode_with_max_depth(&nested_arrays(3, &[]), 2), Err(DecodeError::DepthLimitExceeded));
     assert!(decode_with_max_depth(&nested_arrays(100, &[]), 100).is_ok());
+}
+
+/// `depth` nested containers, alternating Object and Array, around a scalar.
+fn nested_values(depth: usize) -> SnowedValue {
+    let mut value = SnowedValue::Bool(true);
+    for i in 0..depth {
+        value = if i % 2 == 0 {
+            let mut map = BTreeMap::new();
+            map.insert("x".to_string(), value);
+            SnowedValue::Object(map)
+        } else {
+            SnowedValue::Array(vec![value])
+        };
+    }
+    value
+}
+
+#[test]
+fn encode_depth_limit_allows_max_depth() {
+    let value = nested_values(64);
+    let bytes = encode(&value).unwrap();
+    assert_eq!(decode(&bytes).unwrap(), value);
+}
+
+#[test]
+fn error_encode_depth_limit_exceeded() {
+    assert_eq!(encode(&nested_values(65)), Err(EncodeError::DepthLimitExceeded));
+    assert_eq!(
+        encode(&SnowedValue::Array(vec![nested_values(64)])),
+        Err(EncodeError::DepthLimitExceeded)
+    );
+}
+
+#[test]
+fn encode_depth_limit_configurable() {
+    assert!(encode_with_max_depth(&nested_values(3), 3).is_ok());
+    assert_eq!(encode_with_max_depth(&nested_values(4), 3), Err(EncodeError::DepthLimitExceeded));
+    let value = nested_values(100);
+    let bytes = encode_with_max_depth(&value, 100).unwrap();
+    assert_eq!(decode_with_max_depth(&bytes, 100).unwrap(), value);
+}
+
+#[test]
+fn encode_depth_limit_ignores_scalars() {
+    // A scalar root needs no depth; one container of scalars is depth 1.
+    assert!(encode_with_max_depth(&SnowedValue::Int64(1), 0).is_ok());
+    assert_eq!(encode_with_max_depth(&SnowedValue::Array(vec![]), 0), Err(EncodeError::DepthLimitExceeded));
+    let flat = SnowedValue::Array(vec![SnowedValue::Null, SnowedValue::String("a".into())]);
+    assert!(encode_with_max_depth(&flat, 1).is_ok());
 }
 
 #[test]

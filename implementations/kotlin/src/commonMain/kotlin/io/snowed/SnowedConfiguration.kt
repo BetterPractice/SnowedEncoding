@@ -102,7 +102,10 @@ class SnowedConfiguration internal constructor(builder: Builder) {
          * Null for a non-nullable property, or an unknown name for an enum property.
          */
         var coerceInputValues: Boolean = false
-        /** Maximum nesting depth of Arrays and Objects (spec §7.2). The root container is depth 1. */
+        /**
+         * Maximum nesting depth of Arrays and Objects (spec §7.2), for both decoding and
+         * encoding. The root container is depth 1; scalars don't count.
+         */
         var maxDepth: Int = 64
         /** Object key used for the class discriminator in polymorphic encoding. */
         var classDiscriminator: String = "type"

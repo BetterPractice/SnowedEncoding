@@ -177,7 +177,7 @@ assert isinstance(back, snowed.SnowedValue.Object)
 
 ## Configuration
 
-All encode and decode functions accept a `max_depth` keyword argument (default: 64). Decoding a structure nested deeper than `max_depth` raises `SnowedDecodeError`.
+All encode and decode functions accept a `max_depth` keyword argument (default: 64). Arrays and Objects (including dataclasses) count toward the depth, the root container is depth 1, and scalars don't count. Encoding a structure nested deeper than `max_depth` raises `SnowedEncodeError`, so `dumps` never produces bytes that `loads` with the same limit rejects. Decoding one raises `SnowedDecodeError`.
 
 ```python
 data = snowed.dumps(obj, max_depth=128)

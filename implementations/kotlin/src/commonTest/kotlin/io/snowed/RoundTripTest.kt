@@ -415,7 +415,7 @@ class ConfigurationTest {
             if (depth == 0) SnowedValue.Null
             else SnowedValue.Array(listOf(nest(depth - 1)))
         val deep = nest(65)
-        val writer = SnowedWriter()
+        val writer = SnowedWriter(maxDepth = 100) // the encoder would refuse to write it
         writer.writeValue(deep)
         val snowed = SnowedFormat { maxDepth = 64 }
         assertFailsWith<SnowedDecodeException> {

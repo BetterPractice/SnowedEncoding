@@ -13,6 +13,16 @@ from ._types import (
 )
 
 
+def _check_depth(depth: int, max_depth: int) -> None:
+    """Raise if opening a container inside *depth* others would exceed *max_depth*.
+
+    Spec §7.2: the root container is depth 1 and scalars don't count, so a
+    container is allowed only while ``depth < max_depth``.
+    """
+    if depth >= max_depth:
+        raise SnowedEncodeError(f"Maximum nesting depth {max_depth} exceeded")
+
+
 class SnowedWriter:
     """Builds Snowed wire bytes into an in-memory buffer."""
 
@@ -110,7 +120,12 @@ class SnowedWriter:
 
     # ── SnowedValue dispatch ──────────────────────────────────────────────────
 
-    def write_value(self, value: SnowedValue) -> None:
+    def write_value(self, value: SnowedValue, *, depth: int = 0, max_depth: int = 64) -> None:
+        """Write a :class:`SnowedValue` tree.
+
+        *depth* is the number of containers already open around *value*; an
+        Array or Object at ``depth >= max_depth`` raises (spec §7.2).
+        """
         if isinstance(value, _SVNull):
             self.write_null()
         elif isinstance(value, _SVBool):
@@ -132,15 +147,17 @@ class SnowedWriter:
         elif isinstance(value, _SVUuid):
             self.write_uuid(value.bytes_)
         elif isinstance(value, _SVArray):
+            _check_depth(depth, max_depth)
             self.write_array_begin()
             for elem in value.elements:
-                self.write_value(elem)
+                self.write_value(elem, depth=depth + 1, max_depth=max_depth)
             self.write_array_end()
         elif isinstance(value, _SVObject):
+            _check_depth(depth, max_depth)
             self.write_object_begin()
             for k, v in value.entries.items():
                 self.write_key(k)
-                self.write_value(v)
+                self.write_value(v, depth=depth + 1, max_depth=max_depth)
             self.write_object_end()
         else:
             raise SnowedEncodeError(

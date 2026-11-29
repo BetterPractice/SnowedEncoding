@@ -490,8 +490,10 @@ func assignFieldValue(v Value, dst reflect.Value, tag fieldTag) error {
 // unmarshalIntoUnmarshaler re-encodes a Value and calls UnmarshalSnowed.
 func unmarshalIntoUnmarshaler(v Value, u Unmarshaler) error {
 	// Use an in-memory buffer to produce the bytes.
+	// v already passed the decoder's depth check, which may be above the
+	// encoder default, so don't limit the re-encode.
 	buf := &bytesBuffer{}
-	if err := encodeValue(buf, v); err != nil {
+	if err := encodeValue(&encodeState{Writer: buf, maxDepth: math.MaxInt}, v); err != nil {
 		return err
 	}
 	return u.UnmarshalSnowed(buf.b)

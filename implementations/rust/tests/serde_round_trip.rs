@@ -566,9 +566,31 @@ fn nested_arrays(depth: usize) -> Vec<u8> {
     bytes
 }
 
-#[derive(Deserialize)]
-#[allow(dead_code)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Nest(Vec<Nest>);
+
+/// `depth` nested arrays: `Nest(vec![Nest(vec![...])])`.
+fn nest(depth: usize) -> Nest {
+    let mut n = Nest(vec![]);
+    for _ in 1..depth {
+        n = Nest(vec![n]);
+    }
+    n
+}
+
+/// A recursive struct reached through `Box`, so each level is one Object.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Node {
+    child: Option<Box<Node>>,
+}
+
+fn node(depth: usize) -> Node {
+    let mut n = Node { child: None };
+    for _ in 1..depth {
+        n = Node { child: Some(Box::new(n)) };
+    }
+    n
+}
 
 #[test]
 fn depth_limit() {
@@ -587,6 +609,78 @@ fn depth_limit_configurable() {
     let bytes = nested_arrays(3);
     let mut de = snowed::serde::Deserializer::with_max_depth(&bytes, 2);
     assert!(Nest::deserialize(&mut de).is_err());
+}
+
+#[test]
+fn serialize_depth_limit_allows_max_depth() {
+    let bytes = to_bytes(&nest(64)).unwrap();
+    assert_eq!(bytes, nested_arrays(64));
+    assert_eq!(from_bytes::<Nest>(&bytes).unwrap(), nest(64));
+    let bytes = to_bytes(&node(64)).unwrap();
+    assert_eq!(from_bytes::<Node>(&bytes).unwrap(), node(64));
+}
+
+#[test]
+fn serialize_depth_limit_exceeded() {
+    assert!(to_bytes(&nest(65)).is_err());
+    assert!(to_bytes(&node(65)).is_err());
+    // A map counts as a container.
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("x".to_string(), nest(64));
+    assert!(to_bytes(&m).is_err());
+}
+
+#[test]
+fn serialize_depth_limit_configurable() {
+    use serde::Serialize as _;
+    let mut ser = snowed::serde::Serializer::with_max_depth(3);
+    assert!(nest(3).serialize(&mut ser).is_ok());
+    let mut ser = snowed::serde::Serializer::with_max_depth(3);
+    assert!(nest(4).serialize(&mut ser).is_err());
+
+    let mut ser = snowed::serde::Serializer::with_max_depth(100);
+    node(100).serialize(&mut ser).unwrap();
+    let bytes = ser.into_bytes();
+    let mut de = snowed::serde::Deserializer::with_max_depth(&bytes, 100);
+    assert_eq!(Node::deserialize(&mut de).unwrap(), node(100));
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+enum Variants {
+    Tuple(Vec<i64>, i64),
+    Struct { inner: Vec<i64>, n: i64 },
+    Newtype(Vec<i64>),
+}
+
+#[test]
+fn variants_count_both_containers() {
+    use serde::Serialize as _;
+    // `{ "Tuple": [[1], 2] }` is three containers deep.
+    let v = Variants::Tuple(vec![1], 2);
+    let mut ser = snowed::serde::Serializer::with_max_depth(3);
+    assert!(v.serialize(&mut ser).is_ok());
+    let mut ser = snowed::serde::Serializer::with_max_depth(2);
+    assert!(v.serialize(&mut ser).is_err());
+    // `{ "Struct": { "inner": [1], "n": 2 } }` is three too.
+    let v = Variants::Struct { inner: vec![1], n: 2 };
+    let mut ser = snowed::serde::Serializer::with_max_depth(3);
+    assert!(v.serialize(&mut ser).is_ok());
+    let mut ser = snowed::serde::Serializer::with_max_depth(2);
+    assert!(v.serialize(&mut ser).is_err());
+}
+
+#[test]
+fn variants_with_container_fields_roundtrip() {
+    // Regression: the outer `{ variant: ... }` object used to be closed by
+    // the first nested container's end, corrupting the output.
+    for v in [
+        Variants::Tuple(vec![1], 2),
+        Variants::Struct { inner: vec![1], n: 2 },
+        Variants::Newtype(vec![1, 2]),
+    ] {
+        let bytes = to_bytes(&v).unwrap();
+        assert_eq!(from_bytes::<Variants>(&bytes).unwrap(), v);
+    }
 }
 
 // ── Ignored / unknown fields (exercises skip_value / deserialize_ignored_any) ─

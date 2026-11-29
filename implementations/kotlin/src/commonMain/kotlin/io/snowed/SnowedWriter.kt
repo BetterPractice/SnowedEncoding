@@ -10,10 +10,20 @@ internal interface ByteSink {
  * Low-level writer that sends Snowed wire bytes to a [ByteSink] as they are produced.
  * All multi-byte values are little-endian per the spec.
  */
-internal class SnowedWriter(private val sink: ByteSink) {
+internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: Int = 64) {
 
     /** Writes to an in-memory buffer; read it back with [toByteArray]. */
-    constructor() : this(ByteArrayBuilder())
+    constructor(maxDepth: Int = 64) : this(ByteArrayBuilder(), maxDepth)
+
+    /**
+     * Current Array/Object nesting (§7.2). Checked here so typed values, [SnowedValue] trees
+     * and mixes of the two share one count, and nothing is written that a decoder would reject.
+     */
+    private var depth = 0
+
+    private fun enter() {
+        if (++depth > maxDepth) throw SnowedEncodeException("Maximum nesting depth ($maxDepth) exceeded")
+    }
 
     /** Type byte plus an 8-byte payload, sent to the sink in one call. */
     private val header = ByteArray(9)
@@ -48,13 +58,14 @@ internal class SnowedWriter(private val sink: ByteSink) {
         writeBlob(0x13, bytes)
     }
 
-    fun writeArrayBegin() { sink.write(0x40) }
-    fun writeArrayEnd()   { sink.write(0xFF) }
+    fun writeArrayBegin() { enter(); sink.write(0x40) }
+    fun writeArrayEnd()   { sink.write(0xFF); depth-- }
 
-    fun writeObjectBegin() { sink.write(0x80) }
+    fun writeObjectBegin() { enter(); sink.write(0x80) }
 
     fun writeObjectEnd() {
         sink.write(0x00) // zero-length key terminates object
+        depth--
     }
 
     /** Writes an object key: 1–255 UTF-8 bytes (§6). An empty key would terminate the object. */

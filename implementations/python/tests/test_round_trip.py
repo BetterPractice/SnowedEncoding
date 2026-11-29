@@ -697,3 +697,101 @@ class TestErrors:
     def test_naive_datetime_raises(self):
         with pytest.raises(SnowedEncodeError):
             snowed.dumps(datetime.datetime(2024, 1, 1))
+
+
+# ── Encode depth limit (spec §7.2) ────────────────────────────────────────────
+
+@dataclass
+class _DepthNode:
+    child: "_DepthNode | None" = None
+
+
+def _nested_lists(depth: int):
+    value: object = True
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _nested_dicts(depth: int):
+    value: object = 1
+    for _ in range(depth):
+        value = {"x": value}
+    return value
+
+
+def _nested_dataclasses(depth: int) -> _DepthNode:
+    node = _DepthNode()
+    for _ in range(depth - 1):
+        node = _DepthNode(child=node)
+    return node
+
+
+def _nested_values(depth: int) -> SnowedValue:
+    value: SnowedValue = SnowedValue.Bool(True)
+    for i in range(depth):
+        value = SnowedValue.Array([value]) if i % 2 else SnowedValue.Object({"x": value})
+    return value
+
+
+_DEPTH_BUILDERS = [
+    pytest.param(_nested_lists, id="list"),
+    pytest.param(_nested_dicts, id="dict"),
+    pytest.param(_nested_dataclasses, id="dataclass"),
+    pytest.param(_nested_values, id="snowed_value"),
+]
+
+
+class TestEncodeDepth:
+
+    @pytest.mark.parametrize("build", _DEPTH_BUILDERS)
+    def test_64_containers_encode_and_decode(self, build):
+        data = snowed.dumps(build(64))
+        snowed.loads(data)
+        snowed.loads_value(data)
+
+    @pytest.mark.parametrize("build", _DEPTH_BUILDERS)
+    def test_65_containers_raise_on_encode(self, build):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(build(65))
+        with pytest.raises(SnowedEncodeError):
+            snowed.dump(build(65), io.BytesIO())
+
+    @pytest.mark.parametrize("build", _DEPTH_BUILDERS)
+    def test_custom_max_depth(self, build):
+        snowed.dumps(build(3), max_depth=3)
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(build(4), max_depth=3)
+        data = snowed.dumps(build(100), max_depth=100)
+        snowed.loads(data, max_depth=100)
+
+    def test_scalars_do_not_count(self):
+        # One container holding scalars is depth 1.
+        snowed.dumps([1, "a", None], max_depth=1)
+        snowed.dumps(SnowedValue.Array([SnowedValue.Null()]), max_depth=1)
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps([[1]], max_depth=1)
+
+    def test_scalar_root_with_zero_limit(self):
+        assert snowed.dumps(5, max_depth=0) == wire("04 05 00 00 00 00 00 00 00")
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps([], max_depth=0)
+
+    def test_snowed_value_inside_python_containers_counts(self):
+        # Depth carries across the boundary from Python lists into a SnowedValue tree.
+        inner = _nested_values(32)
+        snowed.loads(snowed.dumps(_wrap(inner, 32)))
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(_wrap(inner, 33))
+
+    def test_self_referential_list_raises_encode_error(self):
+        loop: list = []
+        loop.append(loop)
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(loop)
+
+
+def _wrap(value: object, depth: int) -> object:
+    for _ in range(depth):
+        value = [value]
+    return value

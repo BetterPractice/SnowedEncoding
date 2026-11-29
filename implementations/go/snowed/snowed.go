@@ -65,6 +65,8 @@ type Unmarshaler interface {
 }
 
 // Marshal encodes v into Snowed binary format and returns the bytes.
+// Arrays and Objects nested deeper than [DefaultMaxDepth] are an error; use an
+// [Encoder] with [Encoder.SetMaxDepth] to change the limit.
 func Marshal(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := NewEncoder(&buf)
@@ -91,19 +93,28 @@ func Unmarshal(data []byte, v any) error {
 
 // Encoder writes Snowed-encoded values to an output stream.
 type Encoder struct {
-	w io.Writer
+	w        io.Writer
+	maxDepth int
 }
 
 // NewEncoder returns a new Encoder that writes to w.
-func NewEncoder(w io.Writer) *Encoder { return &Encoder{w: w} }
+func NewEncoder(w io.Writer) *Encoder { return &Encoder{w: w, maxDepth: DefaultMaxDepth} }
+
+// SetMaxDepth sets the maximum nesting depth of Arrays and Objects (§7.2).
+// The root container counts as depth 1; scalars don't count. The default is
+// DefaultMaxDepth (64), the same as [Decoder], so an Encoder never writes a
+// document that a default Decoder rejects. Encoding a value nested deeper
+// returns an error.
+func (e *Encoder) SetMaxDepth(n int) { e.maxDepth = n }
 
 // Encode encodes v and writes the Snowed encoding to the stream.
 func (e *Encoder) Encode(v any) error {
+	st := &encodeState{Writer: e.w, maxDepth: e.maxDepth}
 	// snowed.Value goes through the value path directly.
 	if sv, ok := v.(Value); ok {
-		return encodeValue(e.w, sv)
+		return encodeValue(st, sv)
 	}
-	return encodeReflect(e.w, reflect.ValueOf(v))
+	return encodeReflect(st, reflect.ValueOf(v))
 }
 
 // Decoder reads and decodes Snowed-encoded values from an input stream.

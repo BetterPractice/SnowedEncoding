@@ -343,6 +343,28 @@ class InteropTest {
         assertFailsWith<IllegalArgumentException> { SnowedFormat { maxDepth = 0 } }
     }
 
+    @Serializable private data class Node(val child: Node? = null, val n: Int = 0)
+
+    private fun chain(containers: Int): Node { var n = Node(); repeat(containers - 1) { n = Node(n) }; return n }
+    private fun nestedArrays(depth: Int): SnowedValue =
+        (1 until depth).fold<Int, SnowedValue>(SnowedValue.Array(listOf(SnowedValue.Int64(1)))) { v, _ -> SnowedValue.Array(listOf(v)) }
+
+    @Test fun encoderEnforcesDepthLimit() {
+        // Typed: 64 nested objects encode and decode; 65 don't encode.
+        assertEquals(chain(64), f.decodeFromByteArray<Node>(f.encodeToByteArray(chain(64))))
+        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(chain(65)) }
+        assertFailsWith<SnowedEncodeException> { f.encodeTo(java.io.ByteArrayOutputStream(), chain(65)) }
+        // SnowedValue, and a SnowedValue nested inside a typed list: one shared count.
+        f.encodeToByteArray<SnowedValue>(nestedArrays(64))
+        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray<SnowedValue>(nestedArrays(65)) }
+        f.encodeToByteArray(listOf(nestedArrays(63)))
+        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(listOf(nestedArrays(64))) }
+        // A custom limit applies to both directions.
+        val deep = SnowedFormat { maxDepth = 100 }
+        assertEquals(chain(100), deep.decodeFromByteArray<Node>(deep.encodeToByteArray(chain(100))))
+        assertFailsWith<SnowedEncodeException> { deep.encodeToByteArray(chain(101)) }
+    }
+
     // ── 21: streams ───────────────────────────────────────────────────────────
 
     @Test fun decodeFromStreamReadsOneValue() {

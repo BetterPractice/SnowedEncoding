@@ -18,14 +18,17 @@ from ._types import (
     SnowedValue,
     _UInt64Marker,
 )
-from ._writer import SnowedWriter
+from ._writer import SnowedWriter, _check_depth
 
 
 def encode(obj: object, writer: SnowedWriter, *, depth: int = 0, max_depth: int = 64) -> None:
-    """Encode *obj* into *writer*, raising :exc:`SnowedEncodeError` on failure."""
-    if depth > max_depth:
-        raise SnowedEncodeError(f"Maximum encoding depth {max_depth} exceeded")
+    """Encode *obj* into *writer*, raising :exc:`SnowedEncodeError` on failure.
 
+    *depth* is the number of containers (Arrays and Objects) enclosing *obj*.
+    Per spec §7.2 the root container is depth 1 and scalars don't count, so
+    a container is rejected when ``depth >= max_depth`` (the same rule the
+    decoder uses).
+    """
     # None
     if obj is None:
         writer.write_null()
@@ -57,7 +60,7 @@ def encode(obj: object, writer: SnowedWriter, *, depth: int = 0, max_depth: int 
 
     # Type-preserving SnowedValue tree
     elif isinstance(obj, SnowedValue):
-        writer.write_value(obj)
+        writer.write_value(obj, depth=depth, max_depth=max_depth)
 
     # Standard library types with natural Snowed mappings
     elif isinstance(obj, datetime.datetime):
@@ -77,12 +80,14 @@ def encode(obj: object, writer: SnowedWriter, *, depth: int = 0, max_depth: int 
         writer.write_string(obj)
 
     elif isinstance(obj, (list, tuple)):
+        _check_depth(depth, max_depth)
         writer.write_array_begin()
         for item in obj:
             encode(item, writer, depth=depth + 1, max_depth=max_depth)
         writer.write_array_end()
 
     elif isinstance(obj, dict):
+        _check_depth(depth, max_depth)
         writer.write_object_begin()
         for k, v in obj.items():
             if not isinstance(k, str):
@@ -123,6 +128,7 @@ def _encode_dataclass(
     except Exception:
         hints = {}
 
+    _check_depth(depth, max_depth)
     writer.write_object_begin()
     for f in dataclasses.fields(obj):  # type: ignore[arg-type]
         value = getattr(obj, f.name)
