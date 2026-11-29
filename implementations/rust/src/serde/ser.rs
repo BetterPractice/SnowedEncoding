@@ -68,6 +68,10 @@ impl Serializer {
 
     fn write_key(&mut self, key: &str) -> Result<(), SerError> {
         let kb = key.as_bytes();
+        if kb.is_empty() {
+            // A 0x00 length byte is the object terminator (§6).
+            return Err(SerError("object key must not be empty".to_string()));
+        }
         if kb.len() > 255 {
             return Err(SerError(format!("key {:?} exceeds 255 bytes", key)));
         }
@@ -392,6 +396,9 @@ impl ser::SerializeMap for MapState<'_> {
         if buf.len() >= 9 && buf[0] == 0x11 {
             let s = core::str::from_utf8(&buf[9..])
                 .map_err(|_| SerError("map key not valid UTF-8".to_string()))?;
+            if s.is_empty() {
+                return Err(SerError("map key must not be empty".to_string()));
+            }
             if s.len() > 255 {
                 return Err(SerError(format!("map key exceeds 255 bytes: {:?}", s)));
             }

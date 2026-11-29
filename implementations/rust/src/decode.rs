@@ -13,7 +13,8 @@ pub enum DecodeError {
     UnexpectedEof,
     /// A String or Object key contained invalid UTF-8.
     InvalidUtf8,
-    /// A Decimal value's payload was not valid UTF-8.
+    /// A Decimal value's payload was not a decimal number in plain notation
+    /// (optional `-`, digits, optionally `.` and digits; §5.9).
     InvalidDecimalString,
     /// A UUID value's length field was not exactly 16.
     InvalidUuidLength(u64),
@@ -23,14 +24,27 @@ pub enum DecodeError {
     LengthOverflow,
     /// Trailing bytes remain after the root value was fully read.
     TrailingBytes,
+    /// Arrays and Objects were nested more deeply than the maximum depth (§7.2).
+    DepthLimitExceeded,
 }
+
+/// The default maximum nesting depth of Arrays and Objects (§7.2). The root
+/// container counts as depth 1; scalars don't count.
+pub const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// Decodes a single Snowed value from `input`.
 ///
 /// Returns the decoded [`SnowedValue`]. Trailing bytes after the root value
-/// are rejected with [`DecodeError::TrailingBytes`].
+/// are rejected with [`DecodeError::TrailingBytes`]. Containers nested deeper
+/// than [`DEFAULT_MAX_DEPTH`] are rejected with
+/// [`DecodeError::DepthLimitExceeded`].
 pub fn decode(input: &[u8]) -> Result<SnowedValue, DecodeError> {
-    let mut reader = Reader::new(input);
+    decode_with_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Like [`decode`], with a caller-chosen maximum nesting depth.
+pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<SnowedValue, DecodeError> {
+    let mut reader = Reader::new(input, max_depth);
     let value = reader.read_value()?;
     if reader.remaining() > 0 {
         return Err(DecodeError::TrailingBytes);
@@ -40,14 +54,37 @@ pub fn decode(input: &[u8]) -> Result<SnowedValue, DecodeError> {
 
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Returns true if `s` is a decimal in plain notation (§5.9): an optional
+/// `-`, one or more ASCII digits, and optionally `.` followed by one or more
+/// ASCII digits.
+pub(crate) fn is_plain_decimal(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match s.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (s, None),
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    digits(int) && frac.map_or(true, digits)
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    depth: usize,
+    max_depth: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+    fn new(data: &'a [u8], max_depth: usize) -> Self {
+        Self { data, pos: 0, depth: 0, max_depth }
+    }
+
+    fn enter(&mut self) -> Result<(), DecodeError> {
+        if self.depth >= self.max_depth {
+            return Err(DecodeError::DepthLimitExceeded);
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn remaining(&self) -> usize {
@@ -64,7 +101,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_le64(&mut self) -> Result<u64, DecodeError> {
-        if self.pos + 8 > self.data.len() {
+        if self.remaining() < 8 {
             return Err(DecodeError::UnexpectedEof);
         }
         let bytes: [u8; 8] = self.data[self.pos..self.pos + 8]
@@ -75,7 +112,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_bytes(&mut self, count: usize) -> Result<&'a [u8], DecodeError> {
-        if self.pos + count > self.data.len() {
+        if count > self.remaining() {
             return Err(DecodeError::UnexpectedEof);
         }
         let slice = &self.data[self.pos..self.pos + count];
@@ -148,7 +185,9 @@ impl<'a> Reader<'a> {
             0x12 => {
                 let bytes = self.read_length_prefixed()?;
                 let s = core::str::from_utf8(bytes)
-                    .map_err(|_| DecodeError::InvalidDecimalString)?;
+                    .ok()
+                    .filter(|s| is_plain_decimal(s))
+                    .ok_or(DecodeError::InvalidDecimalString)?;
                 Ok(SnowedValue::Decimal(s.to_string()))
             }
             0x13 => {
@@ -168,6 +207,7 @@ impl<'a> Reader<'a> {
 
             // ── Array family (0x40–0x7F) ─────────────────────────────────────
             0x40..=0x7F => {
+                self.enter()?;
                 let mut elements = Vec::new();
                 loop {
                     let next = self.read_byte()?;
@@ -176,11 +216,13 @@ impl<'a> Reader<'a> {
                     }
                     elements.push(self.read_value_with_type(next)?);
                 }
+                self.depth -= 1;
                 Ok(SnowedValue::Array(elements))
             }
 
             // ── Object family (0x80–0xFE) ────────────────────────────────────
             0x80..=0xFE => {
+                self.enter()?;
                 let mut map = BTreeMap::new();
                 loop {
                     let key_len = self.read_byte()?;
@@ -198,6 +240,7 @@ impl<'a> Reader<'a> {
                     let value = self.read_value_with_type(value_type)?;
                     map.insert(key, value);
                 }
+                self.depth -= 1;
                 Ok(SnowedValue::Object(map))
             }
 

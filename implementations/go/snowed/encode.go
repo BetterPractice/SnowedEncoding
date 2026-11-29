@@ -128,6 +128,9 @@ func encodeValue(w io.Writer, v Value) error {
 		sort.Strings(keys)
 		for _, k := range keys {
 			kb := []byte(k)
+			if len(kb) == 0 {
+				return &marshalError{"object key must not be empty"}
+			}
 			if len(kb) > 255 {
 				return &marshalError{fmt.Sprintf("object key %q exceeds 255 bytes", k)}
 			}
@@ -297,6 +300,9 @@ func encodeMap(w io.Writer, v reflect.Value) error {
 	sort.Strings(keys)
 	for _, k := range keys {
 		kb := []byte(k)
+		if len(kb) == 0 {
+			return &marshalError{"map key must not be empty"}
+		}
 		if len(kb) > 255 {
 			return &marshalError{fmt.Sprintf("map key %q exceeds 255 bytes", k)}
 		}
@@ -348,6 +354,9 @@ func encodeStruct(w io.Writer, v reflect.Value) error {
 	}
 	for _, fe := range fields {
 		kb := []byte(fe.key)
+		if len(kb) == 0 {
+			return &marshalError{"field key must not be empty"}
+		}
 		if len(kb) > 255 {
 			return &marshalError{fmt.Sprintf("field key %q exceeds 255 bytes", fe.key)}
 		}

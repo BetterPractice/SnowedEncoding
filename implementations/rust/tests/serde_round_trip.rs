@@ -521,6 +521,74 @@ fn error_key_too_long() {
     assert!(to_bytes(&m).is_err());
 }
 
+// ── Serializer error: empty key ───────────────────────────────────────────────
+
+#[test]
+fn error_empty_map_key() {
+    use std::collections::BTreeMap;
+    let mut m = BTreeMap::new();
+    m.insert(String::new(), 0i64);
+    assert!(to_bytes(&m).is_err());
+}
+
+#[derive(Serialize)]
+struct EmptyField {
+    #[serde(rename = "")]
+    x: i64,
+}
+
+#[test]
+fn error_empty_field_key() {
+    assert!(to_bytes(&EmptyField { x: 1 }).is_err());
+}
+
+// ── Deserializer validation ───────────────────────────────────────────────────
+
+#[test]
+fn error_invalid_decimal() {
+    for payload in ["abc", "1e5", ""] {
+        let mut bytes = vec![0x12u8];
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(payload.as_bytes());
+        assert!(from_bytes::<SnowedDecimal>(&bytes).is_err(), "payload {payload:?}");
+    }
+}
+
+#[test]
+fn error_length_near_int32_max() {
+    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00];
+    assert!(from_bytes::<serde_bytes::ByteBuf>(&bytes).is_err());
+}
+
+fn nested_arrays(depth: usize) -> Vec<u8> {
+    let mut bytes = vec![0x40u8; depth];
+    bytes.extend(std::iter::repeat(0xFFu8).take(depth));
+    bytes
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct Nest(Vec<Nest>);
+
+#[test]
+fn depth_limit() {
+    assert!(from_bytes::<Nest>(&nested_arrays(64)).is_ok());
+    assert!(from_bytes::<Nest>(&nested_arrays(65)).is_err());
+    // Skipped values are depth-limited too.
+    let mut bytes = vec![0x80u8, 0x01, b'x'];
+    bytes.extend(nested_arrays(64));
+    bytes.push(0x00);
+    assert!(from_bytes::<serde::de::IgnoredAny>(&bytes).is_err());
+}
+
+#[test]
+fn depth_limit_configurable() {
+    use serde::Deserialize as _;
+    let bytes = nested_arrays(3);
+    let mut de = snowed::serde::Deserializer::with_max_depth(&bytes, 2);
+    assert!(Nest::deserialize(&mut de).is_err());
+}
+
 // ── Ignored / unknown fields (exercises skip_value / deserialize_ignored_any) ─
 
 #[derive(Serialize)]
@@ -557,7 +625,7 @@ fn serde_bytes_match_snowed_value_encode() {
     let mut map = BTreeMap::new();
     map.insert("x".to_string(), SnowedValue::Int64(7));
     map.insert("y".to_string(), SnowedValue::Int64(-3));
-    let value_bytes = encode(&SnowedValue::Object(map));
+    let value_bytes = encode(&SnowedValue::Object(map)).unwrap();
 
     assert_eq!(serde_bytes, value_bytes);
 }

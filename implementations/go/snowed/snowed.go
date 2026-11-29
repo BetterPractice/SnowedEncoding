@@ -108,11 +108,17 @@ func (e *Encoder) Encode(v any) error {
 
 // Decoder reads and decodes Snowed-encoded values from an input stream.
 type Decoder struct {
-	r io.Reader
+	r        io.Reader
+	maxDepth int
 }
 
 // NewDecoder returns a new Decoder that reads from r.
-func NewDecoder(r io.Reader) *Decoder { return &Decoder{r: r} }
+func NewDecoder(r io.Reader) *Decoder { return &Decoder{r: r, maxDepth: DefaultMaxDepth} }
+
+// SetMaxDepth sets the maximum nesting depth of Arrays and Objects (§7.2).
+// The root container counts as depth 1; scalars don't count. The default is
+// DefaultMaxDepth (64).
+func (d *Decoder) SetMaxDepth(n int) { d.maxDepth = n }
 
 // Decode reads one Snowed-encoded value from the stream and stores the result
 // in v, which must be a non-nil pointer.
@@ -125,6 +131,7 @@ func (d *Decoder) Decode(v any) error {
 	}
 	// Wrap unread bytes back so the caller can detect trailing data.
 	r := newReader(data)
+	r.maxDepth = d.maxDepth
 
 	if sv, ok := v.(*Value); ok {
 		val, err := decodeValue(r)

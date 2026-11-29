@@ -277,7 +277,7 @@ fn run_case(case: &Json) -> Result<(), String> {
     check(expected, &value, "decoded")?;
 
     // 2. Semantic round-trip.
-    let reencoded = encode(&value);
+    let reencoded = encode(&value).map_err(|e| format!("re-encode failed: {e:?}"))?;
     let value2 = decode(&reencoded).map_err(|e| {
         format!("re-decode failed: {e:?} (re-encoded bytes: {})", to_hex(&reencoded))
     })?;
@@ -327,7 +327,11 @@ fn conformance_vectors() {
                 continue;
             }
         };
-        let doc: Json = match serde_json::from_str(&text) {
+        // The expected-value JSON nests two levels per Snowed container, so
+        // `nested/max_depth` (64 arrays) exceeds serde_json's default limit of 128.
+        let mut de = serde_json::Deserializer::from_str(&text);
+        de.disable_recursion_limit();
+        let doc: Json = match serde::Deserialize::deserialize(&mut de) {
             Ok(d) => d,
             Err(e) => {
                 failures.push(format!("{fname}: invalid JSON: {e}"));

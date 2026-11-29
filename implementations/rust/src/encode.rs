@@ -2,21 +2,32 @@ use alloc::vec::Vec;
 
 use crate::SnowedValue;
 
+/// Errors that can occur while encoding a [`SnowedValue`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// An Object key was empty. Its length byte (0x00) would terminate the
+    /// object (§6).
+    EmptyKey,
+    /// An Object key exceeded 255 UTF-8 bytes; holds the key's length.
+    KeyTooLong(usize),
+}
+
 /// Encodes a [`SnowedValue`] into Snowed binary format.
 ///
 /// Returns the encoded bytes. Object keys are written in lexicographic order
-/// for deterministic output.
-pub fn encode(value: &SnowedValue) -> Vec<u8> {
+/// for deterministic output. Fails if an Object key is empty or longer than
+/// 255 UTF-8 bytes (§6).
+pub fn encode(value: &SnowedValue) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::new();
-    append_value(value, &mut out);
-    out
+    append_value(value, &mut out)?;
+    Ok(out)
 }
 
 fn append_le64(v: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn append_value(value: &SnowedValue, out: &mut Vec<u8>) {
+fn append_value(value: &SnowedValue, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     match value {
         SnowedValue::Null => {
             out.push(0x00);
@@ -78,7 +89,7 @@ fn append_value(value: &SnowedValue, out: &mut Vec<u8>) {
         SnowedValue::Array(elements) => {
             out.push(0x40);
             for elem in elements {
-                append_value(elem, out);
+                append_value(elem, out)?;
             }
             out.push(0xFF);
         }
@@ -88,12 +99,18 @@ fn append_value(value: &SnowedValue, out: &mut Vec<u8>) {
             // BTreeMap iterates in key-sorted order, giving deterministic output.
             for (key, val) in map {
                 let key_bytes = key.as_bytes();
-                // Key length fits in u8 by construction; max key is 255 bytes (§6).
-                out.push(key_bytes.len() as u8);
+                // Keys are 1–255 UTF-8 bytes (§6); 0x00 would end the object.
+                let len = match key_bytes.len() {
+                    0 => return Err(EncodeError::EmptyKey),
+                    n @ 1..=255 => n as u8,
+                    n => return Err(EncodeError::KeyTooLong(n)),
+                };
+                out.push(len);
                 out.extend_from_slice(key_bytes);
-                append_value(val, out);
+                append_value(val, out)?;
             }
             out.push(0x00); // zero-length key terminates object
         }
     }
+    Ok(())
 }

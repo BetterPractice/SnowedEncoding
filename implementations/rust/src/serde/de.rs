@@ -28,6 +28,9 @@ impl de::Error for DeError {
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Decodes Snowed binary bytes into a `Deserialize` value.
+///
+/// Arrays and Objects nested deeper than [`crate::DEFAULT_MAX_DEPTH`] are
+/// rejected; use [`Deserializer::with_max_depth`] to change the limit.
 pub fn from_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, DeError> {
     let mut de = Deserializer::new(input);
     let v = T::deserialize(&mut de)?;
@@ -42,11 +45,38 @@ pub fn from_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, DeError> {
 /// A serde `Deserializer` that reads Snowed binary data.
 pub struct Deserializer<'de> {
     pub(crate) buf: &'de [u8],
+    depth: usize,
+    max_depth: usize,
 }
 
 impl<'de> Deserializer<'de> {
     pub fn new(buf: &'de [u8]) -> Self {
-        Self { buf }
+        Self::with_max_depth(buf, crate::DEFAULT_MAX_DEPTH)
+    }
+
+    /// Creates a deserializer that rejects Arrays and Objects nested deeper
+    /// than `max_depth` (the root container is depth 1; §7.2).
+    pub fn with_max_depth(buf: &'de [u8], max_depth: usize) -> Self {
+        Self { buf, depth: 0, max_depth }
+    }
+
+    /// Runs `f` one container level deeper, failing past `max_depth`.
+    fn nested<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, DeError>) -> Result<R, DeError> {
+        if self.depth >= self.max_depth {
+            return Err(DeError(format!("nesting depth exceeds maximum of {}", self.max_depth)));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
+
+    fn take_decimal(&mut self) -> Result<&'de str, DeError> {
+        let s = self.take_str()?;
+        if !crate::decode::is_plain_decimal(s) {
+            return Err(DeError(format!("invalid decimal string {:?}", s)));
+        }
+        Ok(s)
     }
 
     fn take(&mut self, n: usize) -> Result<&'de [u8], DeError> {
@@ -104,17 +134,17 @@ impl<'de> Deserializer<'de> {
             0x00 => Ok(()),
             0x04 => { self.take(8)?; Ok(()) }
             0x08 => { self.take(8)?; Ok(()) }
-            0x10 => { let len = self.take_le64()? as usize; self.take(len)?; Ok(()) }
-            0x40 => loop {
-                if self.peek()? == 0xFF { self.take_u8()?; return Ok(()); }
-                self.skip_value()?;
-            },
-            0x80 => loop {
-                let klen = self.take_u8()? as usize;
+            0x10 => { self.take_bytes()?; Ok(()) }
+            0x40 => self.nested(|de| loop {
+                if de.peek()? == 0xFF { de.take_u8()?; return Ok(()); }
+                de.skip_value()?;
+            }),
+            0x80 => self.nested(|de| loop {
+                let klen = de.take_u8()? as usize;
                 if klen == 0 { return Ok(()); }
-                self.take(klen)?;
-                self.skip_value()?;
-            },
+                de.take(klen)?;
+                de.skip_value()?;
+            }),
             _ => Err(DeError(format!("unexpected byte 0x{:02X} while skipping", b))),
         }
     }
@@ -140,12 +170,12 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             }
             0x10 => match b {
                 0x11 => { let s = self.take_str()?; visitor.visit_borrowed_str(s) }
-                0x12 => { let s = self.take_str()?; visitor.visit_borrowed_str(s) }
+                0x12 => { let s = self.take_decimal()?; visitor.visit_borrowed_str(s) }
                 0x13 => { let bs = self.take_bytes()?; visitor.visit_borrowed_bytes(bs) }
                 _    => { let bs = self.take_bytes()?; visitor.visit_borrowed_bytes(bs) }
             },
-            0x40 => visitor.visit_seq(SeqAccess { de: self, done: false }),
-            0x80 => visitor.visit_map(MapAccess { de: self, done: false }),
+            0x40 => self.nested(|de| visitor.visit_seq(SeqAccess { de, done: false })),
+            0x80 => self.nested(|de| visitor.visit_map(MapAccess { de, done: false })),
             _    => Err(DeError(format!("unexpected type byte 0x{:02X}", b))),
         }
     }
@@ -273,7 +303,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 if b != 0x12 {
                     return Err(DeError(format!("expected Decimal (0x12), got 0x{:02X}", b)));
                 }
-                visitor.visit_borrowed_str(self.take_str()?)
+                visitor.visit_borrowed_str(self.take_decimal()?)
             }
             _ => visitor.visit_newtype_struct(self),
         }
@@ -284,7 +314,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         if Deserializer::base_type(b) != 0x40 {
             return Err(DeError(format!("expected Array, got 0x{:02X}", b)));
         }
-        visitor.visit_seq(SeqAccess { de: self, done: false })
+        self.nested(|de| visitor.visit_seq(SeqAccess { de, done: false }))
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(
@@ -309,7 +339,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         if Deserializer::base_type(b) != 0x80 {
             return Err(DeError(format!("expected Object, got 0x{:02X}", b)));
         }
-        visitor.visit_map(MapAccess { de: self, done: false })
+        self.nested(|de| visitor.visit_map(MapAccess { de, done: false }))
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -334,7 +364,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             visitor.visit_enum(s.into_deserializer())
         } else if Deserializer::base_type(peeked) == 0x80 {
             self.take_u8()?;
-            visitor.visit_enum(EnumAccess { de: self })
+            self.nested(|de| visitor.visit_enum(EnumAccess { de }))
         } else {
             Err(DeError(format!("expected String or Object for enum, got 0x{:02X}", peeked)))
         }

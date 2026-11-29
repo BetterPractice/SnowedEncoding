@@ -1,6 +1,7 @@
 package snowed_test
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -461,6 +462,72 @@ func TestDecodeUnexpectedEOF(t *testing.T) {
 	// Int64 type byte with only 4 payload bytes (need 8).
 	if err := snowed.Unmarshal([]byte{0x04, 0x00, 0x00, 0x00, 0x00}, &v); err == nil {
 		t.Error("expected error for truncated input")
+	}
+}
+
+func TestDecodeLengthNearInt32Max(t *testing.T) {
+	var v snowed.Value
+	data := []byte{0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00}
+	if err := snowed.Unmarshal(data, &v); err == nil {
+		t.Error("expected error for length near int32 max")
+	}
+}
+
+func TestDecodeInvalidDecimal(t *testing.T) {
+	for _, s := range []string{"abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3"} {
+		data := append([]byte{0x12, byte(len(s)), 0, 0, 0, 0, 0, 0, 0}, s...)
+		var v snowed.Value
+		if err := snowed.Unmarshal(data, &v); err == nil {
+			t.Errorf("expected error for decimal payload %q", s)
+		}
+	}
+	// Valid but non-canonical is accepted.
+	var v snowed.Value
+	mustUnmarshal(t, append([]byte{0x12, 4, 0, 0, 0, 0, 0, 0, 0}, "1.50"...), &v)
+	if v.Type != snowed.TypeDecimal || v.Decimal != "1.50" {
+		t.Errorf("got %+v, want Decimal 1.50", v)
+	}
+}
+
+func nestedArrays(depth int, inner ...byte) []byte {
+	b := bytes.Repeat([]byte{0x40}, depth)
+	b = append(b, inner...)
+	return append(b, bytes.Repeat([]byte{0xFF}, depth)...)
+}
+
+func TestDecodeMaxDepth(t *testing.T) {
+	var v snowed.Value
+	// Scalars inside a depth-64 container are fine.
+	mustUnmarshal(t, nestedArrays(64, 0x03), &v)
+	if err := snowed.Unmarshal(nestedArrays(65), &v); err == nil {
+		t.Error("expected error for 65 nested arrays")
+	}
+	// Objects count too.
+	if err := snowed.Unmarshal(nestedArrays(64, 0x80, 0x00), &v); err == nil {
+		t.Error("expected error for an object at depth 65")
+	}
+}
+
+func TestDecoderSetMaxDepth(t *testing.T) {
+	var v snowed.Value
+	dec := snowed.NewDecoder(bytes.NewReader(nestedArrays(3)))
+	dec.SetMaxDepth(2)
+	if err := dec.Decode(&v); err == nil {
+		t.Error("expected error with max depth 2")
+	}
+	dec = snowed.NewDecoder(bytes.NewReader(nestedArrays(100)))
+	dec.SetMaxDepth(100)
+	if err := dec.Decode(&v); err != nil {
+		t.Errorf("max depth 100: %v", err)
+	}
+}
+
+func TestEncodeEmptyKeyRejected(t *testing.T) {
+	if _, err := snowed.Marshal(snowed.ObjectValue(map[string]snowed.Value{"": snowed.NullValue()})); err == nil {
+		t.Error("expected error for empty object key")
+	}
+	if _, err := snowed.Marshal(map[string]int{"": 1}); err == nil {
+		t.Error("expected error for empty map key")
 	}
 }
 

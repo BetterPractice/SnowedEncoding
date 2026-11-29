@@ -99,6 +99,16 @@ private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath
         out.append(0x80)
         for key in dict.keys.sorted() {         // sorted for deterministic output
             let keyUTF8 = Array(key.utf8)
+            guard !keyUTF8.isEmpty else {
+                // A 0x00 length byte is the object terminator (spec §6).
+                throw EncodingError.invalidValue(
+                    key,
+                    EncodingError.Context(
+                        codingPath: codingPath,
+                        debugDescription: "Object key must not be empty"
+                    )
+                )
+            }
             guard keyUTF8.count <= 255 else {
                 throw EncodingError.invalidValue(
                     key,

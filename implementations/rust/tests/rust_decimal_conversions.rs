@@ -81,7 +81,7 @@ fn round_trip_via_encode_decode() {
 
     let original = Decimal::from_str("2.71828").unwrap();
     let value = SnowedValue::from(original);
-    let bytes = encode(&value);
+    let bytes = encode(&value).unwrap();
     let decoded = decode(&bytes).unwrap();
     let back = Decimal::try_from(decoded).unwrap();
     assert_eq!(back, original);

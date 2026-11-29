@@ -40,6 +40,14 @@ if case .object(let obj) = value,
 }
 ```
 
+Decoding rejects trailing bytes after the root value and Arrays/Objects nested
+more than `maxDepth` levels deep (default 64, the root container is depth 1):
+
+```swift
+let decoder = SnowedDecoder()
+decoder.maxDepth = 128
+```
+
 Use `@unknown default` when switching over `SnowedValue` cases to remain
 forward-compatible with future type additions:
 

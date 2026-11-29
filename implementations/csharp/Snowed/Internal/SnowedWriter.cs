@@ -118,6 +118,8 @@ internal sealed class SnowedWriter
     private void WriteObjectKey(string key)
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(key);
+        if (utf8.Length == 0)                               // 0x00 would terminate the object (§6)
+            throw new SnowedException("Object key must not be empty");
         if (utf8.Length > 255)
             throw new SnowedException($"Object key '{key}' exceeds 255 UTF-8 bytes ({utf8.Length})");
         _stream.WriteByte((byte)utf8.Length);

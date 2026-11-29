@@ -7,19 +7,19 @@ use alloc::{
     vec::Vec,
 };
 
-use snowed::{decode, encode, DecodeError, SnowedValue};
+use snowed::{decode, decode_with_max_depth, encode, DecodeError, EncodeError, SnowedValue};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ────────────────────────────────────────────────────────────────────────────
 
 fn round_trip(value: &SnowedValue) -> SnowedValue {
-    let encoded = encode(value);
+    let encoded = encode(value).expect("encode failed");
     decode(&encoded).expect("round-trip decode failed")
 }
 
 fn assert_bytes(value: &SnowedValue, expected_hex: &str) {
-    let encoded = encode(value);
+    let encoded = encode(value).expect("encode failed");
     let expected: Vec<u8> = expected_hex
         .split_whitespace()
         .map(|h| u8::from_str_radix(h, 16).unwrap())
@@ -452,7 +452,7 @@ fn error_uuid_wrong_length() {
 
 #[test]
 fn error_trailing_bytes() {
-    let mut bytes = encode(&SnowedValue::Null);
+    let mut bytes = encode(&SnowedValue::Null).unwrap();
     bytes.push(0x00); // extra byte
     assert_eq!(decode(&bytes), Err(DecodeError::TrailingBytes));
 }
@@ -465,6 +465,84 @@ fn error_invalid_decimal_string() {
     bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&payload);
     assert_eq!(decode(&bytes), Err(DecodeError::InvalidDecimalString));
+}
+
+#[test]
+fn error_decimal_not_plain_notation() {
+    for payload in ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3", " 1", "\u{0661}"] {
+        let mut bytes = vec![0x12u8];
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(payload.as_bytes());
+        assert_eq!(decode(&bytes), Err(DecodeError::InvalidDecimalString), "payload {payload:?}");
+    }
+}
+
+#[test]
+fn decimal_non_canonical_accepted() {
+    let mut bytes = vec![0x12u8];
+    bytes.extend_from_slice(&4u64.to_le_bytes());
+    bytes.extend_from_slice(b"1.50");
+    assert_eq!(decode(&bytes), Ok(SnowedValue::Decimal("1.50".to_string())));
+}
+
+#[test]
+fn error_length_near_int32_max() {
+    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(decode(&bytes), Err(DecodeError::UnexpectedEof));
+}
+
+#[test]
+fn error_length_near_usize_max() {
+    // `pos + count` would overflow here.
+    let mut bytes = vec![0x10u8];
+    bytes.extend_from_slice(&(usize::MAX as u64 - 3).to_le_bytes());
+    assert!(decode(&bytes).is_err());
+}
+
+fn nested_arrays(depth: usize, inner: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x40u8; depth];
+    bytes.extend_from_slice(inner);
+    bytes.extend(core::iter::repeat(0xFFu8).take(depth));
+    bytes
+}
+
+#[test]
+fn depth_limit_allows_scalars_at_max_depth() {
+    let mut value = decode(&nested_arrays(64, &[0x03])).unwrap();
+    for _ in 0..64 {
+        match value {
+            SnowedValue::Array(mut elems) => value = elems.remove(0),
+            other => panic!("expected array, got {other:?}"),
+        }
+    }
+    assert_eq!(value, SnowedValue::Bool(true));
+}
+
+#[test]
+fn error_depth_limit_exceeded() {
+    assert_eq!(decode(&nested_arrays(65, &[])), Err(DecodeError::DepthLimitExceeded));
+    // Objects count too.
+    assert_eq!(decode(&nested_arrays(64, &[0x80, 0x00])), Err(DecodeError::DepthLimitExceeded));
+}
+
+#[test]
+fn depth_limit_configurable() {
+    assert_eq!(decode_with_max_depth(&nested_arrays(3, &[]), 2), Err(DecodeError::DepthLimitExceeded));
+    assert!(decode_with_max_depth(&nested_arrays(100, &[]), 100).is_ok());
+}
+
+#[test]
+fn error_encode_empty_key() {
+    let mut map = BTreeMap::new();
+    map.insert(String::new(), SnowedValue::Null);
+    assert_eq!(encode(&SnowedValue::Object(map)), Err(EncodeError::EmptyKey));
+}
+
+#[test]
+fn error_encode_key_too_long() {
+    let mut map = BTreeMap::new();
+    map.insert("k".repeat(256), SnowedValue::Null);
+    assert_eq!(encode(&SnowedValue::Object(map)), Err(EncodeError::KeyTooLong(256)));
 }
 
 #[test]

@@ -17,11 +17,26 @@ func (e *unmarshalError) Error() string { return "snowed: " + e.msg }
 // ── Low-level reader ─────────────────────────────────────────────────────────
 
 type reader struct {
-	data []byte
-	pos  int
+	data     []byte
+	pos      int
+	depth    int
+	maxDepth int
 }
 
-func newReader(data []byte) *reader { return &reader{data: data} }
+// DefaultMaxDepth is the default maximum nesting depth of Arrays and Objects
+// (§7.2). The root container counts as depth 1; scalars don't count.
+const DefaultMaxDepth = 64
+
+func newReader(data []byte) *reader { return &reader{data: data, maxDepth: DefaultMaxDepth} }
+
+// enter records entry into an Array or Object, failing past maxDepth.
+func (r *reader) enter() error {
+	if r.depth >= r.maxDepth {
+		return &unmarshalError{fmt.Sprintf("nesting depth exceeds maximum of %d", r.maxDepth)}
+	}
+	r.depth++
+	return nil
+}
 
 func (r *reader) remaining() int { return len(r.data) - r.pos }
 
@@ -44,7 +59,7 @@ func (r *reader) readLE64() (uint64, error) {
 }
 
 func (r *reader) readBytes(n int) ([]byte, error) {
-	if r.pos+n > len(r.data) {
+	if n < 0 || n > len(r.data)-r.pos {
 		return nil, &unmarshalError{"unexpected end of input"}
 	}
 	b := r.data[r.pos : r.pos+n]
@@ -120,8 +135,8 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			}
 			return StringValue(string(payload)), nil
 		case 0x12:
-			if !isValidUTF8(payload) {
-				return Value{}, &unmarshalError{"decimal value contains invalid UTF-8"}
+			if !isPlainDecimal(payload) {
+				return Value{}, &unmarshalError{fmt.Sprintf("invalid decimal value %q", payload)}
 			}
 			return DecimalValue(string(payload)), nil
 		case 0x13:
@@ -137,6 +152,10 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 
 	// ── Array family (0x40–0x7F) ─────────────────────────────────────────────
 	case tb >= 0x40 && tb <= 0x7F:
+		if err := r.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { r.depth-- }()
 		var elems []Value
 		for {
 			next, err := r.readByte()
@@ -156,6 +175,10 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 
 	// ── Object family (0x80–0xFE) ────────────────────────────────────────────
 	case tb >= 0x80 && tb <= 0xFE:
+		if err := r.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { r.depth-- }()
 		m := make(map[string]Value)
 		for {
 			keyLen, err := r.readByte()
@@ -194,6 +217,32 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 	}
 
 	return Value{}, &unmarshalError{fmt.Sprintf("unhandled type byte 0x%02X", tb)}
+}
+
+// isPlainDecimal reports whether b is a decimal in plain notation (§5.9):
+// an optional '-', one or more digits, optionally '.' and one or more digits.
+func isPlainDecimal(b []byte) bool {
+	i := 0
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	digits := func() int {
+		start := i
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		return i - start
+	}
+	if digits() == 0 {
+		return false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if digits() == 0 {
+			return false
+		}
+	}
+	return i == len(b)
 }
 
 // ── Reflection-based struct decoder ──────────────────────────────────────────

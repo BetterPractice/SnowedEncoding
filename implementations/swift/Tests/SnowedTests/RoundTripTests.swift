@@ -231,6 +231,86 @@ struct RoundTripTests {
         #expect(throws: (any Error).self) { try encoder.encode(obj) }
     }
 
+    @Test func objectEmptyKeyRejected() {
+        // A zero-length key would be written as 0x00, the object terminator (spec §6).
+        #expect(throws: EncodingError.self) { try encoder.encode(SnowedValue.object(["": .null])) }
+    }
+
+    struct EmptyKey: Encodable {
+        enum CodingKeys: String, CodingKey { case value = "" }
+        var value = 1
+    }
+
+    @Test func codableEmptyKeyRejected() {
+        #expect(throws: EncodingError.self) { try encoder.encode(EmptyKey()) }
+    }
+
+    // MARK: - Decoder validation
+
+    @Test func trailingBytesRejected() {
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data([0x00, 0x00])) }
+    }
+
+    @Test func lengthNearInt32MaxRejected() {
+        let bytes: [UInt8] = [0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00]
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
+    }
+
+    @Test func lengthNearIntMaxRejected() {
+        // Int.max - 3: `offset + count` would overflow.
+        var bytes: [UInt8] = [0x10]
+        bytes += withUnsafeBytes(of: UInt64(Int.max - 3).littleEndian) { Array($0) }
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
+    }
+
+    @Test(arguments: ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3"])
+    func invalidDecimalRejected(_ payload: String) {
+        var bytes: [UInt8] = [0x12]
+        bytes += withUnsafeBytes(of: UInt64(payload.utf8.count).littleEndian) { Array($0) }
+        bytes += Array(payload.utf8)
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
+    }
+
+    @Test func nonCanonicalDecimalAccepted() throws {
+        var bytes: [UInt8] = [0x12]
+        bytes += withUnsafeBytes(of: UInt64(4).littleEndian) { Array($0) }
+        bytes += Array("1.50".utf8)
+        #expect(try decoder.decode(from: Data(bytes)) == .decimal(Decimal(string: "1.5")!))
+    }
+
+    private func nestedArrays(_ depth: Int, innermost: [UInt8] = []) -> Data {
+        Data([UInt8](repeating: 0x40, count: depth) + innermost + [UInt8](repeating: 0xFF, count: depth))
+    }
+
+    @Test func depthLimitAllowsScalarsAtMaxDepth() throws {
+        var value = try decoder.decode(from: nestedArrays(64, innermost: [0x03]))
+        for _ in 0 ..< 64 {
+            guard case .array(let elems) = value, let first = elems.first else {
+                Issue.record("expected a non-empty array"); return
+            }
+            value = first
+        }
+        #expect(value == .bool(true))
+    }
+
+    @Test func depthLimitRejectsDeeperContainers() {
+        #expect(throws: DecodingError.self) { try decoder.decode(from: nestedArrays(65)) }
+        // Objects count too: 64 arrays wrapping one object.
+        let bytes = [UInt8](repeating: 0x40, count: 64) + [0x80, 0x00] + [UInt8](repeating: 0xFF, count: 64)
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
+    }
+
+    @Test func depthLimitIsConfigurable() throws {
+        let shallow = SnowedDecoder()
+        shallow.maxDepth = 2
+        _ = try shallow.decode(from: nestedArrays(2))
+        #expect(throws: DecodingError.self) { try shallow.decode(from: nestedArrays(3)) }
+
+        let deep = SnowedDecoder()
+        deep.maxDepth = 100
+        _ = try deep.decode(from: nestedArrays(100))
+    }
+
     // MARK: - Codable round-trips
 
     struct Simple: Codable, Equatable {

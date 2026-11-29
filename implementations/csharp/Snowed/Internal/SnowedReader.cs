@@ -24,7 +24,13 @@ internal sealed class SnowedReader
         _depth   = 0;
     }
 
-    internal SnowedValue ReadRoot() => ReadValue();
+    internal SnowedValue ReadRoot()
+    {
+        SnowedValue value = ReadValue();
+        if (_pos != _data.Length)
+            throw Corrupted($"Unexpected trailing bytes after the root value ({_data.Length - _pos} remaining)");
+        return value;
+    }
 
     // ── Core parser ───────────────────────────────────────────────────────
 
@@ -90,10 +96,25 @@ internal sealed class SnowedReader
         string s;
         try { s = StrictUtf8.GetString(utf8); }
         catch (DecoderFallbackException ex) { throw Corrupted("Invalid UTF-8 in Decimal value", ex); }
-        if (!decimal.TryParse(s, System.Globalization.NumberStyles.Any,
+        if (!IsPlainDecimal(s) ||
+            !decimal.TryParse(s, System.Globalization.NumberStyles.AllowLeadingSign | System.Globalization.NumberStyles.AllowDecimalPoint,
                               System.Globalization.CultureInfo.InvariantCulture, out decimal d))
             throw Corrupted($"Invalid Decimal string: '{s}'");
         return SnowedValue.Create(d);
+    }
+
+    // Plain decimal syntax (§5.9): optional '-', one or more digits, optionally '.' and one or more digits.
+    private static bool IsPlainDecimal(string s)
+    {
+        int i = s.StartsWith('-') ? 1 : 0;
+        int intStart = i;
+        while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+        if (i == intStart) return false;
+        if (i == s.Length) return true;
+        if (s[i++] != '.') return false;
+        int fracStart = i;
+        while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+        return i > fracStart && i == s.Length;
     }
 
     private SnowedArray ReadArray()
@@ -185,7 +206,7 @@ internal sealed class SnowedReader
 
     private ulong ReadLE64()
     {
-        if (_pos + 8 > _data.Length) throw Corrupted("Unexpected end of Snowed data");
+        if (_data.Length - _pos < 8) throw Corrupted("Unexpected end of Snowed data");
         ulong val = BinaryPrimitives.ReadUInt64LittleEndian(_data.AsSpan(_pos, 8));
         _pos += 8;
         return val;
@@ -193,7 +214,7 @@ internal sealed class SnowedReader
 
     private byte[] ReadBytes(int count)
     {
-        if (count < 0 || _pos + count > _data.Length)
+        if (count < 0 || count > _data.Length - _pos)
             throw Corrupted($"Unexpected end of Snowed data (need {count} bytes)");
         byte[] result = _data[_pos..(_pos + count)];
         _pos += count;

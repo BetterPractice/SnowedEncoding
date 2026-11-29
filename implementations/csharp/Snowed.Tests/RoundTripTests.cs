@@ -229,6 +229,88 @@ public class RoundTripTests
         Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(obj));
     }
 
+    [Fact]
+    public void Object_EmptyKey_Throws()
+    {
+        var obj = SnowedValue.CreateObject();
+        obj[string.Empty] = SnowedNull.Instance;
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(obj));
+    }
+
+    [Fact]
+    public void Dictionary_EmptyKey_Throws() =>
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new Dictionary<string, int> { [""] = 1 }));
+
+    // ── Decoder validation ────────────────────────────────────────────────
+
+    [Fact]
+    public void TrailingBytes_Throws() =>
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(new byte[] { 0x00, 0x00 }));
+
+    [Fact]
+    public void LengthNearInt32Max_Throws() =>
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(
+            new byte[] { 0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00 }));
+
+    [Theory]
+    [InlineData("abc")]
+    [InlineData("1e5")]
+    [InlineData("")]
+    [InlineData("-")]
+    [InlineData("1.")]
+    [InlineData(".5")]
+    [InlineData("+1")]
+    [InlineData(" 1")]
+    [InlineData("1,000")]
+    [InlineData("(1)")]
+    [InlineData("1.2.3")]
+    public void Decimal_NotPlainNotation_Throws(string payload) =>
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(DecimalBytes(payload)));
+
+    [Fact]
+    public void Decimal_NonCanonical_Accepted()
+    {
+        var value = Assert.IsType<SnowedDecimal>(SnowedSerializer.DeserializeValue(DecimalBytes("1.50")));
+        Assert.Equal(1.5m, value.Value);
+    }
+
+    private static byte[] DecimalBytes(string payload)
+    {
+        byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(payload);
+        var bytes = new byte[9 + utf8.Length];
+        bytes[0] = 0x12;
+        BitConverter.TryWriteBytes(bytes.AsSpan(1, 8), (ulong)utf8.Length);
+        utf8.CopyTo(bytes, 9);
+        return bytes;
+    }
+
+    private static byte[] NestedArrays(int depth, params byte[] inner) =>
+        Enumerable.Repeat((byte)0x40, depth).Concat(inner).Concat(Enumerable.Repeat((byte)0xFF, depth)).ToArray();
+
+    [Fact]
+    public void Depth_ScalarsAtMaxDepth_Decode()
+    {
+        SnowedValue value = SnowedSerializer.DeserializeValue(NestedArrays(64, 0x03));
+        for (int i = 0; i < 64; i++) value = Assert.IsType<SnowedArray>(value)[0];
+        Assert.True(Assert.IsType<SnowedBoolean>(value).Value);
+    }
+
+    [Fact]
+    public void Depth_65NestedContainers_Throws()
+    {
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(NestedArrays(65)));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(NestedArrays(64, 0x80, 0x00)));
+    }
+
+    [Fact]
+    public void Depth_IsConfigurable()
+    {
+        var shallow = new SnowedSerializerOptions { MaxDepth = 2 };
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(NestedArrays(3), shallow));
+        var deep = new SnowedSerializerOptions { MaxDepth = 100 };
+        SnowedSerializer.DeserializeValue(NestedArrays(100), deep);
+    }
+
     // ── POCO Codable round-trips ──────────────────────────────────────────
 
     public class SimplePoco

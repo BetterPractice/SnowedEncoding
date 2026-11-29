@@ -97,6 +97,9 @@ class SnowedWriter:
 
     def write_key(self, key: str) -> None:
         encoded = key.encode("utf-8")
+        if not encoded:
+            # A zero length byte is the object terminator (spec §6).
+            raise SnowedEncodeError("Object key must not be empty")
         if len(encoded) > 255:
             raise SnowedEncodeError(
                 f"Object key {key!r} exceeds the 255-byte UTF-8 limit "

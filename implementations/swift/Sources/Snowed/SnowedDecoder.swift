@@ -19,11 +19,16 @@ public final class SnowedDecoder {
     /// Contextual user info passed to decoding containers.
     public var userInfo: [CodingUserInfoKey: Any] = [:]
 
+    /// The maximum nesting depth of Arrays and Objects (spec §7.2). The root
+    /// container counts as depth 1; scalars don't count. Exceeding it is a
+    /// decode error. Defaults to 64.
+    public var maxDepth: Int = 64
+
     public init() {}
 
     /// Decodes a `Codable` value from Snowed binary data.
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        var parser = _SnowedParser(data: data)
+        var parser = _SnowedParser(data: data, maxDepth: maxDepth)
         let value = try parser.parseRoot()
         let dec = _SnowedDecoder(value: value, codingPath: [], userInfo: userInfo)
         return try T(from: dec)
@@ -32,7 +37,7 @@ public final class SnowedDecoder {
     /// Parses Snowed binary data into a ``SnowedValue`` without going through
     /// the `Codable` system.
     public func decode(from data: Data) throws -> SnowedValue {
-        var parser = _SnowedParser(data: data)
+        var parser = _SnowedParser(data: data, maxDepth: maxDepth)
         return try parser.parseRoot()
     }
 }
@@ -42,11 +47,19 @@ public final class SnowedDecoder {
 private struct _SnowedParser {
     private let bytes: [UInt8]
     private var offset: Int = 0
+    private let maxDepth: Int
+    private var depth: Int = 0
 
-    init(data: Data) { self.bytes = Array(data) }
+    init(data: Data, maxDepth: Int) {
+        self.bytes = Array(data)
+        self.maxDepth = maxDepth
+    }
 
     mutating func parseRoot() throws -> SnowedValue {
         let value = try parseNext()
+        guard offset == bytes.count else {
+            throw corrupted("Unexpected trailing bytes after the root value")
+        }
         return value
     }
 
@@ -59,7 +72,7 @@ private struct _SnowedParser {
     }
 
     mutating func readLE64() throws -> UInt64 {
-        guard offset + 8 <= bytes.count else { throw unexpectedEnd() }
+        guard bytes.count - offset >= 8 else { throw unexpectedEnd() }
         let b = bytes
         let i = offset
         offset += 8
@@ -74,7 +87,7 @@ private struct _SnowedParser {
     }
 
     mutating func readBytes(_ count: Int) throws -> Data {
-        guard count >= 0, offset + count <= bytes.count else { throw unexpectedEnd() }
+        guard count >= 0, count <= bytes.count - offset else { throw unexpectedEnd() }
         defer { offset += count }
         return Data(bytes[offset ..< offset + count])
     }
@@ -125,6 +138,7 @@ private struct _SnowedParser {
         case 0x12:
             let data = try readLengthPrefixed()
             guard let s = String(data: data, encoding: .utf8),
+                  isPlainDecimal(s),
                   let d = Decimal(string: s) else {
                 throw corrupted("Invalid Decimal string")
             }
@@ -144,10 +158,14 @@ private struct _SnowedParser {
 
         // ── Array family (0x40–0x7F) ─────────────────────────────────────────
         case 0x40 ... 0x7F:
+            try enterContainer()
+            defer { depth -= 1 }
             return .array(try readArrayElements())
 
         // ── Object family (0x80–0xFE) ────────────────────────────────────────
         case 0x80 ... 0xFE:
+            try enterContainer()
+            defer { depth -= 1 }
             return .object(try readObjectPairs())
 
         // ── Sentinel (0xFF) ──────────────────────────────────────────────────
@@ -159,6 +177,27 @@ private struct _SnowedParser {
             // a default clause. This path is unreachable.
             throw corrupted("Unhandled type byte 0x\(String(typeByte, radix: 16, uppercase: true))")
         }
+    }
+
+    private mutating func enterContainer() throws {
+        guard depth < maxDepth else {
+            throw corrupted("Nesting depth exceeds the maximum of \(maxDepth)")
+        }
+        depth += 1
+    }
+
+    /// Plain decimal syntax (spec §5.9): optional `-`, 1+ digits, optionally `.` and 1+ digits.
+    private func isPlainDecimal(_ s: String) -> Bool {
+        var u = Substring(s).utf8[...]
+        if u.first == UInt8(ascii: "-") { u = u.dropFirst() }
+        let isDigit = { (b: UInt8) in b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") }
+        let intPart = u.prefix(while: isDigit)
+        guard !intPart.isEmpty else { return false }
+        u = u.dropFirst(intPart.count)
+        if u.isEmpty { return true }
+        guard u.first == UInt8(ascii: ".") else { return false }
+        u = u.dropFirst()
+        return !u.isEmpty && u.allSatisfy(isDigit)
     }
 
     private mutating func readLengthPrefixed() throws -> Data {

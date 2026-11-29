@@ -642,6 +642,46 @@ class TestErrors:
         with pytest.raises(SnowedDecodeError):
             snowed.loads(data, max_depth=64)
 
+    def test_length_near_int32_max_raises(self):
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(wire("10 FF FF FF 7F 00 00 00 00"))
+
+    @pytest.mark.parametrize(
+        "payload", ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3", "NaN", " 1", "1\n", "\u0661"]
+    )
+    def test_invalid_decimal_raises(self, payload):
+        raw = payload.encode("utf-8")
+        data = wire("12") + struct.pack("<Q", len(raw)) + raw
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(data)
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads_value(data)
+
+    def test_non_canonical_decimal_accepted(self):
+        data = wire("12") + struct.pack("<Q", 4) + b"1.50"
+        assert snowed.loads(data) == decimal.Decimal("1.50")
+
+    def test_scalars_at_max_depth_ok(self):
+        data = b"\x40" * 64 + b"\x03" + b"\xff" * 64
+        value = snowed.loads(data)
+        for _ in range(64):
+            value = value[0]
+        assert value is True
+        assert snowed.loads_value(data) is not None
+
+    def test_65_nested_arrays_raises(self):
+        data = b"\x40" * 65 + b"\xff" * 65
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(data)
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads_value(data)
+
+    def test_encode_empty_key_raises(self):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps({"": 1})
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(SnowedValue.Object({"": SnowedValue.Null()}))
+
     def test_encode_unencodable_type_raises(self):
         with pytest.raises(SnowedEncodeError):
             snowed.dumps(object())

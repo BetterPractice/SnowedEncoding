@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import decimal
+import re
 import struct
 import uuid
 from typing import Annotated, Any, TypeVar, get_args, get_origin, get_type_hints
@@ -21,6 +22,19 @@ from ._types import (
 )
 
 T = TypeVar("T")
+
+# Plain decimal syntax (spec §5.9): optional '-', digits, optional '.' + digits.
+_PLAIN_DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+
+
+def _decimal_string(data: bytes) -> str:
+    try:
+        s = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise SnowedDecodeError(f"Invalid UTF-8 in Decimal value: {e}") from e
+    if not _PLAIN_DECIMAL.fullmatch(s):
+        raise SnowedDecodeError(f"Invalid Decimal string {s!r}")
+    return s
 
 # ── Native decode (returns Python built-in types) ─────────────────────────────
 
@@ -63,14 +77,7 @@ def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> An
             except UnicodeDecodeError as e:
                 raise SnowedDecodeError(f"Invalid UTF-8 in String value: {e}") from e
         if type_byte == 0x12:  # Decimal
-            try:
-                s = data.decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in Decimal value: {e}") from e
-            try:
-                return decimal.Decimal(s)
-            except decimal.InvalidOperation as e:
-                raise SnowedDecodeError(f"Invalid Decimal string {s!r}: {e}") from e
+            return decimal.Decimal(_decimal_string(data))
         if type_byte == 0x13:  # UUID
             if len(data) != 16:
                 raise SnowedDecodeError(
@@ -165,10 +172,7 @@ def _decode_value_with_type(
             except UnicodeDecodeError as e:
                 raise SnowedDecodeError(f"Invalid UTF-8 in String: {e}") from e
         if type_byte == 0x12:
-            try:
-                return _SVDecimal(data.decode("utf-8"))
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in Decimal: {e}") from e
+            return _SVDecimal(_decimal_string(data))
         if type_byte == 0x13:
             if len(data) != 16:
                 raise SnowedDecodeError(
