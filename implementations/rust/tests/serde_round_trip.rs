@@ -1,6 +1,8 @@
-/// Serde round-trip tests for the Snowed serde feature.
-///
-/// Run with: cargo test --features serde
+//! Serde round-trip tests for the Snowed serde feature.
+//!
+//! Run with: cargo test --features serde
+
+#![allow(clippy::approx_constant)] // 3.14 is a wire-format test value, not an approximation of PI
 
 use serde::{Deserialize, Serialize};
 use snowed::serde::{from_bytes, to_bytes, DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
@@ -562,7 +564,7 @@ fn error_length_near_int32_max() {
 
 fn nested_arrays(depth: usize) -> Vec<u8> {
     let mut bytes = vec![0x40u8; depth];
-    bytes.extend(std::iter::repeat(0xFFu8).take(depth));
+    bytes.extend(std::iter::repeat_n(0xFFu8, depth));
     bytes
 }
 
@@ -835,6 +837,25 @@ mod normalization {
         assert!(to_bytes(&map).is_err());
     }
 
+    #[test]
+    fn decode_key_that_grows_past_255_bytes() {
+        // 255 bytes on the wire, 510 in NFC: a decode error (§6.1).
+        let raw = "\u{958}".repeat(85);
+        assert_eq!(raw.len(), 255);
+        let bytes = object_with_raw_keys(&[(raw.as_bytes(), 1)]);
+        assert!(from_bytes::<BTreeMap<String, i64>>(&bytes).is_err());
+        assert!(from_bytes::<NfcField>(&bytes).is_err());
+    }
+
+    #[test]
+    fn decode_key_that_shrinks_under_nfc() {
+        // 255 bytes on the wire, 170 in NFC.
+        let raw = NFD_E_ACUTE.repeat(85);
+        assert_eq!(raw.len(), 255);
+        let map: BTreeMap<String, i64> = from_bytes(&object_with_raw_keys(&[(raw.as_bytes(), 1)])).unwrap();
+        assert_eq!(map, BTreeMap::from([(NFC_E_ACUTE.repeat(85), 1)]));
+    }
+
     #[derive(Serialize, Deserialize, Debug, PartialEq)]
     enum Accent {
         #[serde(rename = "e\u{301}")]
@@ -881,4 +902,122 @@ fn encode_writes_canonical_decimal() {
         let back: SnowedDecimal = from_bytes(&bytes).unwrap();
         assert_eq!(back.0, canonical, "text {text:?}");
     }
+}
+
+// ── Sentinel in value position (§5.12) ────────────────────────────────────────
+
+use snowed::{decode, SnowedValue};
+use std::collections::BTreeMap;
+
+/// `{"x": 1, "dangling": <Sentinel>}`: the Sentinel ends the object and the
+/// dangling key is discarded.
+fn object_ending_in_sentinel() -> Vec<u8> {
+    let mut bytes = vec![0x80u8, 0x01, b'x', 0x04];
+    bytes.extend_from_slice(&1i64.to_le_bytes());
+    bytes.push(8);
+    bytes.extend_from_slice(b"dangling");
+    bytes.push(0xFF);
+    bytes
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+struct JustX {
+    x: i64,
+}
+
+#[test]
+fn sentinel_in_value_position_ends_struct() {
+    assert_eq!(from_bytes::<JustX>(&object_ending_in_sentinel()).unwrap(), JustX { x: 1 });
+    // Matches the value decoder.
+    let mut expected = BTreeMap::new();
+    expected.insert("x".to_string(), SnowedValue::Int64(1));
+    assert_eq!(decode(&object_ending_in_sentinel()).unwrap(), SnowedValue::Object(expected));
+}
+
+#[test]
+fn sentinel_in_value_position_ends_map() {
+    let map: std::collections::HashMap<String, i64> = from_bytes(&object_ending_in_sentinel()).unwrap();
+    assert_eq!(map, std::collections::HashMap::from([("x".to_string(), 1)]));
+    // Only a dangling key: an empty map.
+    let map: BTreeMap<String, i64> = from_bytes(&[0x80, 0x01, b'z', 0xFF]).unwrap();
+    assert!(map.is_empty());
+}
+
+#[test]
+fn sentinel_in_value_position_in_skipped_object() {
+    // {"x": 1, "extra": {"x": 1, "dangling": <Sentinel>}, "y": 2} into a
+    // struct without "extra": the skipped object ends at its Sentinel.
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct XY {
+        x: i64,
+        y: i64,
+    }
+    let mut bytes = vec![0x80u8, 0x01, b'x', 0x04];
+    bytes.extend_from_slice(&1i64.to_le_bytes());
+    bytes.push(5);
+    bytes.extend_from_slice(b"extra");
+    bytes.extend_from_slice(&object_ending_in_sentinel());
+    bytes.extend_from_slice(&[0x01, b'y', 0x04]);
+    bytes.extend_from_slice(&2i64.to_le_bytes());
+    bytes.push(0x00);
+    assert_eq!(from_bytes::<XY>(&bytes).unwrap(), XY { x: 1, y: 2 });
+}
+
+// ── Duplicate keys on encode (§5.12) ──────────────────────────────────────────
+
+/// Writes the same field name twice, as a buggy hand-written impl might.
+struct TwiceStruct(&'static str);
+
+impl Serialize for TwiceStruct {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("Twice", 2)?;
+        st.serialize_field(self.0, &1i64)?;
+        st.serialize_field(self.0, &2i64)?;
+        st.end()
+    }
+}
+
+/// A map with `n` distinct keys followed by a repeat of key `repeat`.
+struct TwiceMap {
+    n: usize,
+    repeat: usize,
+}
+
+impl Serialize for TwiceMap {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(None)?;
+        for i in 0..self.n {
+            m.serialize_entry(&format!("k{i}"), &i)?;
+        }
+        m.serialize_entry(&format!("k{}", self.repeat), &0)?;
+        m.end()
+    }
+}
+
+#[test]
+fn encode_duplicate_key_is_an_error() {
+    let err = to_bytes(&TwiceStruct("a")).unwrap_err();
+    assert!(err.to_string().contains("duplicate"), "{err}");
+    #[cfg(feature = "unicode-normalization")]
+    {
+        let err = to_bytes(&TwiceStruct("e\u{301}")).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+    // Both before and after the key index replaces the inline list.
+    for (n, repeat) in [(1, 0), (5, 3), (16, 0), (16, 15), (17, 16), (100, 0), (100, 57)] {
+        assert!(to_bytes(&TwiceMap { n, repeat }).is_err(), "n={n} repeat={repeat}");
+    }
+}
+
+#[test]
+fn encode_many_distinct_keys_is_fine() {
+    let map: BTreeMap<String, i64> = (0..100).map(|i| (format!("k{i}"), i)).collect();
+    let back: BTreeMap<String, i64> = from_bytes(&to_bytes(&map).unwrap()).unwrap();
+    assert_eq!(back, map);
+    // The same key in sibling and nested objects isn't a duplicate.
+    let nested = BTreeMap::from([("a".to_string(), BTreeMap::from([("a".to_string(), 1i64)]))]);
+    let pair = (nested.clone(), nested);
+    assert!(to_bytes(&pair).is_ok());
 }

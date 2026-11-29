@@ -90,4 +90,11 @@ class KeyNormalizationTest {
         // 85 × QA = 255 bytes as written, 510 after NFC: rejected.
         assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(mapOf(QA.repeat(85) to 1)) }
     }
+
+    @Test fun decodedKeyMustFitAfterNfc() {
+        // 85 × QA is 255 bytes on the wire but 510 after NFC: it couldn't be re-encoded.
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(obj(QA.repeat(85))) }
+        // 85 × NFD é is 255 bytes on the wire and 170 after NFC: fine.
+        assertEquals(setOf(NFC_E.repeat(85)), keysOf(obj(NFD_E.repeat(85))))
+    }
 }

@@ -429,7 +429,7 @@ func TestParseUUIDInvalid(t *testing.T) {
 	cases := []string{
 		"",
 		"not-a-uuid",
-		"550e8400-e29b-41d4-a716-44665544000",  // too short
+		"550e8400-e29b-41d4-a716-44665544000",   // too short
 		"550e8400-e29b-41d4-a716-4466554400000", // too long
 		"550e8400-e29b-41d4-a716-44665544000z",  // invalid char
 	}
@@ -737,4 +737,66 @@ func mathFloat64bits(f float64) uint64 {
 	// b = [0x08, b0..b7] — skip type byte.
 	return uint64(b[1]) | uint64(b[2])<<8 | uint64(b[3])<<16 | uint64(b[4])<<24 |
 		uint64(b[5])<<32 | uint64(b[6])<<40 | uint64(b[7])<<48 | uint64(b[8])<<56
+}
+
+// ── Marshaler output validation ──────────────────────────────────────────────
+
+// rawMarshaler returns its bytes unchanged from MarshalSnowed.
+type rawMarshaler struct{ b []byte }
+
+func (m rawMarshaler) MarshalSnowed() ([]byte, error) { return m.b, nil }
+
+func nestedArrayBytes(depth int) []byte {
+	b := bytes.Repeat([]byte{0x40}, depth)
+	b = append(b, 0x00)
+	return append(b, bytes.Repeat([]byte{0xFF}, depth)...)
+}
+
+func TestMarshalerOutputWrittenAsReturned(t *testing.T) {
+	inner := []byte{0x80, 0x01, 'x', 0x12, 3, 0, 0, 0, 0, 0, 0, 0, '1', '.', '5', 0x00}
+	got := mustMarshal(t, []rawMarshaler{{inner}})
+	want := append(append([]byte{0x40}, inner...), 0xFF)
+	if !bytes.Equal(got, want) {
+		t.Errorf("got %X, want %X", got, want)
+	}
+}
+
+func TestMarshalerOutputDepthChecked(t *testing.T) {
+	// The outer slice is depth 1, so the Marshaler may add 2 more with max 3.
+	enc := snowed.NewEncoder(&bytes.Buffer{})
+	enc.SetMaxDepth(3)
+	if err := enc.Encode([]rawMarshaler{{nestedArrayBytes(2)}}); err != nil {
+		t.Errorf("3 deep with max 3: %v", err)
+	}
+	if err := enc.Encode([]rawMarshaler{{nestedArrayBytes(3)}}); err == nil {
+		t.Error("expected error for 4 deep with max 3")
+	}
+	if _, err := snowed.Marshal([]rawMarshaler{{nestedArrayBytes(64)}}); err == nil {
+		t.Error("expected error for 65 deep with the default max")
+	}
+	if _, err := snowed.Marshal(&rawMarshaler{nestedArrayBytes(64)}); err != nil {
+		t.Errorf("64 deep at the root: %v", err)
+	}
+}
+
+func TestMarshalerInvalidOutputErrors(t *testing.T) {
+	cases := map[string][]byte{
+		"empty":             {},
+		"truncated":         {0x04, 1, 2},
+		"trailing bytes":    {0x00, 0x00},
+		"two values":        {0x03, 0x02},
+		"bare sentinel":     {0xFF},
+		"invalid UTF-8":     {0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0xC3},
+		"invalid decimal":   {0x12, 3, 0, 0, 0, 0, 0, 0, 0, 'a', 'b', 'c'},
+		"non-canonical dec": {0x12, 4, 0, 0, 0, 0, 0, 0, 0, '1', '.', '5', '0'},
+		"non-NFC key":       objectBytes(keyNFD),
+		"NFC collision":     objectBytes(keyNFC, keyNFD),
+		"duplicate key":     objectBytes("a", "a"),
+		"unterminated":      {0x40, 0x00},
+	}
+	for name, b := range cases {
+		if _, err := snowed.Marshal([]rawMarshaler{{b}}); err == nil {
+			t.Errorf("%s: expected error for %X", name, b)
+		}
+	}
 }

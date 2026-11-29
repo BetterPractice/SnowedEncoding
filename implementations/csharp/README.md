@@ -58,9 +58,11 @@ byte[] encoded = SnowedSerializer.Encode(obj);
 
 ## Object keys
 
-Keys are compared in Unicode Normalization Form C (spec §6.1). Keys are converted to NFC with `string.Normalize(NormalizationForm.FormC)` when encoding and decoding, and pure-ASCII keys skip the normalizer. Property names are normalized too, so a key from the wire matches a property whether either was written precomposed (`é`) or decomposed (`e` + U+0301). The 255-byte key limit applies to the NFC form.
+Keys are compared in Unicode Normalization Form C (spec §6.1). Keys are converted to NFC with `string.Normalize(NormalizationForm.FormC)` when encoding and decoding, and pure-ASCII keys skip the normalizer. Property names are normalized too, so a key from the wire matches a property whether either was written precomposed (`é`) or decomposed (`e` + U+0301). The 255-byte key limit applies to the NFC form, so a key that grows past 255 bytes under NFC is a decode error. Property names are matched exactly (ordinal, after NFC): `Name` and `name` are different keys.
 
-Two keys in one object that are different strings but have the same NFC form throw `SnowedException` when encoding (from a `SnowedObject`, a dictionary, or colliding property names) and when decoding, whatever the `DuplicateKeyHandling` setting. Byte-identical duplicate keys on the wire follow `DuplicateKeyHandling` (default `LastWins`).
+`SnowedObject` stores keys in NFC, and its indexer, `TryGetValue` and `ContainsKey` normalize the key they are given, so `obj["é"]` finds the entry either way it is spelled.
+
+Two keys in one object that are different strings but have the same NFC form throw `SnowedException`: when storing them in a `SnowedObject`, when encoding (a dictionary, or colliding property names), and when decoding, whatever the `DuplicateKeyHandling` setting. A type with two properties whose keys collide after NFC can't be encoded or decoded. Byte-identical duplicate keys on the wire follow `DuplicateKeyHandling` (default `LastWins`).
 
 ## Decimals
 

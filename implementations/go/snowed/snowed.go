@@ -78,8 +78,11 @@ import (
 )
 
 // Marshaler is the interface implemented by types that can encode themselves
-// into Snowed binary format. The returned bytes must be a complete, valid
-// Snowed value.
+// into Snowed binary format. The returned bytes must be exactly one complete,
+// valid Snowed value, written as this package would write it: keys in NFC
+// with no duplicates, and canonical decimals. The encoder checks this, and
+// that the value fits in the remaining nesting depth, and returns an error
+// otherwise. The bytes are written as returned, never rewritten.
 type Marshaler interface {
 	MarshalSnowed() ([]byte, error)
 }

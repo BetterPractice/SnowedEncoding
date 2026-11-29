@@ -118,6 +118,11 @@ internal class SnowedReader(
                         "Two object keys are both \"${key.take(60)}\" after NFC normalization (§6.1)"
                     )
                 } else if (key != raw) {
+                    // NFC can lengthen a key; every decoded key must be re-encodable (§6.1).
+                    val nfcBytes = key.encodeToByteArray().size
+                    if (nfcBytes > 255) throw SnowedDecodeException(
+                        "Object key is $nfcBytes bytes after NFC normalization, over the 255-byte limit (§6.1)"
+                    )
                     (rawOf ?: HashMap<String, String>().also { rawOf = it })[key] = raw
                 }
                 val value = readValueWithType(valueType)

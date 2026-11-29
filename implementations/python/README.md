@@ -27,21 +27,25 @@ assert back == p
 
 ## API
 
-### `snowed.dumps(obj) -> bytes`
+### `snowed.dumps(obj, *, max_depth=64) -> bytes`
 
-Encodes `obj` to Snowed wire bytes. Accepts any supported Python value (see type mapping below).
+Encodes `obj` to Snowed wire bytes. Accepts any supported Python value (see type mapping below). Raises `SnowedEncodeError` if it can't be encoded.
 
-### `snowed.loads(data) -> object`
+### `snowed.loads(data, *, max_depth=64) -> object`
 
-Decodes Snowed wire bytes to native Python types. Objects decode as `dict`, arrays as `list`.
+Decodes Snowed wire bytes (`bytes`, `bytearray` or `memoryview`) to native Python types. Objects decode as `dict`, arrays as `list`. Raises `SnowedDecodeError` for invalid input, including trailing bytes after the root value.
 
-### `snowed.loads_value(data) -> SnowedValue`
+### `snowed.loads_value(data, *, max_depth=64) -> SnowedValue`
 
 Decodes to a type-preserving `SnowedValue` tree. Use this when you need to distinguish Int64 from UInt64 on round-trips, or when the structure is not known at compile time.
 
-### `snowed.dump(obj, fp)` / `snowed.load(fp)`
+### `snowed.loads_dataclass(data, cls, *, max_depth=64) -> cls`
 
-Streaming equivalents that write to / read from any file-like object (`io.IOBase`).
+Decodes a root Object into an instance of the `@dataclass` `cls`. See [Dataclasses](#dataclasses).
+
+### `snowed.dump(obj, fp, *, max_depth=64)` / `snowed.load(fp, *, max_depth=64)`
+
+File-object equivalents of `dumps` / `loads`: `dump` calls `fp.write(bytes)`, and `load` calls `fp.read()` and decodes the whole result as exactly one value.
 
 ---
 
@@ -127,7 +131,7 @@ data = snowed.dumps(doc)
 back = snowed.loads_dataclass(data, Document)
 ```
 
-Fields are encoded in declaration order. Fields with default values are only encoded if their value differs from the default (configurable via `encode_defaults`).
+Fields are encoded in declaration order, and every field is encoded, including one equal to its default. On decode, fields missing from the data take their defaults, and unknown keys are ignored. Only the root Object is decoded into `cls`: a field whose type is itself a dataclass receives the decoded `dict`.
 
 ---
 
@@ -136,7 +140,7 @@ Fields are encoded in declaration order. Fields with default values are only enc
 Keys are normalized to Unicode NFC (spec §6.1) with `unicodedata.normalize("NFC", ...)`; pure-ASCII keys skip the normalizer.
 
 - **Encoding** writes the NFC form of every key (`dict`, dataclass field, `SnowedValue.Object`). The 1–255 byte limit applies to the normalized UTF-8 bytes, which can be shorter or longer than the original. Two keys in one object that are equal after NFC (for example `"é"` and `"e\u0301"`) raise `SnowedEncodeError`.
-- **Decoding** returns NFC keys, and `loads_dataclass` matches them against NFC field names, so a key written as `"e\u0301"` reaches a field named `é`. Two keys in one object whose bytes differ but which are equal after NFC raise `SnowedDecodeError`. Byte-identical duplicate keys are not a collision: the last value wins.
+- **Decoding** returns NFC keys, and `loads_dataclass` matches them against NFC field names, so a key written as `"e\u0301"` reaches a field named `é`. Two keys in one object whose bytes differ but which are equal after NFC raise `SnowedDecodeError`, as does a key whose NFC form is longer than 255 bytes. Byte-identical duplicate keys are not a collision: the last value wins.
 
 ---
 

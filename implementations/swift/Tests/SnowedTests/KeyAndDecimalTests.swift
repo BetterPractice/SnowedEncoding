@@ -93,6 +93,11 @@ struct KeyAndDecimalTests {
         #expect(throws: EncodingError.self) { try encoder.encode([String(repeating: qa, count: 85): 1]) } // 255 → 510
     }
 
+    @Test func decodedKeyMustFitAfterNfc() throws {
+        #expect(throws: DecodingError.self) { try decoder.decode(from: rawObject([String(repeating: qa, count: 85)])) } // 255 → 510
+        _ = try decoder.decode(from: rawObject([String(repeating: nfdE, count: 85)]))                                  // 255 → 170
+    }
+
     // MARK: - §5.9 finite and exact decimals
 
     @Test func nanIsRejected() {

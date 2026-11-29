@@ -1,4 +1,5 @@
 using System.Text;
+using Snowed.Internal;
 
 namespace Snowed;
 
@@ -287,28 +288,77 @@ public sealed class SnowedArray : SnowedValue
 
 // ── Object ───────────────────────────────────────────────────────────────────
 
+/// <summary>
+/// An Object. Keys are stored in NFC (§6.1) and lookups normalize the key they are given, so
+/// <c>"é"</c> written precomposed or as <c>e</c> + U+0301 finds the same entry. Storing a key that
+/// equals an existing, differently spelled key after NFC throws a <see cref="SnowedException"/>,
+/// so neither value is silently lost. <see cref="Keys"/> and <see cref="Pairs"/> return NFC keys.
+/// </summary>
 public sealed class SnowedObject : SnowedValue
 {
-    private readonly Dictionary<string, SnowedValue> _props;
+    private readonly Dictionary<string, SnowedValue> _props;   // by NFC key
+    // Spelling of each stored key that NFC changed, by its NFC form; null while there are none.
+    private Dictionary<string, string>? _rawByNfc;
 
     internal SnowedObject() { _props = new Dictionary<string, SnowedValue>(); }
-    internal SnowedObject(IEnumerable<KeyValuePair<string, SnowedValue>> pairs)
+    internal SnowedObject(IEnumerable<KeyValuePair<string, SnowedValue>> pairs) : this()
     {
-        _props = new Dictionary<string, SnowedValue>(pairs);
+        foreach (var kv in pairs)
+        {
+            if (ContainsKey(kv.Key) && Raw(KeyNormalization.Normalize(kv.Key)) == kv.Key)
+                throw new SnowedException($"Duplicate object key '{kv.Key}'");
+            this[kv.Key] = kv.Value;
+        }
     }
 
+    /// <exception cref="SnowedException">
+    /// On set: the key is not valid Unicode, or it equals a differently spelled key already in
+    /// the object after NFC normalization. Setting the same spelling again replaces the value.
+    /// </exception>
     public SnowedValue this[string key]
     {
-        get => _props[key];
-        set => _props[key] = value;
+        get => TryGetValue(key, out var value) ? value : throw new KeyNotFoundException($"Object key '{key}' not found");
+        set
+        {
+            string nfc = KeyNormalization.Normalize(key);
+            if (_props.ContainsKey(nfc))
+            {
+                string previous = Raw(nfc);
+                if (previous != key) throw KeyNormalization.Collision(previous, key, nfc);
+            }
+            else if (nfc != key)
+            {
+                (_rawByNfc ??= new Dictionary<string, string>())[nfc] = key;
+            }
+            _props[nfc] = value;
+        }
     }
 
-    public bool TryGetValue(string key, out SnowedValue value)  => _props.TryGetValue(key, out value!);
-    public bool ContainsKey(string key)                         => _props.ContainsKey(key);
+    public bool TryGetValue(string key, out SnowedValue value)
+    {
+        if (LookupKey(key) is { } nfc) return _props.TryGetValue(nfc, out value!);
+        value = null!;
+        return false;
+    }
+
+    public bool ContainsKey(string key)                         => LookupKey(key) is { } nfc && _props.ContainsKey(nfc);
     public ICollection<string> Keys                             => _props.Keys;
     public ICollection<SnowedValue> Values                      => _props.Values;
     public int Count                                            => _props.Count;
     public IEnumerable<KeyValuePair<string, SnowedValue>> Pairs => _props;
+
+    // For the reader, which has already normalized the key and checked it for collisions.
+    internal bool ContainsNfcKey(string nfc) => _props.ContainsKey(nfc);
+    internal void SetNfcKey(string nfc, SnowedValue value) => _props[nfc] = value;
+
+    private string Raw(string nfc) => _rawByNfc is not null && _rawByNfc.TryGetValue(nfc, out var raw) ? raw : nfc;
+
+    // A key that isn't valid Unicode can't have been stored, so it simply isn't found.
+    private static string? LookupKey(string key)
+    {
+        try { return KeyNormalization.Normalize(key); }
+        catch (SnowedException) { return null; }
+    }
 
     public override string ToString()
     {

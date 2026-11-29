@@ -1,7 +1,7 @@
-/// Tests for the `rust_decimal` feature — `From` / `TryFrom` conversions and
-/// canonical string formatting.
-///
-/// Run with: cargo test --features rust_decimal
+//! Tests for the `rust_decimal` feature — `From` / `TryFrom` conversions and
+//! canonical string formatting.
+//!
+//! Run with: cargo test --features rust_decimal
 
 use rust_decimal::Decimal;
 use snowed::SnowedValue;

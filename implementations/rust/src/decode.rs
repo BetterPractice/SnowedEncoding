@@ -33,6 +33,9 @@ pub enum DecodeError {
     /// A key isn't pure ASCII and the crate was built without the
     /// `unicode-normalization` feature, so it can't be normalized (§6.1).
     NonAsciiKeyWithoutNormalization,
+    /// An Object key is longer than 255 UTF-8 bytes after NFC normalization,
+    /// so it couldn't be encoded again (§6.1); holds the normalized length.
+    KeyTooLong(usize),
 }
 
 impl From<NormalizeError> for DecodeError {
@@ -52,7 +55,9 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// Returns the decoded [`SnowedValue`]. Object keys are normalized to NFC
 /// (§6.1); two keys whose bytes differ but which are equal after
 /// normalization are rejected with [`DecodeError::KeyCollision`], while
-/// byte-identical duplicate keys keep the last value. Trailing bytes after the root value
+/// byte-identical duplicate keys keep the last value. A key longer than 255
+/// bytes after normalization is rejected with [`DecodeError::KeyTooLong`].
+/// Trailing bytes after the root value
 /// are rejected with [`DecodeError::TrailingBytes`]. Containers nested deeper
 /// than [`DEFAULT_MAX_DEPTH`] are rejected with
 /// [`DecodeError::DepthLimitExceeded`].
@@ -82,7 +87,7 @@ pub(crate) fn is_plain_decimal(s: &str) -> bool {
         None => (s, None),
     };
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    digits(int) && frac.map_or(true, digits)
+    digits(int) && frac.is_none_or(digits)
 }
 
 struct Reader<'a> {
@@ -257,6 +262,9 @@ impl<'a> Reader<'a> {
                     let normalized = normalize_key(raw)?;
                     let changed = normalized.is_some();
                     let key = normalized.unwrap_or_else(|| raw.to_string());
+                    if key.len() > 255 {
+                        return Err(DecodeError::KeyTooLong(key.len()));
+                    }
                     if map.contains_key(&key) {
                         let previous_raw = raw_of_changed.get(&key).copied().unwrap_or(key.as_bytes());
                         if previous_raw != key_bytes {

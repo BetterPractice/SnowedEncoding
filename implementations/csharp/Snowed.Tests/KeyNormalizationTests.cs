@@ -120,12 +120,48 @@ public class KeyNormalizationTests
     }
 
     [Fact]
-    public void Encode_SnowedObjectWithNfcAndNfdForms_Throws()
+    public void SnowedObject_StoringNfcAndNfdForms_Throws()
     {
         var obj = SnowedValue.CreateObject();
         obj[Nfc] = SnowedValue.Create(1L);
+        Assert.Throws<SnowedException>(() => obj[Nfd] = SnowedValue.Create(2L));
+        Assert.Equal(1L, ((SnowedInt64)obj[Nfc]).Value);
+
+        var nfdFirst = SnowedValue.CreateObject();
+        nfdFirst[Nfd] = SnowedValue.Create(1L);
+        Assert.Throws<SnowedException>(() => nfdFirst[Nfc] = SnowedValue.Create(2L));
+
+        Assert.Throws<SnowedException>(() => SnowedValue.CreateObject(
+            [new(Nfc, SnowedValue.Create(1L)), new(Nfd, SnowedValue.Create(2L))]));
+    }
+
+    [Fact]
+    public void SnowedObject_SameSpellingTwice_Replaces()
+    {
+        var obj = SnowedValue.CreateObject();
+        obj[Nfd] = SnowedValue.Create(1L);
         obj[Nfd] = SnowedValue.Create(2L);
-        Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(obj));
+        Assert.Equal(2L, ((SnowedInt64)Assert.Single(obj.Values)).Value);
+    }
+
+    [Fact]
+    public void SnowedObject_Lookup_NormalizesKey()
+    {
+        var decoded = (SnowedObject)SnowedSerializer.DeserializeValue(ObjectBytes((Nfc, 1)));
+        Assert.Equal(1L, ((SnowedInt64)decoded[Nfd]).Value);
+        Assert.True(decoded.TryGetValue(Nfd, out var v));
+        Assert.Equal(1L, ((SnowedInt64)v).Value);
+        Assert.True(decoded.ContainsKey(Nfd));
+
+        var built = SnowedValue.CreateObject();
+        built[Nfd] = SnowedValue.Create(2L);
+        Assert.Equal(Nfc, Assert.Single(built.Keys));
+        Assert.True(built.ContainsKey(Nfc));
+        Assert.Equal(2L, ((SnowedInt64)built[Nfc]).Value);
+
+        Assert.False(built.ContainsKey("a\uD800"));
+        Assert.False(built.TryGetValue("a\uD800", out _));
+        Assert.Throws<KeyNotFoundException>(() => built["a\uD800"]);
     }
 
     [Fact]
@@ -190,8 +226,60 @@ public class KeyNormalizationTests
     public void Encode_KeyWithLoneSurrogate_Throws()
     {
         var obj = SnowedValue.CreateObject();
-        obj["a\uD800"] = SnowedValue.Create(1L);
-        Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(obj));
+        Assert.Throws<SnowedException>(() => obj["a\uD800"] = SnowedValue.Create(1L));
+        var dict = new Dictionary<string, int> { ["a\uD800"] = 1 };
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(dict));
+    }
+
+    [Fact]
+    public void Decode_KeyLongerThan255BytesAfterNfc_Throws()
+    {
+        // 85 × U+0958 is 255 bytes on the wire but 510 after NFC (§6.1).
+        string raw = string.Concat(Enumerable.Repeat("\u0958", 85));
+        Assert.Equal(255, Encoding.UTF8.GetByteCount(raw));
+        byte[] bytes = ObjectBytes((raw, 1));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(bytes));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Deserialize<Dictionary<string, int>>(bytes));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Deserialize<NfcNamed>(bytes));
+    }
+
+    [Fact]
+    public void Decode_KeyShrinkingUnderNfc_Decodes()
+    {
+        // 85 × "e"+U+0301 is 255 bytes on the wire, 170 after NFC.
+        string raw = string.Concat(Enumerable.Repeat(Nfd, 85));
+        Assert.Equal(255, Encoding.UTF8.GetByteCount(raw));
+        var obj = (SnowedObject)SnowedSerializer.DeserializeValue(ObjectBytes((raw, 1)));
+        string key = Assert.Single(obj.Keys);
+        Assert.Equal(string.Concat(Enumerable.Repeat(Nfc, 85)), key);
+        Assert.Equal(170, Encoding.UTF8.GetByteCount(key));
+    }
+
+    [Fact]
+    public void Decode_PropertiesCollidingAfterNfc_Throws()
+    {
+        var ex = Assert.Throws<SnowedException>(() =>
+            SnowedSerializer.Deserialize<CollidingProperties>(ObjectBytes(("x", 1))));
+        Assert.Contains(nameof(CollidingProperties), ex.Message);
+    }
+
+    public class CaseDistinct
+    {
+        public int Name { get; set; }
+        [SnowedPropertyName("name")] public int Lower { get; set; }
+    }
+
+    [Fact]
+    public void Decode_PropertyMatching_IsCaseSensitive()
+    {
+        var rt = SnowedSerializer.Deserialize<CaseDistinct>(ObjectBytes(("Name", 1), ("name", 2)))!;
+        Assert.Equal(1, rt.Name);
+        Assert.Equal(2, rt.Lower);
+
+        var options = new SnowedSerializerOptions { UnknownFieldHandling = UnknownFieldHandling.Error };
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Deserialize<NfcNamed>(ObjectBytes(("CAFÉ", 7)), options));
+        var ignored = SnowedSerializer.Deserialize<NfcNamed>(ObjectBytes(("Café", 7)))!;
+        Assert.Equal(0, ignored.Cafe);
     }
 
     [Fact]

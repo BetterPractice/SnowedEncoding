@@ -182,11 +182,54 @@ func TestKeyLengthJudgedOnNFCForm(t *testing.T) {
 		t.Error("Value: expected error for key over 255 bytes after NFC")
 	}
 
-	// Decoding the 150-byte wire key exposes its 300-byte NFC form.
+	// Decoding the 150-byte wire key is an error too: its NFC form is 300
+	// bytes, which could not be encoded again (§6.1).
 	var m map[string]int
-	mustUnmarshal(t, objectBytes(expanding), &m)
-	if m[strings.Repeat("क़", 50)] != 1 {
-		t.Errorf("decoded key not normalized: %v", m)
+	if err := snowed.Unmarshal(objectBytes(expanding), &m); err == nil {
+		t.Errorf("expected decode error for key over 255 bytes after NFC, got %v", m)
+	}
+}
+
+func TestDecodeKeyOver255BytesAfterNFCErrors(t *testing.T) {
+	// 85 × U+0958 is 255 bytes on the wire, 510 after NFC.
+	expanding := strings.Repeat("\u0958", 85)
+	if len(expanding) != 255 {
+		t.Fatalf("setup: %d bytes", len(expanding))
+	}
+	data := objectBytes(expanding)
+	var v snowed.Value
+	if err := snowed.Unmarshal(data, &v); err == nil {
+		t.Error("Value: expected error")
+	}
+	var m map[string]int
+	if err := snowed.Unmarshal(data, &m); err == nil {
+		t.Error("map: expected error")
+	}
+	var s nfcStruct
+	if err := snowed.Unmarshal(data, &s); err == nil {
+		t.Error("struct: expected error")
+	}
+
+	// 85 × "e"+U+0301 is 255 bytes on the wire, 170 after NFC: fine.
+	shrinking := strings.Repeat(keyNFD, 85)
+	if len(shrinking) != 255 {
+		t.Fatalf("setup: %d bytes", len(shrinking))
+	}
+	mustUnmarshal(t, objectBytes(shrinking), &m)
+	if m[strings.Repeat(keyNFC, 85)] != 1 || len(m) != 1 {
+		t.Errorf("want 170-byte NFC key, got %v", m)
+	}
+}
+
+func TestDecodeStructWithCollidingFieldsErrors(t *testing.T) {
+	// The same check as on encode, even when the input has neither key.
+	for _, data := range [][]byte{objectBytes(keyNFC), objectBytes("other")} {
+		if err := snowed.Unmarshal(data, &collidingFields{}); err == nil {
+			t.Errorf("collidingFields: expected error for %X", data)
+		}
+		if err := snowed.Unmarshal(data, &duplicateFields{}); err == nil {
+			t.Errorf("duplicateFields: expected error for %X", data)
+		}
 	}
 }
 

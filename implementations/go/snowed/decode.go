@@ -21,6 +21,10 @@ type reader struct {
 	pos      int
 	depth    int
 	maxDepth int
+	// strict additionally rejects input that decodes fine but that an
+	// encoder must not write: keys not in NFC, duplicate keys, and
+	// non-canonical decimals. Used to check a Marshaler's output.
+	strict bool
 }
 
 // DefaultMaxDepth is the default maximum nesting depth of Arrays and Objects
@@ -138,6 +142,11 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			if !isPlainDecimal(payload) {
 				return Value{}, &unmarshalError{fmt.Sprintf("invalid decimal value %q", payload)}
 			}
+			if r.strict {
+				if canon, _ := canonicalDecimal(string(payload)); canon != string(payload) {
+					return Value{}, &unmarshalError{fmt.Sprintf("decimal value %q is not in canonical form %q", payload, canon)}
+				}
+			}
 			return DecimalValue(string(payload)), nil
 		case 0x13:
 			if len(payload) != 16 {
@@ -200,6 +209,15 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			}
 			raw := string(keyBytes)
 			key := normalizeKey(raw)
+			if key != raw {
+				if r.strict {
+					return Value{}, &unmarshalError{fmt.Sprintf("object key %q is not in NFC", raw)}
+				}
+				if len(key) > 255 {
+					// Every decoded key must be encodable again (§6.1).
+					return Value{}, &unmarshalError{fmt.Sprintf("object key %q is %d bytes after NFC normalization, over the 255-byte limit", raw, len(key))}
+				}
+			}
 			if key != raw || rawKeys != nil {
 				if rawKeys == nil {
 					// First non-NFC key: backfill the keys seen so far,
@@ -224,6 +242,11 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			val, err := decodeValueWithTypeByte(r, vt)
 			if err != nil {
 				return Value{}, err
+			}
+			if r.strict {
+				if _, dup := m[key]; dup {
+					return Value{}, &unmarshalError{fmt.Sprintf("duplicate object key %q", key)}
+				}
 			}
 			m[key] = val // last value wins on duplicate keys
 		}
@@ -436,7 +459,8 @@ func assignValue(v Value, dst reflect.Value) error {
 
 func assignObject(m map[string]Value, dst reflect.Value) error {
 	t := dst.Type()
-	// Build name→field index map.
+	// Build NFC name→field index map. Two fields with the same NFC name
+	// are an error, as they are on encode (§6.1).
 	fieldMap := make(map[string]int, t.NumField())
 	for i := range t.NumField() {
 		f := t.Field(i)
@@ -447,7 +471,15 @@ func assignObject(m map[string]Value, dst reflect.Value) error {
 		if tag.skip {
 			continue
 		}
-		fieldMap[normalizeKey(tag.name)] = i
+		key := normalizeKey(tag.name)
+		if j, ok := fieldMap[key]; ok {
+			prev := parseFieldTag(t.Field(j)).name
+			if prev == tag.name {
+				return &unmarshalError{fmt.Sprintf("%s: fields %s and %s have the same key %q", t, t.Field(j).Name, f.Name, tag.name)}
+			}
+			return &unmarshalError{fmt.Sprintf("%s: field keys %q (%s) and %q (%s) are equal after NFC normalization", t, prev, t.Field(j).Name, tag.name, f.Name)}
+		}
+		fieldMap[key] = i
 	}
 
 	for key, val := range m {

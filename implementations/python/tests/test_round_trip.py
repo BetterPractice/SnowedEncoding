@@ -624,6 +624,21 @@ class TestKeyNormalization:
         with pytest.raises(SnowedEncodeError, match="255"):
             snowed.dumps({key: 1})
 
+    @pytest.mark.parametrize("decode", [snowed.loads, snowed.loads_value,
+                                        lambda d: snowed.loads_dataclass(d, _Cafe)])
+    def test_decode_key_too_long_after_nfc_fails(self, decode):
+        # U+0958 (3 bytes) is a composition exclusion: NFC is U+0915 U+093C
+        # (6 bytes). 85 of them are 255 bytes on the wire, 510 after NFC.
+        key = "\u0958" * 85
+        assert len(key.encode()) == 255
+        with pytest.raises(SnowedDecodeError, match="255"):
+            decode(obj_wire((key.encode(), INT_1)))
+
+    def test_decode_key_shrinking_under_nfc_ok(self):
+        key = NFD_E * 85             # 255 bytes on the wire, 170 after NFC
+        assert len(key.encode()) == 255
+        assert snowed.loads(obj_wire((key.encode(), INT_1))) == {NFC_E * 85: 1}
+
 
 # ── Dataclass ─────────────────────────────────────────────────────────────────
 

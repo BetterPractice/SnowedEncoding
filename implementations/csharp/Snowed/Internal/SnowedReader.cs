@@ -136,13 +136,15 @@ internal sealed class SnowedReader
             try { raw = StrictUtf8.GetString(keyBytes); }
             catch (DecoderFallbackException ex) { throw Corrupted("Invalid UTF-8 in object key", ex); }
             string key = KeyNormalization.Normalize(raw);               // §6.1
+            if (key != raw && Encoding.UTF8.GetByteCount(key) > 255)
+                throw Corrupted($"Object key is {Encoding.UTF8.GetByteCount(key)} UTF-8 bytes after NFC normalization; the limit is 255 (§6.1)");
 
             byte valueTypeByte = ReadByte();
             if (valueTypeByte == 0xFF) break;                           // Sentinel in value position
 
             SnowedValue val = ReadValueWithTypeByte(valueTypeByte);
 
-            if (obj.ContainsKey(key))
+            if (obj.ContainsNfcKey(key))
             {
                 string previousRaw = rawByNfc is not null && rawByNfc.TryGetValue(key, out var p) ? p : key;
                 if (previousRaw != raw)                                 // different bytes, same NFC
@@ -158,7 +160,7 @@ internal sealed class SnowedReader
             {
                 (rawByNfc ??= new Dictionary<string, string>())[key] = raw;
             }
-            obj[key] = val;
+            obj.SetNfcKey(key, val);
         }
         ExitDepth();
         return obj;

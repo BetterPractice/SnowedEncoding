@@ -216,6 +216,9 @@ private struct _SnowedParser {
             let key = normalizedKey(raw)
             let valueTypeByte = try readByte()
             if valueTypeByte == 0xFF { break }              // Sentinel in value position terminates
+            if key.utf8.count > 255 {                       // NFC can lengthen a key (§6.1)
+                throw corrupted("Object key is \(key.utf8.count) bytes after NFC normalization, over the 255-byte limit")
+            }
             if let earlier = rawKeys[key], earlier != keyData {
                 throw corrupted("Two object keys are both \"\(key)\" after NFC normalization (§6.1)")
             }

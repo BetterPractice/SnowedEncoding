@@ -1,3 +1,5 @@
+#![allow(clippy::approx_constant)] // 3.14 is a wire-format test value, not an approximation of PI
+
 extern crate alloc;
 
 use alloc::{
@@ -504,7 +506,7 @@ fn error_length_near_usize_max() {
 fn nested_arrays(depth: usize, inner: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0x40u8; depth];
     bytes.extend_from_slice(inner);
-    bytes.extend(core::iter::repeat(0xFFu8).take(depth));
+    bytes.extend(core::iter::repeat_n(0xFFu8, depth));
     bytes
 }
 
@@ -735,13 +737,20 @@ mod normalization {
 
     #[test]
     fn decode_key_that_grows_past_255_bytes() {
-        // A 255-byte key on the wire is valid; its NFC form is exposed even
-        // though it's 510 bytes, and re-encoding it fails on the NFC length.
+        // A 255-byte key on the wire whose NFC form is 510 bytes is a decode
+        // error, so every decoded key can be encoded again (§6.1).
         let raw = "\u{958}".repeat(85);
+        assert_eq!(raw.len(), 255);
+        assert_eq!(decode(&object_with_raw_keys(&[raw.as_bytes()])), Err(DecodeError::KeyTooLong(510)));
+    }
+
+    #[test]
+    fn decode_key_that_shrinks_under_nfc() {
+        // 85 × (e + U+0301) is 255 bytes on the wire, 170 in NFC.
+        let raw = NFD_E_ACUTE.repeat(85);
+        assert_eq!(raw.len(), 255);
         let decoded = decode(&object_with_raw_keys(&[raw.as_bytes()])).unwrap();
-        let SnowedValue::Object(map) = &decoded else { panic!("not an object") };
-        assert_eq!(map.keys().next().unwrap().len(), 510);
-        assert_eq!(encode(&decoded), Err(EncodeError::KeyTooLong(510)));
+        assert_eq!(decoded, object_of(&[&NFC_E_ACUTE.repeat(85)]));
     }
 }
 

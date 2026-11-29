@@ -65,15 +65,15 @@ const (
 
 // Convenience constructors.
 
-func NullValue() Value                  { return Value{Type: TypeNull} }
-func BoolValue(b bool) Value            { return Value{Type: TypeBool, Bool: b} }
-func Int64Value(v int64) Value          { return Value{Type: TypeInt64, Int64: v} }
-func UInt64Value(v uint64) Value        { return Value{Type: TypeUInt64, UInt64: v} }
-func Float64Value(v float64) Value      { return Value{Type: TypeFloat64, Float64: v} }
-func DateTimeValue(ms float64) Value    { return Value{Type: TypeDateTime, DateTime: ms} }
-func BinaryValue(b []byte) Value        { return Value{Type: TypeBinary, Binary: b} }
-func StringValue(s string) Value        { return Value{Type: TypeString, String: s} }
-func DecimalValue(s string) Value       { return Value{Type: TypeDecimal, Decimal: s} }
-func UUIDValue(u UUID) Value            { return Value{Type: TypeUUID, UUID: u} }
-func ArrayValue(v []Value) Value        { return Value{Type: TypeArray, Array: v} }
+func NullValue() Value                     { return Value{Type: TypeNull} }
+func BoolValue(b bool) Value               { return Value{Type: TypeBool, Bool: b} }
+func Int64Value(v int64) Value             { return Value{Type: TypeInt64, Int64: v} }
+func UInt64Value(v uint64) Value           { return Value{Type: TypeUInt64, UInt64: v} }
+func Float64Value(v float64) Value         { return Value{Type: TypeFloat64, Float64: v} }
+func DateTimeValue(ms float64) Value       { return Value{Type: TypeDateTime, DateTime: ms} }
+func BinaryValue(b []byte) Value           { return Value{Type: TypeBinary, Binary: b} }
+func StringValue(s string) Value           { return Value{Type: TypeString, String: s} }
+func DecimalValue(s string) Value          { return Value{Type: TypeDecimal, Decimal: s} }
+func UUIDValue(u UUID) Value               { return Value{Type: TypeUUID, UUID: u} }
+func ArrayValue(v []Value) Value           { return Value{Type: TypeArray, Array: v} }
 func ObjectValue(m map[string]Value) Value { return Value{Type: TypeObject, Object: m} }

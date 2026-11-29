@@ -1,4 +1,4 @@
-use alloc::{format, string::String, string::ToString, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, string::ToString, vec::Vec};
 use core::fmt;
 
 use serde::ser::{self, Serialize};
@@ -32,7 +32,8 @@ impl ser::Error for SerError {
 ///
 /// Object keys (struct field names, map keys and enum variant keys) are
 /// normalized to NFC, and two keys in one object that are equal after
-/// normalization are an error (§6.1). Decimal text written through
+/// normalization are an error (§6.1), as is writing the same key twice
+/// (§5.12), for example from a custom `Serialize` impl. Decimal text written through
 /// [`DECIMAL_TOKEN`] must be a finite decimal in plain notation and is
 /// written in canonical form (§5.9). Arrays and Objects nested deeper than
 /// [`crate::DEFAULT_MAX_DEPTH`] are an error (§7.2), so the output is always accepted by
@@ -52,19 +53,65 @@ pub struct Serializer {
     depth: usize,
     max_depth: usize,
     /// One entry per open Object, innermost last, recording its keys for
-    /// collision detection (§6.1).
+    /// duplicate and collision detection (§5.12, §6.1).
     objects: Vec<ObjectKeys>,
 }
+
+/// How many keys an Object tracks inline, compared by linear scan, before
+/// switching to an index. Objects with this many keys or fewer, all left
+/// unchanged by normalization, need no allocation.
+const INLINE_KEYS: usize = 16;
 
 /// The keys written so far in one Object.
 #[derive(Default)]
 struct ObjectKeys {
-    /// Each key's normalized bytes as `(start, len)` in `out`, and its raw
-    /// text when normalization changed it (otherwise raw == normalized).
-    keys: Vec<(usize, usize, Option<String>)>,
-    /// Whether any key so far was changed by normalization. Until one is,
-    /// all keys are already NFC and distinct raw keys can't collide.
-    any_changed: bool,
+    /// Each key's normalized bytes as `(start, len)` in `out`, for the first
+    /// `INLINE_KEYS` keys.
+    inline: [(usize, usize); INLINE_KEYS],
+    inline_len: usize,
+    /// Every key's normalized bytes → its start in `out`, once there are
+    /// more than `INLINE_KEYS` keys.
+    index: Option<BTreeMap<Vec<u8>, usize>>,
+    /// The raw text of each key that normalization changed, by its start in
+    /// `out`. Any other key's raw text is its normalized bytes.
+    raw_of_changed: Vec<(usize, String)>,
+}
+
+impl ObjectKeys {
+    /// The start in `out` of an earlier key whose normalized bytes are `kb`.
+    fn find(&self, out: &[u8], kb: &[u8]) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(kb).copied(),
+            None => self.inline[..self.inline_len]
+                .iter()
+                .find(|&&(start, len)| &out[start..start + len] == kb)
+                .map(|&(start, _)| start),
+        }
+    }
+
+    /// The raw text of the key written at `start`, whose normalized bytes are `normalized`.
+    fn raw<'a>(&'a self, start: usize, normalized: &'a [u8]) -> &'a [u8] {
+        self.raw_of_changed
+            .iter()
+            .find(|(s, _)| *s == start)
+            .map_or(normalized, |(_, raw)| raw.as_bytes())
+    }
+
+    fn insert(&mut self, out: &[u8], start: usize, len: usize) {
+        if let Some(index) = &mut self.index {
+            index.insert(out[start..start + len].to_vec(), start);
+        } else if self.inline_len < INLINE_KEYS {
+            self.inline[self.inline_len] = (start, len);
+            self.inline_len += 1;
+        } else {
+            let mut index: BTreeMap<Vec<u8>, usize> = self.inline
+                .iter()
+                .map(|&(s, l)| (out[s..s + l].to_vec(), s))
+                .collect();
+            index.insert(out[start..start + len].to_vec(), start);
+            self.index = Some(index);
+        }
+    }
 }
 
 impl Default for Serializer {
@@ -119,8 +166,9 @@ impl Serializer {
     }
 
     /// Writes an Object key: normalized to NFC, then checked for length
-    /// (1–255 bytes) and for colliding with an earlier key in the same
-    /// Object (§6.1).
+    /// (1–255 bytes), for repeating an earlier key in the same Object
+    /// (§5.12: encoders should not write duplicate keys), and for colliding
+    /// with one after normalization (§6.1).
     fn write_key(&mut self, key: &str) -> Result<(), SerError> {
         let normalized = normalize_key(key).map_err(|e| match e {
             NormalizeError::NonAsciiWithoutNormalization => SerError(format!(
@@ -138,29 +186,24 @@ impl Serializer {
             return Err(SerError(format!("key {:?} exceeds 255 bytes", key)));
         }
         if let Some(frame) = self.objects.last() {
-            if frame.any_changed || changed {
-                for (start, len, raw) in &frame.keys {
-                    let prev_norm = &self.out[*start..*start + *len];
-                    if prev_norm == kb {
-                        let prev_raw = raw.as_deref().map_or(prev_norm, str::as_bytes);
-                        if prev_raw != key.as_bytes() {
-                            return Err(SerError(format!(
-                                "keys collide after NFC normalization: {:?}",
-                                core::str::from_utf8(kb).unwrap_or_default()
-                            )));
-                        }
-                    }
-                }
+            if let Some(start) = frame.find(&self.out, kb) {
+                let shown = core::str::from_utf8(kb).unwrap_or_default();
+                return Err(SerError(if frame.raw(start, kb) == key.as_bytes() {
+                    format!("duplicate object key {:?}", shown)
+                } else {
+                    format!("keys collide after NFC normalization: {:?}", shown)
+                }));
             }
         }
         let len = kb.len();
         self.push(len as u8);
         let start = self.out.len();
         self.out.extend_from_slice(kb);
-        let raw = if changed { Some(key.to_string()) } else { None };
         if let Some(frame) = self.objects.last_mut() {
-            frame.any_changed |= changed;
-            frame.keys.push((start, len, raw));
+            frame.insert(&self.out, start, len);
+            if changed {
+                frame.raw_of_changed.push((start, key.to_string()));
+            }
         }
         Ok(())
     }

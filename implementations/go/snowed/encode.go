@@ -195,6 +195,9 @@ func encodeReflect(w *encodeState, v reflect.Value) error {
 			if err != nil {
 				return err
 			}
+			if err := checkMarshalerOutput(w, b); err != nil {
+				return &marshalError{fmt.Sprintf("%s.MarshalSnowed: %v", v.Addr().Type(), err)}
+			}
 			_, err = w.Write(b)
 			return err
 		}
@@ -270,6 +273,22 @@ func encodeReflect(w *encodeState, v reflect.Value) error {
 	default:
 		return &marshalError{fmt.Sprintf("unsupported type %s", v.Type())}
 	}
+}
+
+// checkMarshalerOutput verifies that b, returned by a Marshaler, is exactly
+// one valid Snowed value that the encoder itself could have written: it
+// passes the decoder's checks, nests no deeper than the depth budget left at
+// this point, has keys already in NFC with no duplicates, and has canonical
+// decimals. Output is written as returned, never rewritten.
+func checkMarshalerOutput(w *encodeState, b []byte) error {
+	r := &reader{data: b, maxDepth: w.maxDepth - w.depth, strict: true}
+	if _, err := decodeValue(r); err != nil {
+		return err
+	}
+	if r.pos != len(b) {
+		return fmt.Errorf("%d trailing bytes after the value", len(b)-r.pos)
+	}
+	return nil
 }
 
 func encodeTime(w io.Writer, t time.Time) error {

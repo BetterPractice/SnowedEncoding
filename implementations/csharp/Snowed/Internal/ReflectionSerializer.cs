@@ -205,12 +205,23 @@ internal sealed class ReflectionSerializer
 
         // Build a lookup of key → property. Keys from the wire are NFC (§6.1), so the property
         // names are normalized too, so that one declared with a non-NFC name still matches.
-        var propByKey = new Dictionary<string, PropertyInfo>(StringComparer.OrdinalIgnoreCase);
+        // Matching is exact (ordinal): "Name" and "name" are different keys, as on every
+        // other implementation.
+        var propByKey = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
+        var nameByKey = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var prop in GetProperties(type))
         {
             if (prop.GetCustomAttribute<SnowedIgnoreAttribute>() is not null) continue;
+            string name = GetKeyName(prop);
+            string key = KeyNormalization.Normalize(name);
+            // Checked before the setter filter: a read-only property's key is still written on
+            // encode, so it collides there too.
+            if (nameByKey.TryGetValue(key, out var other) && other != name)
+                throw new SnowedException(
+                    $"Cannot map type {type.FullName}: {KeyNormalization.Collision(other, name, key).Message}");
+            nameByKey[key] = name;
             if (prop.GetSetMethod() is null) continue;
-            propByKey[KeyNormalization.Normalize(GetKeyName(prop))] = prop;
+            propByKey[key] = prop;
         }
 
         foreach (var kv in obj.Pairs)

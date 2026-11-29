@@ -48,7 +48,16 @@ def _read_key(reader: SnowedReader) -> tuple[str, bytes] | None:
         key = key_bytes.decode("utf-8")
     except UnicodeDecodeError as e:
         raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
-    return nfc_key(key), key_bytes
+    normalized = nfc_key(key)
+    if normalized is not key:
+        # Every decoded key must be encodable again (§6.1).
+        size = len(normalized.encode("utf-8"))
+        if size > 255:
+            raise SnowedDecodeError(
+                f"Object key {key!r} is {size} UTF-8 bytes after NFC "
+                f"normalization; the limit is 255"
+            )
+    return normalized, key_bytes
 
 
 def _check_key(key: str, key_bytes: bytes, raw_by_key: dict[str, bytes]) -> None:

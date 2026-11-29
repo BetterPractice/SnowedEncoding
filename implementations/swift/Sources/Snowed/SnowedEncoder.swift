@@ -32,7 +32,7 @@ public final class SnowedEncoder {
         if let native = try nativeSnowedValue(value, codingPath: []) {
             return Data(try serializeValue(native, maxDepth: maxDepth))
         }
-        let state = _SnowedEncodingState()
+        let state = _SnowedEncodingState(maxDepth: maxDepth)
         var info = userInfo
         info[_SnowedEncodingState.key] = state
         let enc = _SnowedEncoder(codingPath: [], userInfo: info)
@@ -72,10 +72,33 @@ private func nativeSnowedValue<T: Encodable>(_ value: T, codingPath: [CodingKey]
 /// in `userInfo`, which every container already passes down, and thrown once encoding ends.
 final class _SnowedEncodingState {
     static let key = CodingUserInfoKey(rawValue: "io.snowed.encodingState")!
+    let maxDepth: Int
     private(set) var error: EncodingError?
+
+    init(maxDepth: Int) { self.maxDepth = maxDepth }
 
     func record(_ error: EncodingError) {
         if self.error == nil { self.error = error }
+    }
+
+    static func of(_ userInfo: [CodingUserInfoKey: Any]) -> _SnowedEncodingState? {
+        userInfo[key] as? _SnowedEncodingState
+    }
+
+    /// Called when a container is created. `codingPath.count` is the number of containers
+    /// around it, so the new one is at depth `codingPath.count + 1` (§7.2). Containers can't
+    /// throw, so the error is recorded and thrown by the next value encode, which stops a
+    /// recursive model before it can overflow the stack.
+    static func enterContainer(_ userInfo: [CodingUserInfoKey: Any], _ codingPath: [CodingKey]) {
+        guard let state = of(userInfo), codingPath.count >= state.maxDepth else { return }
+        state.record(EncodingError.invalidValue(codingPath.count + 1, EncodingError.Context(
+            codingPath: codingPath, debugDescription: "Maximum nesting depth (\(state.maxDepth)) exceeded"
+        )))
+    }
+
+    /// Throws a recorded error before encoding another value.
+    static func check(_ userInfo: [CodingUserInfoKey: Any]) throws {
+        if let error = of(userInfo)?.error { throw error }
     }
 }
 
@@ -240,6 +263,7 @@ private final class _SnowedKeyedEncodingContainer<Key: CodingKey>: KeyedEncoding
         self.codingPath = codingPath
         self.userInfo = userInfo
         self.commit = commit
+        _SnowedEncodingState.enterContainer(userInfo, codingPath)
     }
 
     deinit {
@@ -288,6 +312,7 @@ private final class _SnowedKeyedEncodingContainer<Key: CodingKey>: KeyedEncoding
     func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
         if let native = try nativeSnowedValue(value, codingPath: codingPath) { set(native, key: key); return }
         let sub = _SnowedEncoder(codingPath: codingPath + [key], userInfo: userInfo)
+        try _SnowedEncodingState.check(userInfo)
         try value.encode(to: sub)
         set(sub.storage, keyStr: key.stringValue)
     }
@@ -335,6 +360,7 @@ private final class _SnowedUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         self.codingPath = codingPath
         self.userInfo = userInfo
         self.commit = commit
+        _SnowedEncodingState.enterContainer(userInfo, codingPath)
     }
 
     deinit {
@@ -365,6 +391,7 @@ private final class _SnowedUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         let idx = elements.count
         elements.append(.null)                      // reserve slot
         let sub = _SnowedEncoder(codingPath: codingPath + [_SnowedKey(intValue: idx)], userInfo: userInfo)
+        try _SnowedEncodingState.check(userInfo)
         try value.encode(to: sub)
         elements[idx] = sub.storage
     }
@@ -431,6 +458,7 @@ private final class _SnowedSingleValueEncodingContainer: SingleValueEncodingCont
     func encode<T: Encodable>(_ value: T) throws {
         if let native = try nativeSnowedValue(value, codingPath: codingPath) { commit(native); return }
         let sub = _SnowedEncoder(codingPath: codingPath, userInfo: userInfo)
+        try _SnowedEncodingState.check(userInfo)
         try value.encode(to: sub)
         commit(sub.storage)
     }

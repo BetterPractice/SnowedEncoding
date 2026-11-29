@@ -108,6 +108,17 @@ public class RoundTripTests
     [Fact] public void String_ASCII_RoundTrips()   => AssertRoundTrip(SnowedValue.Create("hello"));
     [Fact] public void String_Unicode_RoundTrips() => AssertRoundTrip(SnowedValue.Create("Héllo wörld 🌍"));
 
+    [Fact]
+    public void String_UnpairedSurrogate_ThrowsOnEncode()
+    {
+        // Not [InlineData]: xUnit's theory-data serialization replaces lone surrogates with U+FFFD.
+        foreach (string value in new[] { "a\uD800", "\uDC00b", "\uDE00\uD83D" })
+        {
+            Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(SnowedValue.Create(value)));
+            Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new[] { value }));
+        }
+    }
+
     // ── Decimal ──────────────────────────────────────────────────────────
 
     [Fact] public void Decimal_Integer_RoundTrips()    => AssertRoundTrip(SnowedValue.Create(42m));

@@ -161,6 +161,9 @@ impl<'de> Deserializer<'de> {
                 let klen = de.take_u8()? as usize;
                 if klen == 0 { return Ok(()); }
                 de.take(klen)?;
+                // A Sentinel in value position ends the object; the
+                // dangling key is discarded (§5.12).
+                if de.peek()? == 0xFF { de.take_u8()?; return Ok(()); }
                 de.skip_value()?;
             }),
             _ => Err(DeError(format!("unexpected byte 0x{:02X} while skipping", b))),
@@ -507,6 +510,16 @@ fn read_key<'de>(
             raw
         )),
     })?;
+    if let Some(n) = &normalized {
+        if n.len() > 255 {
+            // Every decoded key must be encodable again (§6.1).
+            return Err(DeError(format!(
+                "key {:?} is {} bytes after NFC normalization, over the 255-byte limit",
+                raw,
+                n.len()
+            )));
+        }
+    }
     Ok((key_bytes, raw, normalized))
 }
 
@@ -555,6 +568,13 @@ impl<'de, 'a> de::MapAccess<'de> for MapAccess<'a, 'de> {
                     return Err(DeError(format!("keys collide after NFC normalization: {:?}", key)));
                 }
             }
+        }
+        if self.de.peek()? == 0xFF {
+            // A Sentinel in value position ends the object; the dangling key
+            // is discarded (§5.12), as in `crate::decode`.
+            self.de.take_u8()?;
+            self.done = true;
+            return Ok(None);
         }
         let key = match_name(key, self.fields, self.fields_need_normalizing);
         let k = seed.deserialize(key.into_deserializer())?;

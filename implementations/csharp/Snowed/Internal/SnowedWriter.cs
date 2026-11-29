@@ -6,6 +6,9 @@ namespace Snowed.Internal;
 /// <summary>Writes Snowed values to a Stream.</summary>
 internal sealed class SnowedWriter
 {
+    private static readonly UTF8Encoding StrictUtf8 =
+        new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     private readonly Stream _stream;
     private readonly int _maxDepth;
     private int _depth;
@@ -79,7 +82,10 @@ internal sealed class SnowedWriter
 
     internal void WriteString(string v)
     {
-        byte[] utf8 = Encoding.UTF8.GetBytes(v);
+        byte[] utf8;
+        // Encoding.UTF8 would silently write U+FFFD for a lone surrogate (§5.8: valid UTF-8 only).
+        try { utf8 = StrictUtf8.GetBytes(v); }
+        catch (EncoderFallbackException ex) { throw new SnowedException("String value is not valid Unicode (unpaired surrogate)", ex); }
         _stream.WriteByte(0x11);
         WriteLE64((ulong)utf8.Length);
         _stream.Write(utf8);
@@ -116,23 +122,8 @@ internal sealed class SnowedWriter
     {
         EnterDepth();
         _stream.WriteByte(0x80);
-        // Keys are written in NFC (§6.1). Raw keys are distinct (it's a dictionary), so a
-        // collision needs a key that NFC changes: its NFC form is another raw key, or another
-        // changed key's NFC form. All-ASCII objects skip the check entirely.
-        var entries = new List<KeyValuePair<string, SnowedValue>>(obj.Count);
-        Dictionary<string, string>? changedByNfc = null;
-        foreach (var kv in obj.Pairs)
-        {
-            string nfc = KeyNormalization.Normalize(kv.Key);
-            if (nfc != kv.Key)
-            {
-                changedByNfc ??= new Dictionary<string, string>();
-                if (obj.ContainsKey(nfc)) throw KeyNormalization.Collision(nfc, kv.Key, nfc);
-                if (!changedByNfc.TryAdd(nfc, kv.Key))
-                    throw KeyNormalization.Collision(changedByNfc[nfc], kv.Key, nfc);
-            }
-            entries.Add(new(nfc, kv.Value));
-        }
+        // SnowedObject stores its keys in NFC and rejects collisions on insert (§6.1).
+        var entries = new List<KeyValuePair<string, SnowedValue>>(obj.Pairs);
         // Sort keys for deterministic output
         entries.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
         foreach (var kv in entries)

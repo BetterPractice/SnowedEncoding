@@ -76,6 +76,22 @@ struct EncoderTests {
         #expect(throws: EncodingError.self) { try encoder.encode(nestedArrays(65)) }
     }
 
+    @Test func deepRecursiveModelFailsWithoutOverflowingTheStack() {
+        // Far deeper than the stack would allow if the tree were built before checking.
+        #expect(throws: EncodingError.self) { try encoder.encode(chain(200_000)) }
+    }
+
+    @Test func singleValueWrappersDontCountAsDepth() throws {
+        // A single-value container adds no nesting level on the wire.
+        struct Wrapper: Encodable {
+            let node: Node
+            func encode(to e: Encoder) throws { var c = e.singleValueContainer(); try c.encode(node) }
+        }
+        _ = try encoder.encode(Wrapper(node: chain(64)))
+        _ = try encoder.encode([Wrapper(node: chain(63))])
+        #expect(throws: EncodingError.self) { try encoder.encode([Wrapper(node: chain(64))]) }
+    }
+
     @Test func customEncodeDepth() throws {
         let deepEncoder = SnowedEncoder(); deepEncoder.maxDepth = 100
         let deepDecoder = SnowedDecoder(); deepDecoder.maxDepth = 100
