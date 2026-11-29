@@ -28,7 +28,7 @@ Base types define the parsing layout. Unknown type bytes round down to the neare
 | 0x09 | DateTime | Float64 subtype — ms since Unix epoch UTC |
 | 0x10 | Binary | Base type — 8-byte LE length prefix |
 | 0x11 | String | Binary subtype — UTF-8 |
-| 0x12 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0" |
+| 0x12 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0"; finite only (NaN/Infinity are encode errors); decoding into a limited native type (Swift `Decimal`, C# `decimal`) fails rather than rounds |
 | 0x13 | UUID | Binary subtype — 16 bytes, RFC 4122 byte order (big-endian throughout) |
 | 0x40 | Array | Base type — terminated by Sentinel (0xFF) |
 | 0x80 | Object | Base type — terminated by zero-length key or Sentinel in value position |
@@ -37,6 +37,8 @@ Base types define the parsing layout. Unknown type bytes round down to the neare
 ## Object Key Encoding
 
 1-byte length prefix + UTF-8 bytes. Keys are 1–255 UTF-8 bytes. Length 0x00 terminates the object, so encoders must reject an empty key (§6).
+
+Keys are Unicode **NFC** on the wire and when matched (§6.1): encoders normalize, decoders normalize, and two keys that differ only before normalization are an error (never merged). ASCII keys skip normalization. Go (`golang.org/x/text/unicode/norm`) and Rust (`unicode-normalization`, default feature) have sanctioned dependencies for this only.
 
 ## Platform-Specific Gotchas
 
@@ -49,7 +51,7 @@ Base types define the parsing layout. Unknown type bytes round down to the neare
 |----------|--------|-------|
 | Swift | Complete | Uses `Codable` |
 | C# | Complete | `Snowed` (core) + `Snowed.AspNetCore` (ASP.NET Core formatters) |
-| Go | Complete | Standard library only; `Marshal`/`Unmarshal` + streaming `Encoder`/`Decoder`; `snowed` struct tags |
+| Go | Complete | Standard library + `golang.org/x/text` (NFC keys only); `Marshal`/`Unmarshal` + streaming `Encoder`/`Decoder`; `snowed` struct tags |
 | Python | Complete | No dependencies; `dumps`/`loads` + streaming; `SnowedUInt64` wrapper; `Annotated[int, snowed.uint64]` for dataclass fields |
 | Kotlin | Complete | KMP; `kotlinx.serialization`; JVM streaming + UUID/BigDecimal/Instant extensions |
 | Rust | Complete | `no_std + alloc`; encode/decode/serde complete |
@@ -88,6 +90,8 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 ### Swift
 - Tests use **Swift Testing** (`@Suite`, `@Test`, `#expect`) — not XCTest
 - `SnowedValue` enum is not `@frozen` — use `@unknown default` in exhaustive switches
+- `SnowedDecimal` (string-backed) holds any decimal; `SnowedValue.decimal` uses it. Foundation `Decimal` (38 digits) throws on inexact decode
+- Swift `String` equality is canonical equivalence, so NFC/NFD collisions must be detected by comparing raw UTF-8 bytes; keyed encoding containers record collisions in `_SnowedEncodingState` (via `userInfo`) because they commit in `deinit`
 
 ### C#
 - Reflection-based serializer for v1; source generation is planned for a future version
@@ -108,7 +112,7 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `loads_dataclass(data, MyClass)` decodes directly into a `@dataclass` instance
 
 ### Go
-- Standard library only, no external dependencies
+- Standard library only, except `golang.org/x/text/unicode/norm` for NFC keys (sanctioned, spec §8)
 - `Marshal` / `Unmarshal` + streaming `NewEncoder` / `NewDecoder` (io.Reader/Writer)
 - `Marshaler` / `Unmarshaler` interfaces for custom types
 - `snowed` struct tag: field rename, `-` to skip, `omitempty`, `decimal`, `uuid`
@@ -129,7 +133,7 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 
 ### Rust
 - `#![no_std]` + `alloc` — compatible with embedded targets (ESP32 via `esp-rs` / ESP-IDF)
-- Zero mandatory dependencies
+- No dependencies except `unicode-normalization` for NFC keys, behind the default `unicode-normalization` feature; without it, non-ASCII keys are errors
 - `encode` returns `Result<Vec<u8>, EncodeError>` (empty or over-long keys); `decode` enforces a depth limit (`decode_with_max_depth`, default 64)
 - `SnowedValue::Decimal` stores a `String` internally — no arithmetic library needed, matches the wire format directly
 - Optional `serde` feature: `features = ["serde"]` — exposes `to_bytes` / `from_bytes` and `Serializer` / `Deserializer`; UUID/DateTime/Decimal use marker tokens (`$snowed::uuid`, etc.)

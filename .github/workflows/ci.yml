@@ -54,7 +54,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: implementations/go/go.mod
-          cache: false # no dependencies, so no go.sum to key a cache on
+          cache-dependency-path: implementations/go/go.sum
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -111,9 +111,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: implementations/rust
-      - name: Test (no features)
+      - name: Test (default features)
         run: cargo test
       - name: Test (serde)
         run: cargo test --features serde
       - name: Test (all features)
         run: cargo test --all-features
+      - name: Test without Unicode normalization (no_std / embedded configuration)
+        run: cargo test --no-default-features --features serde
