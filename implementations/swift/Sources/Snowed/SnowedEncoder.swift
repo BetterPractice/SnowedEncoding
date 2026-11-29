@@ -225,12 +225,24 @@ final class _SnowedEncoder: Encoder {
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
+        // Several keyed containers from one encoder share one object, as with JSONEncoder:
+        // e.g. a subclass calling `super.encode(to: encoder)` then adding its own keys.
         let container = _SnowedKeyedEncodingContainer<Key>(
             codingPath: codingPath,
             userInfo: userInfo,
-            commit: { [weak self] in self?.storage = $0 }
+            commit: { [weak self] in self?.mergeObject($0) }
         )
         return KeyedEncodingContainer(container)
+    }
+
+    /// Adds a keyed container's entries to the object already stored (later keys win).
+    private func mergeObject(_ value: SnowedValue) {
+        guard case .object(let new) = value, case .object(var existing) = storage else {
+            storage = value
+            return
+        }
+        for (k, v) in new { existing[k] = v }
+        storage = .object(existing)
     }
 
     func unkeyedContainer() -> UnkeyedEncodingContainer {

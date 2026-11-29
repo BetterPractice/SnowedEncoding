@@ -23,6 +23,40 @@ private func nestedArrays(_ depth: Int) -> SnowedValue {
 
 private func hex(_ d: Data) -> String { d.map { String(format: "%02X", $0) }.joined(separator: " ") }
 
+private class Base: Codable {
+    var base = 1
+    private enum K: String, CodingKey { case base }
+    init() {}
+    required init(from d: Decoder) throws { base = try d.container(keyedBy: K.self).decode(Int.self, forKey: .base) }
+    func encode(to e: Encoder) throws { var c = e.container(keyedBy: K.self); try c.encode(base, forKey: .base) }
+}
+
+private final class Sub: Base {
+    var sub = 2
+    private enum K: String, CodingKey { case sub }
+    override init() { super.init() }
+    required init(from d: Decoder) throws {
+        sub = try d.container(keyedBy: K.self).decode(Int.self, forKey: .sub)
+        try super.init(from: d)
+    }
+    override func encode(to e: Encoder) throws {
+        try super.encode(to: e)
+        var c = e.container(keyedBy: K.self)
+        try c.encode(sub, forKey: .sub)
+    }
+}
+
+private struct TwoContainersAtOnce: Encodable {
+    enum A: String, CodingKey { case a }
+    enum B: String, CodingKey { case b }
+    func encode(to e: Encoder) throws {
+        var ca = e.container(keyedBy: A.self)
+        var cb = e.container(keyedBy: B.self)
+        try ca.encode(1, forKey: .a)
+        try cb.encode(2, forKey: .b)
+    }
+}
+
 @Suite("Encoder")
 struct EncoderTests {
 
@@ -62,6 +96,18 @@ struct EncoderTests {
         #expect(try decoder.decode(Date.self, from: dateTime) == Date(timeIntervalSince1970: 1))
         let float64 = Data([0x08, 0, 0, 0, 0, 0, 0x40, 0x8F, 0x40])
         #expect(throws: DecodingError.self) { try decoder.decode(Date.self, from: float64) }
+    }
+
+    // MARK: - Several keyed containers on one encoder
+
+    @Test func subclassCallingSuperEncodeKeepsAllKeys() throws {
+        #expect(try decoder.decode(from: try encoder.encode(Sub())) == .object(["base": .int64(1), "sub": .int64(2)]))
+        let back = try decoder.decode(Sub.self, from: try encoder.encode(Sub()))
+        #expect(back.base == 1 && back.sub == 2)
+    }
+
+    @Test func twoLiveKeyedContainersMerge() throws {
+        #expect(try decoder.decode(from: try encoder.encode(TwoContainersAtOnce())) == .object(["a": .int64(1), "b": .int64(2)]))
     }
 
     // MARK: - Depth limit (spec §7.2)
