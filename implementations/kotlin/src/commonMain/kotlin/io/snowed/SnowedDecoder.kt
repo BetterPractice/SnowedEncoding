@@ -2,458 +2,399 @@ package io.snowed
 
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.builtins.ByteArraySerializer
+import kotlinx.serialization.descriptors.PolymorphicKind
 import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.SerialKind
 import kotlinx.serialization.descriptors.StructureKind
-import kotlinx.serialization.encoding.AbstractDecoder
 import kotlinx.serialization.encoding.CompositeDecoder
 import kotlinx.serialization.encoding.CompositeDecoder.Companion.DECODE_DONE
 import kotlinx.serialization.encoding.CompositeDecoder.Companion.UNKNOWN_NAME
+import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.modules.SerializersModule
 
-/**
- * `kotlinx.serialization` [AbstractDecoder] that reads Snowed wire bytes.
+/*
+ * Decoding works on an already-parsed SnowedValue tree (SnowedReader enforces depth, UTF-8,
+ * duplicate keys and Decimal syntax). Every value, at any depth, is delivered through a
+ * SnowedValueDecoder, so scalars, nullability, special types and ByteArray behave the same at
+ * the root, in lists, in maps and in object fields.
  *
- * Used as the root decoder for scalar values and to initiate structure
- * decoding. Composite structures (objects, arrays, maps) are handled by
- * dedicated sub-decoders returned from [beginStructure].
+ * The composite decoders implement CompositeDecoder directly rather than extending
+ * AbstractDecoder, whose final decodeNullableSerializableElement would bypass them.
  */
-@OptIn(ExperimentalSerializationApi::class)
-internal class SnowedDecoder(
-    internal val reader: SnowedReader,
-    internal val config: SnowedConfiguration,
-    override val serializersModule: SerializersModule,
-) : AbstractDecoder() {
 
-    // AbstractDecoder requires this; never called on the root decoder directly.
-    override fun decodeElementIndex(descriptor: SerialDescriptor): Int = DECODE_DONE
+/** Shared state for one decode call. */
+internal class DecodeContext(
+    val config: SnowedConfiguration,
+    val serializersModule: SerializersModule,
+    /** The tree was parsed for this call only, so its Binary payloads can be handed out uncopied. */
+    val ownsTree: Boolean = false,
+) {
+    val keyNames = KeyNames(config.namingStrategy)
+}
 
-    // ── Primitives ────────────────────────────────────────────────────────────
-
-    override fun decodeBoolean(): Boolean = when (val b = reader.readTypeByte()) {
-        0x02 -> false
-        0x03 -> true
-        else -> throw SnowedDecodeException("Expected Bool, got 0x${b.toString(16)}")
+/** Location of a value in the document, built lazily for error messages: `$.items[3].name`. */
+internal class ValuePath(private val parent: ValuePath?, private val segment: Any?) {
+    override fun toString(): String = when {
+        parent == null -> "$"
+        segment is Int -> "$parent[$segment]"
+        else -> "$parent.$segment"
     }
 
-    override fun decodeByte(): Byte    = readInt64().toByte()
-    override fun decodeShort(): Short  = readInt64().toShort()
-    override fun decodeInt(): Int      = readInt64().toInt()
-    override fun decodeLong(): Long    = readInt64()
-    override fun decodeFloat(): Float  = readFloat64().toFloat()
-    override fun decodeDouble(): Double = readFloat64()
+    fun child(segment: Any) = ValuePath(this, segment)
 
-    override fun decodeChar(): Char {
-        val s = readString()
-        if (s.length != 1) throw SnowedDecodeException("Expected single-char String for Char, got ${s.length} chars")
-        return s[0]
-    }
-
-    override fun decodeString(): String = readString()
-
-    override fun decodeNull(): Nothing? {
-        val b = reader.readTypeByte()
-        if (SnowedReader.baseType(b) != 0x00)
-            throw SnowedDecodeException("Expected Null, got 0x${b.toString(16)}")
-        return null
-    }
-
-    override fun decodeNotNullMark(): Boolean {
-        val peeked = reader.peekByte().toInt() and 0xFF
-        return SnowedReader.baseType(peeked) != 0x00
-    }
-
-    override fun decodeEnum(enumDescriptor: SerialDescriptor): Int {
-        val name = readString()
-        val index = enumDescriptor.getElementIndex(name)
-        if (index == UNKNOWN_NAME)
-            throw SnowedDecodeException("Unknown enum constant \"$name\" for ${enumDescriptor.serialName}")
-        return index
-    }
-
-    override fun decodeInline(descriptor: SerialDescriptor): SnowedDecoder = this
-
-    // ── Structures ────────────────────────────────────────────────────────────
-
-    override fun beginStructure(descriptor: SerialDescriptor): CompositeDecoder {
-        return when (descriptor.kind) {
-            StructureKind.LIST -> {
-                val b = reader.readTypeByte()
-                if (SnowedReader.baseType(b) != 0x40)
-                    throw SnowedDecodeException("Expected Array, got 0x${b.toString(16)}")
-                SnowedListDecoder(reader, config, serializersModule)
-            }
-            StructureKind.MAP -> {
-                val b = reader.readTypeByte()
-                if (SnowedReader.baseType(b) != 0x80)
-                    throw SnowedDecodeException("Expected Object for Map, got 0x${b.toString(16)}")
-                SnowedMapDecoder(reader, config, serializersModule)
-            }
-            else -> {
-                val b = reader.readTypeByte()
-                if (SnowedReader.baseType(b) != 0x80)
-                    throw SnowedDecodeException("Expected Object, got 0x${b.toString(16)}")
-                SnowedObjectDecoder(reader, config, serializersModule)
-            }
-        }
-    }
-
-    // ── Special Snowed types (called by the value-class serializers) ──────────
-
-    fun decodeSnowedValue(): SnowedValue = reader.readValue()
-    fun decodeDateTime(): Double = readDateTimeMs()
-    fun decodeDecimal(): String  = readDecimalString()
-    fun decodeUuid(): ByteArray  = readUuidBytes()
-
-    // ── Internal helpers ──────────────────────────────────────────────────────
-
-    private fun readInt64(): Long {
-        val b = reader.readTypeByte()
-        if (SnowedReader.baseType(b) != 0x04)
-            throw SnowedDecodeException("Expected Int64, got 0x${b.toString(16)}")
-        return reader.readLE64().toLong()
-    }
-
-    private fun readFloat64(): Double {
-        val b = reader.readTypeByte()
-        if (SnowedReader.baseType(b) != 0x08)
-            throw SnowedDecodeException("Expected Float64, got 0x${b.toString(16)}")
-        return Double.fromBits(reader.readLE64().toLong())
-    }
-
-    private fun readString(): String {
-        val b = reader.readTypeByte()
-        if (SnowedReader.baseType(b) != 0x10)
-            throw SnowedDecodeException("Expected String, got 0x${b.toString(16)}")
-        return reader.readLengthPrefixedString()
-    }
-
-    private fun readDateTimeMs(): Double {
-        val b = reader.readTypeByte()
-        if (b != 0x09) throw SnowedDecodeException("Expected DateTime (0x09), got 0x${b.toString(16)}")
-        return Double.fromBits(reader.readLE64().toLong())
-    }
-
-    private fun readDecimalString(): String {
-        val b = reader.readTypeByte()
-        if (b != 0x12) throw SnowedDecodeException("Expected Decimal (0x12), got 0x${b.toString(16)}")
-        return reader.readLengthPrefixedString()
-    }
-
-    private fun readUuidBytes(): ByteArray {
-        val b = reader.readTypeByte()
-        if (b != 0x13) throw SnowedDecodeException("Expected UUID (0x13), got 0x${b.toString(16)}")
-        val len = reader.readLE64()
-        if (len != 16uL) throw SnowedDecodeException("UUID length must be 16, got $len")
-        val bytes = ByteArray(16)
-        repeat(16) { bytes[it] = reader.readByte() }
-        return bytes
+    companion object {
+        val Root = ValuePath(null, null)
     }
 }
 
-// ── Object decoder (struct / data class) ─────────────────────────────────────
+private val byteArrayDescriptor = ByteArraySerializer().descriptor
+
+/** Unsigned value classes that kotlinx serializes through `encodeInline`/`decodeInline`. */
+internal enum class Unsigned(val serialName: String, val max: ULong) {
+    UByte("kotlin.UByte", kotlin.UByte.MAX_VALUE.toULong()),
+    UShort("kotlin.UShort", kotlin.UShort.MAX_VALUE.toULong()),
+    UInt("kotlin.UInt", kotlin.UInt.MAX_VALUE.toULong()),
+    ULong("kotlin.ULong", kotlin.ULong.MAX_VALUE);
+
+    companion object {
+        @OptIn(ExperimentalSerializationApi::class)
+        fun of(descriptor: SerialDescriptor): Unsigned? =
+            if (!descriptor.isInline) null else entries.firstOrNull { it.serialName == descriptor.serialName }
+    }
+}
+
+// ── Value decoder ─────────────────────────────────────────────────────────────
 
 /**
- * Decodes a Snowed Object into a `@Serializable` class.
- *
- * Pre-reads all key-value pairs from the wire into a map so that field
- * ordering in the encoded data does not need to match the class definition.
- * Each field is delivered to its serializer via a [SnowedValueDecoder] wrapping
- * the pre-read [SnowedValue].
+ * Decodes one [SnowedValue]. [discriminatorKey] is set when this value is the body of a
+ * polymorphic object, so the class discriminator isn't reported as an unknown key.
  */
 @OptIn(ExperimentalSerializationApi::class)
-internal class SnowedObjectDecoder(
-    private val reader: SnowedReader,
-    private val config: SnowedConfiguration,
-    override val serializersModule: SerializersModule,
-) : AbstractDecoder(), CompositeDecoder {
+internal class SnowedValueDecoder(
+    val value: SnowedValue,
+    private val ctx: DecodeContext,
+    private val path: ValuePath,
+    private val discriminatorKey: String? = null,
+) : Decoder {
 
-    private val fields: Map<String, SnowedValue>
-    private var elementIndex = 0
-    private lateinit var currentDescriptor: SerialDescriptor
+    override val serializersModule: SerializersModule get() = ctx.serializersModule
 
-    init {
-        val raw = mutableMapOf<String, SnowedValue>()
-        while (true) {
-            val keyLen = reader.readByte().toInt() and 0xFF
-            if (keyLen == 0x00) break
-            val keyBytes = ByteArray(keyLen) { reader.readByte() }
-            val key = keyBytes.decodeToString(throwOnInvalidSequence = true)
-            val valueType = reader.readTypeByte()
-            if (valueType == 0xFF) break  // Sentinel in value position
-            val value = reader.readValueWithType(valueType)
-            when (config.duplicateKeys) {
-                DuplicateKeyHandling.FirstWins -> if (!raw.containsKey(key)) raw[key] = value
-                DuplicateKeyHandling.LastWins  -> raw[key] = value
-                DuplicateKeyHandling.Error     ->
-                    if (raw.containsKey(key)) throw SnowedDecodeException("Duplicate key \"$key\"")
-                    else raw[key] = value
-            }
-        }
-        fields = raw
+    fun mismatch(expected: String): Nothing =
+        throw SnowedDecodeException("Expected $expected at $path, got ${value.typeName}")
+
+    inline fun <reified T : SnowedValue> valueAs(expected: String): T = value as? T ?: mismatch(expected)
+
+    override fun decodeNotNullMark(): Boolean = value !is SnowedValue.Null
+    override fun decodeNull(): Nothing? = if (value is SnowedValue.Null) null else mismatch("Null")
+
+    override fun decodeBoolean(): Boolean = valueAs<SnowedValue.Bool>("Bool").value
+
+    override fun decodeByte(): Byte   = signed(Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong(), "Byte").toByte()
+    override fun decodeShort(): Short = signed(Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong(), "Short").toShort()
+    override fun decodeInt(): Int     = signed(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(), "Int").toInt()
+    override fun decodeLong(): Long   = signed(Long.MIN_VALUE, Long.MAX_VALUE, "Long")
+
+    /** Float64, Int64 and UInt64 are accepted, as in Swift. DateTime is not a number. */
+    override fun decodeDouble(): Double = when (value) {
+        is SnowedValue.Float64 -> value.value
+        is SnowedValue.Int64   -> value.value.toDouble()
+        is SnowedValue.UInt64  -> value.value.toDouble()
+        else -> mismatch("Float64")
+    }
+    override fun decodeFloat(): Float = decodeDouble().toFloat()
+
+    override fun decodeChar(): Char {
+        val s = valueAs<SnowedValue.Str>("String").value
+        if (s.length != 1) throw SnowedDecodeException("Expected a single-character String at $path, got ${s.length} chars")
+        return s[0]
     }
 
+    override fun decodeString(): String = valueAs<SnowedValue.Str>("String").value
+
+    override fun decodeEnum(enumDescriptor: SerialDescriptor): Int {
+        val name = valueAs<SnowedValue.Str>("String").value
+        val index = enumDescriptor.getElementIndex(name)
+        if (index == UNKNOWN_NAME)
+            throw SnowedDecodeException("Unknown ${enumDescriptor.serialName} constant \"${name.take(60)}\" at $path")
+        return index
+    }
+
+    override fun decodeInline(descriptor: SerialDescriptor): Decoder =
+        Unsigned.of(descriptor)?.let { UnsignedDecoder(this, it) } ?: this
+
+    override fun <T> decodeSerializableValue(deserializer: DeserializationStrategy<T>): T {
+        if (deserializer.descriptor == byteArrayDescriptor) {
+            @Suppress("UNCHECKED_CAST")
+            val binary = valueAs<SnowedValue.Binary>("Binary")
+            return (if (ctx.ownsTree) binary.data else binary.bytes) as T
+        }
+        return deserializer.deserialize(this)
+    }
+
+    override fun beginStructure(descriptor: SerialDescriptor): CompositeDecoder = when (descriptor.kind) {
+        StructureKind.LIST -> ListDecoder(valueAs<SnowedValue.Array>("Array"), ctx, path)
+        StructureKind.MAP -> MapDecoder(valueAs<SnowedValue.Object>("Object"), ctx, path)
+        is PolymorphicKind -> PolymorphicDecoder(valueAs<SnowedValue.Object>("Object"), ctx, path)
+        else -> ClassDecoder(valueAs<SnowedValue.Object>("Object"), ctx, path, discriminatorKey)
+    }
+
+    // ── Integer coercion (matches Swift's coerceToSignedInt / coerceToUnsignedInt) ──
+
+    private fun signed(min: Long, max: Long, type: String): Long {
+        val v: Long = when (value) {
+            is SnowedValue.Int64 -> value.value
+            is SnowedValue.UInt64 ->
+                if (value.value > Long.MAX_VALUE.toULong()) overflow(value.value.toString(), type) else value.value.toLong()
+            is SnowedValue.Float64 -> {
+                val f = value.value
+                // -2^63 is exactly representable; 2^63 (Long.MAX_VALUE.toDouble()) is not a Long.
+                if (!f.isFinite() || f != kotlin.math.truncate(f) || f < -9.223372036854775808E18 || f >= 9.223372036854775808E18)
+                    throw SnowedDecodeException("Float64 $f at $path can't be converted exactly to $type")
+                f.toLong()
+            }
+            else -> mismatch("integer")
+        }
+        if (v < min || v > max) overflow(v.toString(), type)
+        return v
+    }
+
+    /** Returns the unsigned value's bits, checked against [kind]'s range. */
+    fun unsigned(kind: Unsigned): ULong {
+        val v: ULong = when (value) {
+            is SnowedValue.UInt64 -> value.value
+            is SnowedValue.Int64 -> if (value.value < 0) overflow(value.value.toString(), kind.name) else value.value.toULong()
+            is SnowedValue.Float64 -> {
+                val f = value.value
+                if (!f.isFinite() || f != kotlin.math.truncate(f) || f < 0.0 || f >= 1.8446744073709551616E19)
+                    throw SnowedDecodeException("Float64 $f at $path can't be converted exactly to ${kind.name}")
+                f.toULong()
+            }
+            else -> mismatch("unsigned integer")
+        }
+        if (v > kind.max) overflow(v.toString(), kind.name)
+        return v
+    }
+
+    private fun overflow(raw: String, type: String): Nothing =
+        throw SnowedDecodeException("Value $raw at $path is out of range for $type")
+}
+
+/** Decodes `ULong`/`UInt`/`UShort`/`UByte`, which kotlinx reads as their signed counterparts. */
+private class UnsignedDecoder(
+    private val inner: SnowedValueDecoder,
+    private val kind: Unsigned,
+) : Decoder by inner {
+    override fun decodeLong(): Long   = inner.unsigned(kind).toLong()
+    override fun decodeInt(): Int     = inner.unsigned(kind).toInt()
+    override fun decodeShort(): Short = inner.unsigned(kind).toShort()
+    override fun decodeByte(): Byte   = inner.unsigned(kind).toByte()
+}
+
+// ── Composite decoders ────────────────────────────────────────────────────────
+
+@OptIn(ExperimentalSerializationApi::class)
+internal abstract class SnowedCompositeDecoder(protected val ctx: DecodeContext) : CompositeDecoder {
+
+    override val serializersModule: SerializersModule get() = ctx.serializersModule
+
+    /** The decoder for element [index]. */
+    protected abstract fun element(descriptor: SerialDescriptor, index: Int): Decoder
+
+    override fun decodeBooleanElement(descriptor: SerialDescriptor, index: Int) = element(descriptor, index).decodeBoolean()
+    override fun decodeByteElement(descriptor: SerialDescriptor, index: Int)    = element(descriptor, index).decodeByte()
+    override fun decodeShortElement(descriptor: SerialDescriptor, index: Int)   = element(descriptor, index).decodeShort()
+    override fun decodeIntElement(descriptor: SerialDescriptor, index: Int)     = element(descriptor, index).decodeInt()
+    override fun decodeLongElement(descriptor: SerialDescriptor, index: Int)    = element(descriptor, index).decodeLong()
+    override fun decodeFloatElement(descriptor: SerialDescriptor, index: Int)   = element(descriptor, index).decodeFloat()
+    override fun decodeDoubleElement(descriptor: SerialDescriptor, index: Int)  = element(descriptor, index).decodeDouble()
+    override fun decodeCharElement(descriptor: SerialDescriptor, index: Int)    = element(descriptor, index).decodeChar()
+    override fun decodeStringElement(descriptor: SerialDescriptor, index: Int)  = element(descriptor, index).decodeString()
+
+    override fun decodeInlineElement(descriptor: SerialDescriptor, index: Int): Decoder =
+        element(descriptor, index).decodeInline(descriptor.getElementDescriptor(index))
+
+    override fun <T> decodeSerializableElement(
+        descriptor: SerialDescriptor,
+        index: Int,
+        deserializer: DeserializationStrategy<T>,
+        previousValue: T?,
+    ): T = element(descriptor, index).decodeSerializableValue(deserializer)
+
+    override fun <T : Any> decodeNullableSerializableElement(
+        descriptor: SerialDescriptor,
+        index: Int,
+        deserializer: DeserializationStrategy<T?>,
+        previousValue: T?,
+    ): T? {
+        val element = element(descriptor, index)
+        return if (element.decodeNotNullMark()) element.decodeSerializableValue(deserializer) else null
+    }
+
+    override fun endStructure(descriptor: SerialDescriptor) {}
+}
+
+/** A `@Serializable` class or object, from a Snowed Object. Field order on the wire doesn't matter. */
+@OptIn(ExperimentalSerializationApi::class)
+private class ClassDecoder(
+    private val obj: SnowedValue.Object,
+    ctx: DecodeContext,
+    private val path: ValuePath,
+    private val discriminatorKey: String?,
+) : SnowedCompositeDecoder(ctx) {
+
+    private var next = 0
+
     override fun decodeElementIndex(descriptor: SerialDescriptor): Int {
-        currentDescriptor = descriptor
-        while (elementIndex < descriptor.elementsCount) {
-            val propName = descriptor.getElementName(elementIndex)
-            val wireName = propName.applyNamingStrategy(config.namingStrategy)
-            val idx = elementIndex++
-            if (fields.containsKey(wireName)) return idx
-            // Field absent — skip if optional (has default), else let kotlinx handle it
+        val names = ctx.keyNames.of(descriptor)
+        while (next < descriptor.elementsCount) {
+            val i = next++
+            val v = obj.entries[names[i]]
+            if (v == null) {
+                // Absent: keep the default if there is one; a nullable property without a
+                // default becomes null (Swift omits nil optionals); otherwise kotlinx throws
+                // MissingFieldException.
+                if (!descriptor.isElementOptional(i) && descriptor.getElementDescriptor(i).isNullable) return i
+                continue
+            }
+            if (ctx.config.coerceInputValues && descriptor.isElementOptional(i) &&
+                shouldCoerce(descriptor.getElementDescriptor(i), v)) continue
+            return i
         }
         return DECODE_DONE
     }
 
-    private fun currentValue(): SnowedValue {
-        val propName = currentDescriptor.getElementName(elementIndex - 1)
-        val wireName = propName.applyNamingStrategy(config.namingStrategy)
-        return fields[wireName] ?: SnowedValue.Null
+    private fun shouldCoerce(elementDescriptor: SerialDescriptor, v: SnowedValue): Boolean = when {
+        v is SnowedValue.Null -> !elementDescriptor.isNullable
+        elementDescriptor.kind == SerialKind.ENUM && v is SnowedValue.Str ->
+            elementDescriptor.getElementIndex(v.value) == UNKNOWN_NAME
+        else -> false
     }
 
-    override fun decodeNotNullMark(): Boolean = currentValue() !is SnowedValue.Null
-
-    override fun decodeNull(): Nothing? = null
-
-    override fun <T> decodeSerializableElement(
-        descriptor: SerialDescriptor,
-        index: Int,
-        deserializer: DeserializationStrategy<T>,
-        previousValue: T?,
-    ): T = deserializer.deserialize(SnowedValueDecoder(currentValue(), config, serializersModule))
-
-    override fun decodeBoolean(): Boolean = (currentValue() as SnowedValue.Bool).value
-    override fun decodeByte(): Byte       = (currentValue() as SnowedValue.Int64).value.toByte()
-    override fun decodeShort(): Short     = (currentValue() as SnowedValue.Int64).value.toShort()
-    override fun decodeInt(): Int         = (currentValue() as SnowedValue.Int64).value.toInt()
-    override fun decodeLong(): Long       = (currentValue() as SnowedValue.Int64).value
-    override fun decodeFloat(): Float     = coerceToDouble(currentValue()).toFloat()
-    override fun decodeDouble(): Double   = coerceToDouble(currentValue())
-    override fun decodeString(): String   = (currentValue() as SnowedValue.Str).value
-    override fun decodeChar(): Char {
-        val s = (currentValue() as SnowedValue.Str).value
-        if (s.length != 1) throw SnowedDecodeException("Expected single-char for Char field")
-        return s[0]
-    }
-    override fun decodeEnum(enumDescriptor: SerialDescriptor): Int {
-        val name = (currentValue() as SnowedValue.Str).value
-        return enumDescriptor.getElementIndex(name).also {
-            if (it == UNKNOWN_NAME) throw SnowedDecodeException("Unknown enum constant \"$name\"")
-        }
-    }
-    override fun decodeInline(descriptor: SerialDescriptor): AbstractDecoder = this
-
-    override fun beginStructure(descriptor: SerialDescriptor): CompositeDecoder {
-        val bytes = SnowedWriter().also { it.writeValue(currentValue()) }.toByteArray()
-        return SnowedDecoder(SnowedReader(bytes, config.maxDepth), config, serializersModule)
-            .beginStructure(descriptor)
+    override fun element(descriptor: SerialDescriptor, index: Int): SnowedValueDecoder {
+        val key = ctx.keyNames.of(descriptor)[index]
+        return SnowedValueDecoder(obj.entries[key] ?: SnowedValue.Null, ctx, path.child(key))
     }
 
     override fun endStructure(descriptor: SerialDescriptor) {
-        if (config.unknownKeys == UnknownKeyHandling.Error) {
-            for (key in fields.keys) {
-                val known = (0 until descriptor.elementsCount).any { i ->
-                    descriptor.getElementName(i).applyNamingStrategy(config.namingStrategy) == key
-                }
-                if (!known) throw SnowedDecodeException(
-                    "Unknown key \"$key\" in ${descriptor.serialName}"
-                )
-            }
+        if (ctx.config.unknownKeys != UnknownKeyHandling.Error) return
+        val known = ctx.keyNames.of(descriptor).toHashSet()
+        for (key in obj.entries.keys) {
+            if (key !in known && key != discriminatorKey)
+                throw SnowedDecodeException("Unknown key \"$key\" at $path for ${descriptor.serialName}")
         }
-    }
-
-    private fun coerceToDouble(v: SnowedValue): Double = when (v) {
-        is SnowedValue.Float64 -> v.value
-        is SnowedValue.Int64   -> v.value.toDouble()
-        else -> throw SnowedDecodeException("Expected Float64, got $v")
     }
 }
 
-// ── List decoder ──────────────────────────────────────────────────────────────
+private class ListDecoder(
+    private val array: SnowedValue.Array,
+    ctx: DecodeContext,
+    private val path: ValuePath,
+) : SnowedCompositeDecoder(ctx) {
 
-@OptIn(ExperimentalSerializationApi::class)
-internal class SnowedListDecoder(
-    private val reader: SnowedReader,
-    private val config: SnowedConfiguration,
-    override val serializersModule: SerializersModule,
-) : AbstractDecoder(), CompositeDecoder {
+    private var next = 0
 
-    private var index = 0
-    private var done = false
+    override fun decodeCollectionSize(descriptor: SerialDescriptor): Int = array.elements.size
 
-    override fun decodeElementIndex(descriptor: SerialDescriptor): Int {
-        if (done) return DECODE_DONE
-        val peeked = reader.peekByte().toInt() and 0xFF
-        if (peeked == 0xFF) {
-            reader.readByte()
-            done = true
-            return DECODE_DONE
-        }
-        return index++
-    }
+    override fun decodeElementIndex(descriptor: SerialDescriptor): Int =
+        if (next < array.elements.size) next++ else DECODE_DONE
 
-    private fun elementDecoder() = SnowedDecoder(reader, config, serializersModule)
-
-    override fun <T> decodeSerializableElement(
-        descriptor: SerialDescriptor,
-        index: Int,
-        deserializer: DeserializationStrategy<T>,
-        previousValue: T?,
-    ): T = deserializer.deserialize(elementDecoder())
-
-    override fun decodeBoolean(): Boolean  = elementDecoder().decodeBoolean()
-    override fun decodeByte(): Byte        = elementDecoder().decodeByte()
-    override fun decodeShort(): Short      = elementDecoder().decodeShort()
-    override fun decodeInt(): Int          = elementDecoder().decodeInt()
-    override fun decodeLong(): Long        = elementDecoder().decodeLong()
-    override fun decodeFloat(): Float      = elementDecoder().decodeFloat()
-    override fun decodeDouble(): Double    = elementDecoder().decodeDouble()
-    override fun decodeString(): String    = elementDecoder().decodeString()
-    override fun decodeNull(): Nothing?    = elementDecoder().decodeNull()
-    override fun decodeNotNullMark(): Boolean = elementDecoder().decodeNotNullMark()
-
-    override fun endStructure(descriptor: SerialDescriptor) {}
+    override fun element(descriptor: SerialDescriptor, index: Int) =
+        SnowedValueDecoder(array.elements[index], ctx, path.child(index))
 }
 
-// ── Map decoder ───────────────────────────────────────────────────────────────
+/** `Map<K, V>` from a Snowed Object. Even indices are keys, odd indices values. */
+private class MapDecoder(
+    obj: SnowedValue.Object,
+    ctx: DecodeContext,
+    private val path: ValuePath,
+) : SnowedCompositeDecoder(ctx) {
 
-@OptIn(ExperimentalSerializationApi::class)
-internal class SnowedMapDecoder(
-    private val reader: SnowedReader,
-    private val config: SnowedConfiguration,
-    override val serializersModule: SerializersModule,
-) : AbstractDecoder(), CompositeDecoder {
+    private val entries = obj.entries.entries.toList()
+    private var next = 0
 
-    private val pairs: List<Pair<String, SnowedValue>>
-    private var pairIndex = 0
-    private var nextIsKey = true
+    override fun decodeCollectionSize(descriptor: SerialDescriptor): Int = entries.size
 
-    init {
-        val list = mutableListOf<Pair<String, SnowedValue>>()
-        while (true) {
-            val keyLen = reader.readByte().toInt() and 0xFF
-            if (keyLen == 0x00) break
-            val keyBytes = ByteArray(keyLen) { reader.readByte() }
-            val key = keyBytes.decodeToString(throwOnInvalidSequence = true)
-            val valueType = reader.readTypeByte()
-            if (valueType == 0xFF) break
-            val value = reader.readValueWithType(valueType)
-            when (config.duplicateKeys) {
-                DuplicateKeyHandling.Error ->
-                    if (list.any { it.first == key }) throw SnowedDecodeException("Duplicate key \"$key\"")
-                else -> {}
-            }
-            list.add(key to value)
-        }
-        pairs = when (config.duplicateKeys) {
-            DuplicateKeyHandling.FirstWins -> {
-                val seen = mutableSetOf<String>()
-                list.filter { (k, _) -> seen.add(k) }
-            }
-            else -> list
-        }
+    override fun decodeElementIndex(descriptor: SerialDescriptor): Int =
+        if (next < entries.size * 2) next++ else DECODE_DONE
+
+    override fun element(descriptor: SerialDescriptor, index: Int): Decoder {
+        val (key, value) = entries[index / 2]
+        return if (index % 2 == 0) MapKeyDecoder(key, ctx, path) else SnowedValueDecoder(value, ctx, path.child(key))
     }
-
-    override fun decodeCollectionSize(descriptor: SerialDescriptor): Int = pairs.size
-
-    override fun decodeElementIndex(descriptor: SerialDescriptor): Int {
-        if (pairIndex >= pairs.size) return DECODE_DONE
-        return pairIndex * 2 + if (nextIsKey) 0 else 1
-    }
-
-    override fun decodeString(): String {
-        return if (nextIsKey) {
-            nextIsKey = false
-            pairs[pairIndex].first
-        } else {
-            val v = (pairs[pairIndex].second as SnowedValue.Str).value
-            pairIndex++
-            nextIsKey = true
-            v
-        }
-    }
-
-    override fun <T> decodeSerializableElement(
-        descriptor: SerialDescriptor,
-        index: Int,
-        deserializer: DeserializationStrategy<T>,
-        previousValue: T?,
-    ): T {
-        return if (nextIsKey) {
-            nextIsKey = false
-            @Suppress("UNCHECKED_CAST")
-            pairs[pairIndex].first as T
-        } else {
-            val v = pairs[pairIndex].second
-            pairIndex++
-            nextIsKey = true
-            deserializer.deserialize(SnowedValueDecoder(v, config, serializersModule))
-        }
-    }
-
-    override fun endStructure(descriptor: SerialDescriptor) {}
 }
-
-// ── SnowedValue-backed decoder ────────────────────────────────────────────────
 
 /**
- * Decodes from a pre-parsed [SnowedValue]. Used by [SnowedObjectDecoder] to
- * deliver individual field values to their serializers without re-reading
- * from the raw byte stream.
- *
- * For nested structures, re-encodes the [SnowedValue] to bytes and delegates
- * to a fresh [SnowedDecoder].
+ * Polymorphic value with a flat discriminator: `{"type": "circle", "radius": 2.5}`.
+ * Element 0 is the discriminator, element 1 is the same object decoded as the concrete class.
+ */
+private class PolymorphicDecoder(
+    private val obj: SnowedValue.Object,
+    ctx: DecodeContext,
+    private val path: ValuePath,
+) : SnowedCompositeDecoder(ctx) {
+
+    private var next = 0
+    private val key = ctx.config.classDiscriminator
+
+    override fun decodeElementIndex(descriptor: SerialDescriptor): Int = if (next < 2) next++ else DECODE_DONE
+
+    override fun element(descriptor: SerialDescriptor, index: Int): Decoder = when (index) {
+        0 -> SnowedValueDecoder(
+            obj.entries[key] ?: throw SnowedDecodeException("Missing class discriminator \"$key\" at $path"),
+            ctx, path.child(key),
+        )
+        else -> SnowedValueDecoder(obj, ctx, path, discriminatorKey = key)
+    }
+}
+
+// ── Map keys ──────────────────────────────────────────────────────────────────
+
+/**
+ * Decodes a map key (always a string on the wire) as the key type: `String`, `Char`, an enum,
+ * an integer or unsigned integer (decimal text), or `Boolean` (`"true"`/`"false"`).
  */
 @OptIn(ExperimentalSerializationApi::class)
-internal class SnowedValueDecoder(
-    private val value: SnowedValue,
-    private val config: SnowedConfiguration,
-    override val serializersModule: SerializersModule,
-) : AbstractDecoder() {
+private class MapKeyDecoder(
+    private val key: String,
+    private val ctx: DecodeContext,
+    private val path: ValuePath,
+) : Decoder {
 
-    // Never called on a scalar value decoder.
-    override fun decodeElementIndex(descriptor: SerialDescriptor): Int = DECODE_DONE
+    override val serializersModule: SerializersModule get() = ctx.serializersModule
 
-    override fun decodeBoolean(): Boolean = (value as SnowedValue.Bool).value
-    override fun decodeByte(): Byte       = (value as SnowedValue.Int64).value.toByte()
-    override fun decodeShort(): Short     = (value as SnowedValue.Int64).value.toShort()
-    override fun decodeInt(): Int         = (value as SnowedValue.Int64).value.toInt()
-    override fun decodeLong(): Long       = (value as SnowedValue.Int64).value
-    override fun decodeFloat(): Float     = coerceToDouble().toFloat()
-    override fun decodeDouble(): Double   = coerceToDouble()
-    override fun decodeString(): String   = (value as SnowedValue.Str).value
-    override fun decodeNull(): Nothing?   = null
-    override fun decodeNotNullMark(): Boolean = value !is SnowedValue.Null
-    override fun decodeInline(descriptor: SerialDescriptor): AbstractDecoder = this
+    private fun invalid(type: String): Nothing =
+        throw SnowedDecodeException("Map key \"${key.take(60)}\" at $path is not a valid $type")
 
-    override fun decodeChar(): Char {
-        val s = (value as SnowedValue.Str).value
-        if (s.length != 1) throw SnowedDecodeException("Expected single-char for Char")
-        return s[0]
-    }
+    private fun integer(min: Long, max: Long, type: String): Long =
+        key.toLongOrNull()?.takeIf { it in min..max } ?: invalid(type)
 
-    override fun decodeEnum(enumDescriptor: SerialDescriptor): Int {
-        val name = (value as SnowedValue.Str).value
-        return enumDescriptor.getElementIndex(name).also {
-            if (it == UNKNOWN_NAME) throw SnowedDecodeException("Unknown enum constant \"$name\"")
+    override fun decodeNotNullMark() = true
+    override fun decodeNull(): Nothing? = invalid("null")
+    override fun decodeString() = key
+    override fun decodeChar() = key.singleOrNull() ?: invalid("Char")
+    override fun decodeBoolean() = key.toBooleanStrictOrNull() ?: invalid("Boolean")
+    override fun decodeByte() = integer(Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong(), "Byte").toByte()
+    override fun decodeShort() = integer(Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong(), "Short").toShort()
+    override fun decodeInt() = integer(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(), "Int").toInt()
+    override fun decodeLong() = integer(Long.MIN_VALUE, Long.MAX_VALUE, "Long")
+    override fun decodeFloat(): Float = invalid("Float (floating-point map keys aren't supported)")
+    override fun decodeDouble(): Double = invalid("Double (floating-point map keys aren't supported)")
+
+    override fun decodeEnum(enumDescriptor: SerialDescriptor): Int =
+        enumDescriptor.getElementIndex(key).takeIf { it != UNKNOWN_NAME } ?: invalid(enumDescriptor.serialName)
+
+    override fun decodeInline(descriptor: SerialDescriptor): Decoder {
+        val kind = Unsigned.of(descriptor) ?: return this
+        val v = key.toULongOrNull()?.takeIf { it <= kind.max } ?: invalid(kind.name)
+        return object : Decoder by this {
+            override fun decodeLong() = v.toLong()
+            override fun decodeInt() = v.toInt()
+            override fun decodeShort() = v.toShort()
+            override fun decodeByte() = v.toByte()
         }
     }
 
-    override fun beginStructure(descriptor: SerialDescriptor): CompositeDecoder {
-        val bytes = SnowedWriter().also { it.writeValue(value) }.toByteArray()
-        return SnowedDecoder(SnowedReader(bytes, config.maxDepth), config, serializersModule)
-            .beginStructure(descriptor)
-    }
-
-    // Called by SnowedDateTimeSerializer / SnowedDecimalSerializer / SnowedUuidSerializer
-    // when the serializer receives this decoder.
-    fun decodeSnowedValue(): SnowedValue = value
-    fun decodeDateTime(): Double  = (value as SnowedValue.DateTime).millisSinceEpoch
-    fun decodeDecimal(): String   = (value as SnowedValue.Decimal).value
-    fun decodeUuid(): ByteArray   = (value as SnowedValue.Uuid).bytes
-
-    private fun coerceToDouble(): Double = when (value) {
-        is SnowedValue.Float64 -> value.value
-        is SnowedValue.Int64   -> value.value.toDouble()
-        else -> throw SnowedDecodeException("Expected Float64, got $value")
-    }
+    override fun beginStructure(descriptor: SerialDescriptor): CompositeDecoder =
+        throw SnowedDecodeException("Map keys must be strings, enums, integers or Booleans, not ${descriptor.serialName}")
 }

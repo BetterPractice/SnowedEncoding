@@ -26,6 +26,10 @@ This means:
 - Custom serializers integrate via `SerializersModule`, not a converter list.
 - Polymorphic class hierarchies are supported natively via `@Polymorphic` /
   `@SerialName` without any additional configuration.
+- Encoding streams: each value is written the moment the serializer produces it,
+  and nothing is kept afterwards. Decoding parses one value into a `SnowedValue`
+  tree that the serializers then read, so field order on the wire doesn't
+  matter and every value, at any depth, goes through the same code path.
 
 ---
 
@@ -67,17 +71,38 @@ The `BinaryFormat` interface operates on `ByteArray`. On the JVM, extension
 functions are provided for `InputStream` and `OutputStream`:
 
 ```kotlin
-// Encode to stream
+// Encode to stream, as the value is serialized
 snowed.encodeTo(outputStream, reading)
+outputStream.flush()
 
-// Decode from stream — reads exactly one value; does not buffer the whole stream
+// Decode from stream: reads exactly one value (spec §7.1)
 val reading: SensorReading = snowed.decodeFrom(inputStream)
 ```
 
-`decodeFrom` takes advantage of the length-prefixed Binary wire layout: for large
-binary blobs the decoder reads the 8-byte length prefix and streams the payload
-directly into the target field without materialising the entire document. See
-[Large binary payloads](#large-binary-payloads) below.
+`encodeTo` writes as it serializes, so the whole encoding is never held in
+memory. Scalars, keys and length prefixes go through an 8 KB buffer; a
+`ByteArray` of 8 KB or more is written straight from your array to the stream,
+so it is copied once. It doesn't flush the stream; call `flush()` when the
+message should go out.
+
+Because bytes go out as they are produced, a failure part-way through (a
+`SnowedEncodeException` such as a lone surrogate in a string, or an exception
+from a custom serializer) leaves a partial value in the stream. Treat the
+connection as broken. If you need all-or-nothing, encode first:
+`stream.write(snowed.encodeToByteArray(value))`.
+
+`decodeFrom` reads only the bytes of one value and leaves the stream positioned
+just after it, so a stream holding several values can be read by calling it
+repeatedly. It reads byte by byte where it has to, so pass a
+`BufferedInputStream` and keep reading from that same stream. The whole value is
+held in memory while it's decoded. A Binary payload up to 1 MB is read straight
+into the array your property receives. A larger one is read in 1 MB chunks and
+joined once, so a hostile length prefix can't make it allocate more than the
+peer actually sends plus 1 MB.
+
+An `IOException` from either stream propagates unchanged, so a dropped
+connection is distinguishable from a malformed message
+(`SnowedDecodeException`).
 
 ### Untyped documents
 
@@ -101,8 +126,60 @@ val doc = SnowedValue.Object(mapOf(
     "x" to SnowedValue.Int64(1),
     "y" to SnowedValue.Int64(2),
 ))
-val bytes = snowed.encodeToByteArray(doc)
+val bytes = snowed.encodeToByteArray<SnowedValue>(doc)
 ```
+
+`encodeToSnowedValue(value)` and `decodeFromSnowedValue<T>(tree)` convert
+between typed values and `SnowedValue` without going through bytes.
+
+---
+
+## Type mapping
+
+Which Kotlin type to use for each Snowed type, and what Swift uses, so models on
+both platforms agree:
+
+| Snowed type | Kotlin type | Swift type | Notes |
+|---|---|---|---|
+| Null (0x00) | `null` of any nullable type | `nil` | |
+| Bool (0x02/0x03) | `Boolean` | `Bool` | |
+| Int64 (0x04) | `Long`, `Int`, `Short`, `Byte` | `Int`, `Int8`–`Int64` | |
+| UInt64 (0x05) | `ULong`, `UInt`, `UShort`, `UByte` | `UInt`, `UInt8`–`UInt64` | |
+| Float64 (0x08) | `Double`, `Float` | `Double`, `Float` | |
+| DateTime (0x09) | `SnowedDateTime`, or `java.time.Instant` with `InstantSerializer` | `Date` | |
+| Binary (0x10) | `ByteArray` | `Data` | |
+| String (0x11) | `String`, `Char` (one character), enums (by serial name) | `String`, `String`-backed enums | |
+| Decimal (0x12) | `SnowedDecimal`, or `java.math.BigDecimal` with `BigDecimalSerializer` | `Decimal` | Scale isn't preserved |
+| UUID (0x13) | `SnowedUuid`, or `java.util.UUID` with `JavaUuidSerializer` | `UUID` | |
+| Array (0x40) | `List`, `Set`, arrays | `Array` | |
+| Object (0x80) | `@Serializable` classes, `Map<K, V>` | `Codable` structs, `Dictionary` | |
+
+A plain `String` property does **not** read a Decimal or UUID, and a `Long` does
+not read a DateTime. Declare the property with the Snowed type, as shown in the
+table.
+
+**Decoding is lenient across numeric types, as in Swift.** Integer properties
+accept Int64, UInt64 and integral Float64 values, with exact range checks. A
+value that doesn't fit is a `SnowedDecodeException`, never silently truncated.
+`Double` and `Float` accept Float64, Int64 and UInt64.
+
+**Map keys** are always strings on the wire. `Map<K, V>` supports `String`,
+`Char`, enum, `Boolean`, integer and unsigned integer keys; integers are written
+as decimal text (`"42"`), which matches Swift's `[Int: V]`. Floating-point and
+structured keys are rejected.
+
+**JVM types.** Add `SnowedJvmModule` to use `UUID`, `BigDecimal` and `Instant`
+as `@Contextual` properties:
+
+```kotlin
+val snowed = SnowedFormat { serializersModule = SnowedJvmModule }
+
+@Serializable
+data class Song(@Contextual val id: UUID, @Contextual val addedAt: Instant)
+```
+
+Or annotate individual properties, e.g.
+`@Serializable(with = JavaUuidSerializer::class) val id: UUID`.
 
 ---
 
@@ -116,7 +193,8 @@ val snowed = SnowedFormat {
     namingStrategy     = SnowedNamingStrategy.CamelCase
     unknownKeys        = UnknownKeyHandling.Ignore
     duplicateKeys      = DuplicateKeyHandling.LastWins
-    encodeDefaults     = false
+    encodeDefaults     = true
+    explicitNulls      = true
     coerceInputValues  = false
     maxDepth           = 64
     classDiscriminator = "type"
@@ -129,17 +207,30 @@ val snowed = SnowedFormat {
 ### `namingStrategy`
 
 **Type:** `SnowedNamingStrategy?`
-**Default:** `null` (property names used as-is)
+**Default:** `null` (serial names used as-is)
 
-Controls how Kotlin property names are mapped to Snowed object keys on both
-encode and decode. A `@SerialName` annotation on a property always takes
-precedence over the naming strategy.
+Controls how serial names are mapped to Snowed object keys on both encode and
+decode.
 
 | Value | Behaviour |
 |---|---|
-| `null` | Property name used unchanged |
+| `null` | Serial name used unchanged |
 | `SnowedNamingStrategy.CamelCase` | `PascalCase` → `camelCase` |
-| `SnowedNamingStrategy.SnakeCase` | `camelCase` / `PascalCase` → `snake_case` |
+| `SnowedNamingStrategy.SnakeCase` | `camelCase` / `PascalCase` → `snake_case`; a run of capitals is one word (`userID` → `user_id`, `HTTPServer` → `http_server`) |
+
+The strategy is applied to the **serial name**, which is the `@SerialName` value
+when there is one. kotlinx.serialization gives formats no way to tell the two
+apart. To write a key verbatim, use `@SnowedName`:
+
+```kotlin
+@Serializable
+data class User(
+    @SnowedName("UserID") val userId: String,   // always "UserID"
+    val displayName: String,                    // "display_name" under SnakeCase
+)
+```
+
+Map keys and enum values are never transformed.
 
 ### `unknownKeys`
 
@@ -147,7 +238,8 @@ precedence over the naming strategy.
 **Default:** `UnknownKeyHandling.Ignore`
 
 Behaviour when the decoder encounters an object key that has no matching
-property in the target `@Serializable` class.
+property in the target `@Serializable` class. The class discriminator of a
+polymorphic value is never treated as unknown.
 
 | Value | Behaviour |
 |---|---|
@@ -160,7 +252,9 @@ property in the target `@Serializable` class.
 **Default:** `DuplicateKeyHandling.LastWins`
 
 Behaviour when the decoder encounters the same key more than once within a
-single object. Encoders must not produce duplicate keys.
+single object. Applies to every decode: typed classes, maps and `SnowedValue`.
+Encoders never produce duplicate keys; a naming-strategy collision is a
+`SnowedEncodeException`.
 
 | Value | Behaviour |
 |---|---|
@@ -171,52 +265,58 @@ single object. Encoders must not produce duplicate keys.
 ### `encodeDefaults`
 
 **Type:** `Boolean`
-**Default:** `false`
+**Default:** `true`
 
-When `false`, properties whose value equals the Kotlin default value (as
-declared in the constructor) are omitted from the encoded object. When `true`,
-all properties are written regardless of value.
+When `true`, every property is written. When `false`, properties equal to their
+declared default are omitted.
 
-Set to `true` when interoperating with implementations that expect all fields to
-be present, or when using `@Required` is not sufficient.
+Leave this `true` when Swift or C# read the output. Swift's synthesized
+`Codable` requires every non-optional key to be present, even for a property
+with a default (`var enabled: Bool = true`), and throws `keyNotFound` otherwise.
+
+### `explicitNulls`
+
+**Type:** `Boolean`
+**Default:** `true`
+
+When `true`, a `null` property is written as Snowed Null. When `false`, its key
+is omitted, which is what Swift's synthesized `Codable` does with `nil`. Every
+implementation decodes both forms.
+
+When decoding, a missing key for a nullable property without a default
+decodes as `null`, so Kotlin reads Swift's output whatever this setting is. A
+nullable property with a non-null default, such as `val s: String? = "x"`,
+keeps that default when its key is missing. Omitting its `null` on encode
+therefore doesn't round-trip.
 
 ### `coerceInputValues`
 
 **Type:** `Boolean`
 **Default:** `false`
 
-When `true`, if a non-nullable property in the target class receives a Snowed
-`Null` value from the wire, the decoder substitutes the property's default value
-instead of throwing. If the property has no default, decoding still fails.
+When `true`, a property that has a default value keeps that default instead of
+failing when the wire holds Null for a non-nullable property, or an unknown
+name for an enum property. A property without a default still fails.
 
-This is useful for schema evolution where a field was `null`-capable in an older
-payload but is now non-nullable in the current data class.
+This is useful for schema evolution, e.g. when a peer adds an enum constant.
 
 ### `maxDepth`
 
 **Type:** `Int`
 **Default:** `64`
 
-Maximum nesting depth for Arrays and Objects before a `SnowedDecodeException`
-is thrown. Guards against stack overflows from pathologically or maliciously
-nested documents.
+Maximum nesting depth of Arrays and Objects (spec §7.2). The root container is
+depth 1, and scalars don't count. Exceeding it is a `SnowedDecodeException`.
+This guards against stack overflows from pathologically or maliciously nested
+documents. Must be at least 1.
 
 ### `classDiscriminator`
 
 **Type:** `String`
 **Default:** `"type"`
 
-The object key used to encode the concrete class name when serializing
-polymorphic class hierarchies. Only relevant when `@Polymorphic` /
-`@SerialName` are used.
-
-```kotlin
-@Serializable
-@SerialName("circle")
-data class Circle(val radius: Double) : Shape()
-
-// Encoded as: { "type": "circle", "radius": 2.5 }
-```
+The object key that holds the serial name of the concrete class of a
+polymorphic value. See [Polymorphism](#polymorphism).
 
 ### `serializersModule`
 
@@ -228,21 +328,17 @@ hierarchies. Multiple modules can be combined with `plus`:
 
 ```kotlin
 val snowed = SnowedFormat {
-    serializersModule = myModule + anotherModule
+    serializersModule = SnowedJvmModule + myModule
 }
 ```
-
-This replaces the `Converters` list found in the C# implementation with a
-composable mechanism: libraries can each ship their own `SerializersModule` and
-callers combine them without coordination.
 
 ---
 
 ## Special Snowed Types
 
-Snowed defines types that have no direct Kotlin equivalent. These are
-represented as value class wrappers with bundled serializers so they integrate
-naturally with `@Serializable` data classes.
+Snowed defines types that have no direct Kotlin common-code equivalent. They are
+represented by wrapper types with bundled serializers, so they work in
+`@Serializable` classes, lists, maps (as values) and nullable properties.
 
 ### DateTime
 
@@ -252,20 +348,15 @@ naturally with `@Serializable` data classes.
 value class SnowedDateTime(val millisSinceEpoch: Double)
 ```
 
-Encodes as wire type `0x09`. Stores milliseconds since the Unix epoch (UTC) as
-a `Double`, matching the wire representation directly. Negative values represent
-instants before the epoch.
+Encodes as wire type `0x09`: milliseconds since the Unix epoch (UTC) as a
+`Double`. Negative values are before the epoch, and the fraction carries
+sub-millisecond precision.
 
-**Converting from `java.time.Instant`:**
-
-```kotlin
-fun Instant.toSnowedDateTime() = SnowedDateTime(toEpochMilli().toDouble())
-fun SnowedDateTime.toInstant() = Instant.ofEpochMilli(millisSinceEpoch.toLong())
-```
-
-Sub-millisecond precision in the `Double` value is preserved on the wire but
-lost when converting to `Instant` (millisecond resolution). See
-[platform-limitations.md](../../spec/platform-limitations.md).
+**`java.time.Instant`:** `Instant.toSnowedDateTime()` keeps the sub-millisecond
+part as the fraction. `SnowedDateTime.toInstant()` rounds down to the
+millisecond and keeps the fraction as nanoseconds, so `-1.5` ms is 1.5 ms before
+the epoch. Float64 has 15–16 significant digits, so for present-day dates the
+fraction is accurate to about a microsecond.
 
 ### Decimal
 
@@ -275,50 +366,35 @@ lost when converting to `Instant` (millisecond resolution). See
 value class SnowedDecimal(val value: String)
 ```
 
-Encodes as wire type `0x12`. The `value` string must be in canonical form per
-§5.9 of the spec. No arithmetic is performed by the implementation; the string
-is the wire representation.
+Encodes as wire type `0x12`. `value` is always in canonical form (§5.9): the
+constructor rejects anything else, e.g. `SnowedDecimal("1.50")`. Use
+`SnowedDecimal.parse("1.50")` to canonicalize plain decimal text (→ `"1.5"`).
 
-**Converting from `java.math.BigDecimal`:**
+When decoding, a payload that isn't plain decimal syntax (`abc`, `1e5`, `.5`)
+is a `SnowedDecodeException`. A valid but non-canonical payload such as
+`"001.50"` is accepted and canonicalized.
 
-```kotlin
-fun BigDecimal.toSnowedDecimal() = SnowedDecimal(stripTrailingZeros().toPlainString())
-fun SnowedDecimal.toBigDecimal() = BigDecimal(value)
-```
-
-`BigDecimal` is a JVM type. In Kotlin Multiplatform common code, decode `0x12`
-as `String` directly. See [platform-limitations.md](../../spec/platform-limitations.md).
+**`java.math.BigDecimal`:** `BigDecimal.toSnowedDecimal()` /
+`SnowedDecimal.toBigDecimal()`. Scale is not preserved: `1.00` becomes `1`.
 
 ### UUID
 
 ```kotlin
 @Serializable(with = SnowedUuidSerializer::class)
-@JvmInline
-value class SnowedUuid(val bytes: ByteArray) {
-    init { require(bytes.size == 16) { "UUID must be exactly 16 bytes" } }
+class SnowedUuid(val mostSignificantBits: Long, val leastSignificantBits: Long) {
+    constructor(bytes: ByteArray)  // 16 bytes, RFC 4122 order
+    val bytes: ByteArray           // a copy
 }
 ```
 
-Encodes as wire type `0x13` with a fixed 16-byte payload in RFC 4122 byte order.
+Encodes as wire type `0x13`: 16 bytes in RFC 4122 byte order. `SnowedUuid` is
+immutable, with value equality. `toString()` gives the lowercase hyphenated
+form, and `SnowedUuid.parse(text)` accepts hyphenated or 32-digit text.
 
-**Converting from `java.util.UUID`:**
-
-```kotlin
-fun UUID.toSnowedUuid(): SnowedUuid {
-    val buf = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
-    buf.putLong(mostSignificantBits)
-    buf.putLong(leastSignificantBits)
-    return SnowedUuid(buf.array())
-}
-
-fun SnowedUuid.toUuid(): UUID {
-    val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-    return UUID(buf.getLong(), buf.getLong())
-}
-```
-
-See [platform-limitations.md](../../spec/platform-limitations.md) for the
-byte-order details.
+**`java.util.UUID`:** `UUID.toSnowedUuid()` / `SnowedUuid.toUuid()`. The JVM's
+`mostSignificantBits` / `leastSignificantBits` are already the RFC 4122 halves,
+so no byte swapping is needed. See
+[platform-limitations.md](../../spec/platform-limitations.md).
 
 ---
 
@@ -329,17 +405,17 @@ document model, analogous to `JsonElement` in `kotlinx.serialization`.
 
 ```kotlin
 sealed class SnowedValue {
-    object Null                                          : SnowedValue()
-    data class Bool(val value: Boolean)                  : SnowedValue()
-    data class Int64(val value: Long)                    : SnowedValue()
-    data class UInt64(val value: ULong)                  : SnowedValue()
-    data class Float64(val value: Double)                : SnowedValue()
-    data class DateTime(val millisSinceEpoch: Double)    : SnowedValue()
-    data class Binary(val bytes: ByteArray)              : SnowedValue()
-    data class Str(val value: String)                    : SnowedValue()
-    data class Decimal(val value: String)                : SnowedValue()
-    data class Uuid(val bytes: ByteArray)                : SnowedValue()
-    data class Array(val elements: List<SnowedValue>)    : SnowedValue()
+    object Null                                              : SnowedValue()
+    data class Bool(val value: Boolean)                      : SnowedValue()
+    data class Int64(val value: Long)                        : SnowedValue()
+    data class UInt64(val value: ULong)                      : SnowedValue()
+    data class Float64(val value: Double)                    : SnowedValue()
+    data class DateTime(val millisSinceEpoch: Double)        : SnowedValue()
+    class Binary(bytes: ByteArray)                           : SnowedValue()  // immutable; .bytes is a copy, .size
+    data class Str(val value: String)                        : SnowedValue()
+    data class Decimal(val value: String)                    : SnowedValue()  // canonical only
+    data class Uuid(val uuid: SnowedUuid)                    : SnowedValue()  // also Uuid(bytes)
+    data class Array(val elements: List<SnowedValue>)        : SnowedValue()
     data class Object(val entries: Map<String, SnowedValue>) : SnowedValue()
 }
 ```
@@ -347,36 +423,17 @@ sealed class SnowedValue {
 `SnowedValue` is itself `@Serializable`, so it can appear as a property type in
 any `@Serializable` data class where the field type is not known at compile time.
 
----
-
-## Large Binary Payloads
-
-Binary blobs encoded as `0x10` carry a 64-bit length prefix, supporting payloads
-up to 16 exabytes. In practice, holding multi-gigabyte payloads in a `ByteArray`
-is impractical. On the JVM, the streaming decode path (`decodeFrom(InputStream)`)
-addresses this:
-
-- After reading the 8-byte length prefix the decoder wraps the underlying stream
-  in a `LimitedInputStream(stream, length)`.
-- The target property type can be `InputStream` to receive the bounded stream
-  directly rather than a materialised `ByteArray`.
-- The caller is responsible for consuming or discarding the stream before
-  decoding continues.
-
-On the encode side, declaring the length upfront is required by the wire format.
-When encoding from a stream, callers must provide the content length:
-
-```kotlin
-snowed.encodeBinaryField(outputStream, contentLength = fileSize, source = fileInputStream)
-```
+Object keys must be 1–255 UTF-8 bytes. An empty key can't be represented (its
+length byte is the object terminator, §6), so encoding one is a
+`SnowedEncodeException`.
 
 ---
 
 ## Polymorphism
 
-Sealed class hierarchies work out of the box with `@Polymorphic` and
-`@SerialName`. The class discriminator key defaults to `"type"` (configurable
-via `classDiscriminator`).
+Sealed class hierarchies work out of the box. The serial name of the concrete
+class is written as an extra key, `"type"` by default (see `classDiscriminator`),
+alongside the class's own properties:
 
 ```kotlin
 @Serializable
@@ -394,6 +451,10 @@ data class LogoutEvent(val userId: String, val durationMs: Long) : Event()
 val event: Event = snowed.decodeFromByteArray(bytes)
 ```
 
+The key order of the discriminator doesn't matter when decoding. A concrete
+class must serialize as an object, and must not have a property with the same
+key as the discriminator; otherwise encoding throws `SnowedEncodeException`.
+
 Open polymorphism (non-sealed class hierarchies) requires registration in
 `serializersModule`:
 
@@ -408,16 +469,24 @@ val snowed = SnowedFormat {
 }
 ```
 
+Swift has no built-in polymorphic `Codable`. To read these objects in Swift,
+decode the `"type"` key first and switch on it.
+
 ---
 
 ## Exceptions
 
 | Exception | Thrown when |
 |---|---|
-| `SnowedEncodeException` | Encoding fails (e.g. key exceeds 255 bytes) |
-| `SnowedDecodeException` | Decoding fails (e.g. invalid UTF-8, unexpected EOF, unknown key with `Error` handling, depth exceeded) |
+| `SnowedEncodeException` | Encoding fails, e.g. an empty key or one over 255 bytes, a lone surrogate in a string, a custom serializer that writes no value |
+| `SnowedDecodeException` | Decoding fails, e.g. invalid UTF-8, unexpected EOF, trailing bytes, a type mismatch or out-of-range number, an invalid decimal, an unknown key with `Error` handling, depth exceeded |
 
-Both extend `SnowedException`.
+Both extend `SnowedException`, which extends kotlinx's `SerializationException`.
+`catch (e: SerializationException)` therefore catches every failure, including
+kotlinx's own `MissingFieldException` and unknown polymorphic subclasses. When
+decoding, an `IllegalArgumentException` thrown by a class's `init` block
+(`require(...)`) is wrapped in a `SnowedDecodeException`. Error messages include
+the path of the failing value, e.g. `$.items[3].name`.
 
 ---
 
@@ -426,14 +495,16 @@ Both extend `SnowedException`.
 See [../../spec/platform-limitations.md](../../spec/platform-limitations.md)
 for the full list. Key points for Kotlin:
 
-- `BigDecimal` is JVM-only; common code uses `String` for decimal values.
-- `java.util.UUID` requires a byte-order conversion — use the `toSnowedUuid()`
-  extension rather than accessing `toByteArray()` directly.
-- `ULong` values above `Long.MAX_VALUE` require care at JVM bytecode boundaries.
+- `BigDecimal`, `java.util.UUID` and `java.time.Instant` are JVM-only. Common
+  code uses `SnowedDecimal`, `SnowedUuid` and `SnowedDateTime`.
+- On Android, `java.time.Instant` needs API 26 or core library desugaring.
 - `LocalDateTime` must not be used for DateTime fields; use `Instant` or
   `SnowedDateTime` directly.
 - `Duration` has no Snowed equivalent; encode as Int64 milliseconds by
   convention.
+- Key order: Kotlin writes keys in declaration order, Swift and Go sort them.
+  Both are valid (§5.12), but the same value doesn't give the same bytes on
+  every platform.
 
 ---
 
@@ -441,5 +512,8 @@ for the full list. Key points for Kotlin:
 
 ```sh
 cd implementations/kotlin
-./gradlew test
+./gradlew jvmTest
 ```
+
+The JVM tests include the shared conformance vectors (`tests/conformance/`) and
+the typed Swift/Kotlin fixtures (`tests/interop/`).

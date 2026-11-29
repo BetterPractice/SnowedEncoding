@@ -1,0 +1,126 @@
+package io.snowed
+
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+
+@Serializable private data class Packet(val id: Int, val payload: ByteArray, val note: String) {
+    override fun equals(other: Any?) = other is Packet && id == other.id && note == other.note && payload.contentEquals(other.payload)
+    override fun hashCode() = id
+}
+
+/** A serializer that (wrongly) writes nothing. */
+private object WritesNothing : KSerializer<String> {
+    override val descriptor = PrimitiveSerialDescriptor("WritesNothing", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: String) {}
+    override fun deserialize(decoder: Decoder) = decoder.decodeString()
+}
+@Serializable private data class HasBadField(@Serializable(with = WritesNothing::class) val s: String, val n: Int)
+
+/** Records every write call, keeping the array passed in. */
+private class RecordingStream : OutputStream() {
+    val out = ByteArrayOutputStream()
+    val bulkWrites = mutableListOf<Pair<ByteArray, Int>>()
+    var flushes = 0
+    override fun write(b: Int) = out.write(b)
+    override fun write(b: ByteArray, off: Int, len: Int) { bulkWrites += b to len; out.write(b, off, len) }
+    override fun flush() { flushes++ }
+}
+
+class StreamingTest {
+    private val f = SnowedFormat()
+
+    @Test fun streamedBytesMatchEncodeToByteArray() {
+        val p = Packet(7, ByteArray(100_000) { it.toByte() }, "hello")
+        val s = RecordingStream()
+        f.encodeTo(s, p)
+        assertContentEquals(f.encodeToByteArray(p), s.out.toByteArray())
+    }
+
+    @Test fun largeBlobGoesStraightFromCallersArray() {
+        val payload = ByteArray(64 * 1024) { 1 }
+        val s = RecordingStream()
+        f.encodeTo(s, Packet(1, payload, "x"))
+        // The payload was handed to the stream itself: no intermediate copy.
+        assertTrue(s.bulkWrites.any { (array, len) -> array === payload && len == payload.size })
+    }
+
+    @Test fun smallWritesAreBuffered() {
+        val s = RecordingStream()
+        f.encodeTo(s, List(1000) { it })
+        assertEquals(2, s.bulkWrites.size) // 1 + 1000×9 + 1 bytes = two 8 KB buffer drains
+    }
+
+    @Test fun encodeToDoesNotFlush() {
+        val s = RecordingStream()
+        f.encodeTo(s, Packet(1, byteArrayOf(1), "x"))
+        assertEquals(0, s.flushes)
+    }
+
+    @Test fun manyValuesOverAPipe() {
+        val input = PipedInputStream(64 * 1024)
+        val output = PipedOutputStream(input)
+        val packets = List(50) { Packet(it, ByteArray(it * 1000) { b -> b.toByte() }, "n$it") }
+        val writer = thread {
+            output.use { o -> packets.forEach { f.encodeTo(o, it) } }
+        }
+        val buffered = BufferedInputStream(input)
+        val received = List(packets.size) { f.decodeFrom<Packet>(buffered) }
+        writer.join()
+        assertEquals(packets, received)
+        assertEquals(-1, buffered.read())
+    }
+
+    @Test fun blobOverOneMegabyteFromStream() {
+        val p = Packet(1, ByteArray(3 * 1024 * 1024 + 17) { (it * 31).toByte() }, "big")
+        assertEquals(p, f.decodeFrom<Packet>(ByteArrayInputStream(f.encodeToByteArray(p))))
+    }
+
+    @Test fun ioExceptionsPropagateUnchanged() {
+        val failingOut = object : OutputStream() {
+            override fun write(b: Int) = throw IOException("connection reset")
+            override fun write(b: ByteArray, off: Int, len: Int) = throw IOException("connection reset")
+        }
+        assertFailsWith<IOException> { f.encodeTo(failingOut, ByteArray(100_000)) }
+        val failingIn = object : InputStream() {
+            override fun read() = throw IOException("connection reset")
+        }
+        assertFailsWith<IOException> { f.decodeFrom<Int>(failingIn) }
+    }
+
+    @Test fun serializerWritingNoValueIsRejected() {
+        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(HasBadField("x", 1)) }
+        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(WritesNothing, "x") }
+    }
+
+    @Test fun decodedByteArrayDoesNotAliasCallersTree() {
+        val tree = SnowedValue.Binary(byteArrayOf(1, 2, 3))
+        val decoded = f.decodeFromSnowedValue<ByteArray>(tree)
+        decoded[0] = 9
+        assertContentEquals(byteArrayOf(1, 2, 3), tree.bytes)
+    }
+
+    @Test fun encodeToSnowedValueStillWorks() {
+        val v = f.encodeToSnowedValue(Packet(2, byteArrayOf(5), "t")) as SnowedValue.Object
+        assertEquals(SnowedValue.Binary(byteArrayOf(5)), v.entries["payload"])
+        assertSame(SnowedValue.Null, f.encodeToSnowedValue<String?>(null))
+    }
+}

@@ -1,80 +1,69 @@
 package io.snowed
 
+/** Where a [SnowedWriter] sends its bytes: an in-memory [ByteArrayBuilder] or (on the JVM) an `OutputStream`. */
+internal interface ByteSink {
+    fun write(b: Int)
+    fun write(src: ByteArray, offset: Int = 0, length: Int = src.size)
+}
+
 /**
- * Low-level writer that appends Snowed wire bytes to a [ByteArrayBuilder].
+ * Low-level writer that sends Snowed wire bytes to a [ByteSink] as they are produced.
  * All multi-byte values are little-endian per the spec.
  */
-internal class SnowedWriter {
-    private val buf = ByteArrayBuilder()
+internal class SnowedWriter(private val sink: ByteSink) {
 
-    fun toByteArray(): ByteArray = buf.toByteArray()
+    /** Writes to an in-memory buffer; read it back with [toByteArray]. */
+    constructor() : this(ByteArrayBuilder())
+
+    /** Type byte plus an 8-byte payload, sent to the sink in one call. */
+    private val header = ByteArray(9)
+
+    /** The bytes written so far, when writing to the in-memory buffer. */
+    fun toByteArray(): ByteArray =
+        (sink as? ByteArrayBuilder)?.toByteArray() ?: error("SnowedWriter isn't writing to memory")
 
     // ── Primitives ────────────────────────────────────────────────────────────
 
-    fun writeNull() { buf.append(0x00) }
-    fun writeBool(v: Boolean) { buf.append(if (v) 0x03 else 0x02) }
+    fun writeNull() { sink.write(0x00) }
+    fun writeBool(v: Boolean) { sink.write(if (v) 0x03 else 0x02) }
 
-    fun writeInt64(v: Long) {
-        buf.append(0x04)
-        writeLE64(v.toULong())
-    }
+    fun writeInt64(v: Long)       = writeHeader(0x04, v.toULong())
+    fun writeUInt64(v: ULong)     = writeHeader(0x05, v)
+    fun writeFloat64(v: Double)   = writeHeader(0x08, v.toBits().toULong())
+    fun writeDateTime(ms: Double) = writeHeader(0x09, ms.toBits().toULong())
 
-    fun writeUInt64(v: ULong) {
-        buf.append(0x05)
-        writeLE64(v)
-    }
+    fun writeBinary(bytes: ByteArray) = writeBlob(0x10, bytes)
 
-    fun writeFloat64(v: Double) {
-        buf.append(0x08)
-        writeLE64(v.toBits().toULong())
-    }
+    fun writeString(s: String) = writeBlob(0x11, utf8(s, "String"))
 
-    fun writeDateTime(ms: Double) {
-        buf.append(0x09)
-        writeLE64(ms.toBits().toULong())
-    }
-
-    fun writeBinary(bytes: ByteArray) {
-        buf.append(0x10)
-        writeLE64(bytes.size.toULong())
-        buf.appendAll(bytes)
-    }
-
-    fun writeString(s: String) {
-        val utf8 = s.encodeToByteArray()
-        buf.append(0x11)
-        writeLE64(utf8.size.toULong())
-        buf.appendAll(utf8)
-    }
-
+    /** Writes [s] in canonical form (§5.9). Throws if [s] isn't valid decimal syntax. */
     fun writeDecimal(s: String) {
-        val utf8 = s.encodeToByteArray()
-        buf.append(0x12)
-        writeLE64(utf8.size.toULong())
-        buf.appendAll(utf8)
+        val canonical = DecimalText.canonicalize(s)
+            ?: throw SnowedEncodeException("Invalid Decimal string \"${s.take(40)}\"")
+        writeBlob(0x12, canonical.encodeToByteArray())
     }
 
     fun writeUuid(bytes: ByteArray) {
-        require(bytes.size == 16) { "UUID must be exactly 16 bytes" }
-        buf.append(0x13)
-        writeLE64(16u)
-        buf.appendAll(bytes)
+        if (bytes.size != 16) throw SnowedEncodeException("UUID must be exactly 16 bytes, got ${bytes.size}")
+        writeBlob(0x13, bytes)
     }
 
-    fun writeArrayBegin() { buf.append(0x40) }
-    fun writeArrayEnd()   { buf.append(0xFF.toByte()) }
+    fun writeArrayBegin() { sink.write(0x40) }
+    fun writeArrayEnd()   { sink.write(0xFF) }
 
-    fun writeObjectBegin() { buf.append(0x80) }
+    fun writeObjectBegin() { sink.write(0x80) }
 
     fun writeObjectEnd() {
-        buf.append(0x00) // zero-length key terminates object
+        sink.write(0x00) // zero-length key terminates object
     }
 
-    fun writeKey(key: String) {
-        val utf8 = key.encodeToByteArray()
-        if (utf8.size > 255) throw SnowedEncodeException("Object key exceeds 255 bytes: \"$key\"")
-        buf.append(utf8.size.toByte())
-        buf.appendAll(utf8)
+    /** Writes an object key: 1–255 UTF-8 bytes (§6). An empty key would terminate the object. */
+    fun writeKey(key: String) = writeKeyBytes(keyBytes(key))
+
+    /** Writes a key already checked by [keyBytes]. */
+    fun writeKeyBytes(bytes: ByteArray) {
+        sink.write(bytes.size)
+        sink.write(bytes)
     }
 
     // ── SnowedValue ───────────────────────────────────────────────────────────
@@ -87,10 +76,10 @@ internal class SnowedWriter {
             is SnowedValue.UInt64   -> writeUInt64(value.value)
             is SnowedValue.Float64  -> writeFloat64(value.value)
             is SnowedValue.DateTime -> writeDateTime(value.millisSinceEpoch)
-            is SnowedValue.Binary   -> writeBinary(value.bytes)
+            is SnowedValue.Binary   -> writeBinary(value.data)
             is SnowedValue.Str      -> writeString(value.value)
             is SnowedValue.Decimal  -> writeDecimal(value.value)
-            is SnowedValue.Uuid     -> writeUuid(value.bytes)
+            is SnowedValue.Uuid     -> writeUuid(value.uuid.bytes)
             is SnowedValue.Array    -> {
                 writeArrayBegin()
                 value.elements.forEach { writeValue(it) }
@@ -109,41 +98,57 @@ internal class SnowedWriter {
 
     // ── Internal ──────────────────────────────────────────────────────────────
 
-    private fun writeLE64(v: ULong) {
-        buf.append((v and 0xFFu).toByte())
-        buf.append(((v shr 8)  and 0xFFu).toByte())
-        buf.append(((v shr 16) and 0xFFu).toByte())
-        buf.append(((v shr 24) and 0xFFu).toByte())
-        buf.append(((v shr 32) and 0xFFu).toByte())
-        buf.append(((v shr 40) and 0xFFu).toByte())
-        buf.append(((v shr 48) and 0xFFu).toByte())
-        buf.append(((v shr 56) and 0xFFu).toByte())
+    private fun writeBlob(type: Int, bytes: ByteArray) {
+        writeHeader(type, bytes.size.toULong())
+        sink.write(bytes)
+    }
+
+    private fun writeHeader(type: Int, v: ULong) {
+        header[0] = type.toByte()
+        for (i in 0 until 8) header[i + 1] = (v shr (8 * i)).toByte()
+        sink.write(header)
     }
 }
 
-/** Minimal growable byte buffer for KMP common code (no java.io dependency). */
-internal class ByteArrayBuilder {
-    private var buf = ByteArray(64)
-    private var size = 0
+/** UTF-8 bytes of an object key, checked against §6: 1–255 bytes, no lone surrogates. */
+internal fun keyBytes(key: String): ByteArray {
+    val bytes = utf8(key, "Object key")
+    if (bytes.isEmpty()) throw SnowedEncodeException("Object key must not be empty (§6)")
+    if (bytes.size > 255) throw SnowedEncodeException("Object key exceeds 255 bytes: \"${key.take(40)}...\"")
+    return bytes
+}
 
-    fun append(b: Byte) {
-        ensureCapacity(1)
-        buf[size++] = b
+/** UTF-8 bytes of [s]; throws [SnowedEncodeException] for a lone surrogate instead of writing `?`. */
+private fun utf8(s: String, what: String): ByteArray =
+    try {
+        s.encodeToByteArray(throwOnInvalidSequence = true)
+    } catch (e: CharacterCodingException) {
+        throw SnowedEncodeException("$what contains a lone surrogate and can't be encoded as UTF-8", e)
     }
 
-    fun append(b: Int) { append(b.toByte()) }
+/** Minimal growable byte buffer for KMP common code (no java.io dependency). */
+internal class ByteArrayBuilder : ByteSink {
+    private var buf = ByteArray(256)
+    private var size = 0
 
-    fun appendAll(bytes: ByteArray) {
-        ensureCapacity(bytes.size)
-        bytes.copyInto(buf, size)
-        size += bytes.size
+    override fun write(b: Int) {
+        ensureCapacity(1)
+        buf[size++] = b.toByte()
+    }
+
+    override fun write(src: ByteArray, offset: Int, length: Int) {
+        ensureCapacity(length)
+        src.copyInto(buf, size, offset, offset + length)
+        size += length
     }
 
     fun toByteArray(): ByteArray = buf.copyOf(size)
 
     private fun ensureCapacity(needed: Int) {
-        if (size + needed > buf.size) {
-            buf = buf.copyOf(maxOf(buf.size * 2, size + needed))
+        if (needed > buf.size - size) {
+            val required = size.toLong() + needed
+            if (required > Int.MAX_VALUE - 8) throw SnowedEncodeException("Encoded output exceeds 2 GB")
+            buf = buf.copyOf(maxOf(minOf(buf.size.toLong() * 2, Int.MAX_VALUE - 8L), required).toInt())
         }
     }
 }

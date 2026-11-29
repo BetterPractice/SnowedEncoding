@@ -84,11 +84,19 @@ class InstantConversionTest {
         assertEquals(instant, instant.toSnowedDateTime().toInstant())
     }
 
-    @Test fun subMillisecondPrecisionLost() {
-        // Instants with nanosecond precision lose sub-ms on round-trip
-        val withNanos  = Instant.ofEpochSecond(0, 999_999)  // 999 microseconds
-        val roundTripped = withNanos.toSnowedDateTime().toInstant()
-        assertNotEquals(withNanos, roundTripped)
-        assertEquals(Instant.EPOCH, roundTripped) // truncated to 0 ms
+    @Test fun subMillisecondPrecisionKept() {
+        val withNanos = Instant.ofEpochSecond(0, 999_000)  // 999 microseconds
+        assertEquals(0.999, withNanos.toSnowedDateTime().millisSinceEpoch, 1e-12)
+        assertEquals(withNanos, withNanos.toSnowedDateTime().toInstant())
+    }
+
+    @Test fun negativeFractionRoundsDown() {
+        // -1.5 ms is 1.5 ms before the epoch, not 1 ms
+        assertEquals(Instant.EPOCH.minusNanos(1_500_000), SnowedDateTime(-1.5).toInstant())
+        assertEquals(Instant.ofEpochMilli(-2), SnowedDateTime(-2.0).toInstant())
+    }
+
+    @Test fun nonFiniteRejected() {
+        assertFailsWith<IllegalArgumentException> { SnowedDateTime(Double.NaN).toInstant() }
     }
 }
