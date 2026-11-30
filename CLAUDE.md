@@ -10,7 +10,7 @@ When adding new features or types, prefer writing spec/documentation first, then
 
 ## Spec
 
-- `spec/snowed-spec.md` — canonical wire format spec (v0.1.0-draft)
+- `spec/snowed-spec.md` — canonical wire format spec (v0.3.0-draft)
 - `spec/platform-limitations.md` — per-platform notes (integer sizes, UUID byte order, decimal support, etc.)
 
 ## Type System
