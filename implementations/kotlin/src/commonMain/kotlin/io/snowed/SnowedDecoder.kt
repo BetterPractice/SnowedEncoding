@@ -12,6 +12,8 @@ import kotlinx.serialization.encoding.CompositeDecoder.Companion.DECODE_DONE
 import kotlinx.serialization.encoding.CompositeDecoder.Companion.UNKNOWN_NAME
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.modules.SerializersModule
+import kotlin.time.Instant
+import kotlin.uuid.Uuid
 
 /*
  * Decoding works on an already-parsed SnowedValue tree (SnowedReader enforces depth, UTF-8,
@@ -140,9 +142,22 @@ internal class SnowedValueDecoder(
             )
             return result
         }
-        if (descriptor == byteArrayDescriptor) {
+        if (descriptor == uuidDescriptor) {
             @Suppress("UNCHECKED_CAST")
+            return valueAs<SnowedValue.Uuid>("UUID").uuid.toKotlinUuid() as T
+        }
+        if (descriptor == instantDescriptor) {
+            val ms = valueAs<SnowedValue.DateTime>("DateTime").millisSinceEpoch
+            @Suppress("UNCHECKED_CAST")
+            return try {
+                SnowedDateTime(ms).toKotlinInstant() as T
+            } catch (e: IllegalArgumentException) {
+                throw SnowedDecodeException("DateTime $ms at $path is not a representable Instant", e)
+            }
+        }
+        if (descriptor == byteArrayDescriptor) {
             val binary = valueAs<SnowedValue.Binary>("Binary")
+            @Suppress("UNCHECKED_CAST")
             return (if (ctx.ownsTree) binary.data else binary.bytes) as T
         }
         return deserializer.deserialize(this)

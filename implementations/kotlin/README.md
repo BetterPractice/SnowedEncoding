@@ -4,9 +4,9 @@ Kotlin implementation of the [Snowed binary encoding format](../../spec/snowed-s
 
 ## Requirements
 
-- Kotlin 2.0+
+- Kotlin 2.4+
 - JVM 21+ (primary target)
-- `kotlinx.serialization` 1.7+ (compiler plugin + runtime)
+- `kotlinx.serialization` 1.13+ (compiler plugin + runtime)
 - No runtime dependencies beyond the Kotlin standard library and `kotlinx.serialization`
 
 ---
@@ -146,11 +146,11 @@ both platforms agree:
 | Int64 (0x04) | `Long`, `Int`, `Short`, `Byte` | `Int`, `Int8`–`Int64` | |
 | UInt64 (0x05) | `ULong`, `UInt`, `UShort`, `UByte` | `UInt`, `UInt8`–`UInt64` | |
 | Float64 (0x08) | `Double`, `Float` | `Double`, `Float` | |
-| DateTime (0x09) | `SnowedDateTime`, or `java.time.Instant` with `InstantSerializer` | `Date` | |
+| DateTime (0x09) | `kotlin.time.Instant`, `SnowedDateTime`, or `java.time.Instant` with `InstantSerializer` | `Date` | `Instant` keeps sub-millisecond precision to within ~0.1 µs for present-day dates |
 | Binary (0x10) | `ByteArray` | `Data` | |
 | String (0x11) | `String`, `Char` (one character), enums (by serial name) | `String`, `String`-backed enums | |
 | Decimal (0x12) | `SnowedDecimal`, or `java.math.BigDecimal` with `BigDecimalSerializer` | `Decimal` | Scale isn't preserved |
-| UUID (0x13) | `SnowedUuid`, or `java.util.UUID` with `JavaUuidSerializer` | `UUID` | |
+| UUID (0x13) | `kotlin.uuid.Uuid`, `SnowedUuid`, or `java.util.UUID` with `JavaUuidSerializer` | `UUID` | |
 | Array (0x40) | `List`, `Set`, arrays | `Array` | |
 | Key-Value Array (0x41) | `Map<K, V>`, any key type | `Dictionary`, any key type | Maps |
 | Object (0x80) | `@Serializable` classes | `Codable` structs and classes | Records |
@@ -519,7 +519,8 @@ for the full list. Key points for Kotlin:
 
 - `BigDecimal`, `java.util.UUID` and `java.time.Instant` are JVM-only. Common
   code uses `SnowedDecimal`, `SnowedUuid` and `SnowedDateTime`.
-- On Android, `java.time.Instant` needs API 26 or core library desugaring.
+- On Android, prefer `kotlin.time.Instant` and `kotlin.uuid.Uuid`: they work at every API level. `java.time.Instant` needs API 26 or core library desugaring.
+- kotlinx's own serializers write `Instant` and `Uuid` as Strings; Snowed recognizes those serializers and writes DateTime and UUID instead, so they match Swift's `Date` and `UUID`. A custom `@Serializable(with = …)` serializer for either type is used as written. Convert with `toSnowedDateTime()` / `toKotlinInstant()` and `toSnowedUuid()` / `toKotlinUuid()`.
 - `LocalDateTime` must not be used for DateTime fields; use `Instant` or
   `SnowedDateTime` directly.
 - `Duration` has no Snowed equivalent; encode as Int64 milliseconds by

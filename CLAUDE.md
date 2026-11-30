@@ -123,7 +123,8 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - Forward compatibility: unknown subtype bytes round down to base type (per §4.4)
 
 ### Kotlin
-- KMP (Kotlin Multiplatform) — `commonMain` / `commonTest` + `jvmMain` / `jvmTest`
+- KMP (Kotlin Multiplatform) — `commonMain` / `commonTest` + `jvmMain` / `jvmTest`; Kotlin 2.4.21, kotlinx-serialization 1.13.0, Gradle 9.9.3 (matches NoteBlock Android)
+- `kotlin.time.Instant` → DateTime and `kotlin.uuid.Uuid` → UUID, by recognizing kotlinx's built-in serializers' descriptors (`StdlibTypes.kt`); custom serializers for those types are left alone
 - Uses `kotlinx.serialization` (`BinaryFormat`); compiler plugin generates serializers for `@Serializable` classes
 - Encoding streams straight to `SnowedWriter` (a `ByteSink`: in-memory buffer, or JVM `OutputStreamSink` that passes ≥8 KB arrays through uncopied); no tree, nothing retained. Decoding parses one value to a `SnowedValue` tree with `SnowedReader`, then `SnowedValueDecoder` reads it. Special-type serializers (`SnowedUuid` etc.) check `encoder is SnowedEncoderFacade` / `decoder is SnowedValueDecoder`
 - Streaming encode means a failure mid-value leaves partial bytes in the output; don't add encoder features that need to see a whole object before writing it (key sorting, etc.) without discussing it

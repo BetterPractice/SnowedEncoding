@@ -9,6 +9,8 @@ import kotlinx.serialization.descriptors.StructureKind
 import kotlinx.serialization.encoding.CompositeEncoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.modules.SerializersModule
+import kotlin.time.Instant
+import kotlin.uuid.Uuid
 
 /*
  * Encoding streams: each value goes to the SnowedWriter the moment the serializer produces it,
@@ -112,8 +114,12 @@ internal class SnowedValueEncoder(
 
     /** `ByteArray` is written as Binary (0x10), copied once into the output. */
     override fun <T> encodeSerializableValue(serializer: SerializationStrategy<T>, value: T) {
-        if (serializer.descriptor == byteArrayDescriptor) scalar().writeBinary(value as ByteArray)
-        else serializer.serialize(this, value)
+        when (serializer.descriptor) {
+            byteArrayDescriptor -> scalar().writeBinary(value as ByteArray)
+            uuidDescriptor -> scalar().writeUuid((value as Uuid).toByteArray())
+            instantDescriptor -> scalar().writeDateTime((value as Instant).toSnowedDateTime().millisSinceEpoch)
+            else -> serializer.serialize(this, value)
+        }
     }
 
     override fun beginStructure(descriptor: SerialDescriptor): CompositeEncoder {

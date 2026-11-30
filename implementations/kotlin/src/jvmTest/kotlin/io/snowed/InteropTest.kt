@@ -135,6 +135,7 @@ class InteropTest {
     @Test fun missingNullableIsNull() {
         assertEquals(WithNullableStr(null), f.decodeFromByteArray(hex("80 00")))
         assertEquals(WithNullableDefault("fallback"), f.decodeFromByteArray(hex("80 00")))
+        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
         assertFailsWith<MissingFieldException> { f.decodeFromByteArray<WithString>(hex("80 00")) }
     }
 
@@ -366,7 +367,8 @@ class InteropTest {
     // ── 19: every failure is a SerializationException ─────────────────────────
 
     @Test fun failuresAreSerializationExceptions() {
-        assertTrue(SnowedDecodeException("x") is SerializationException)
+        val asSerialization: SerializationException = SnowedDecodeException("x") // compile-time check
+        assertTrue(asSerialization.message == "x")
         assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<WithInt>(hex("80 01 FF 00 00")) }
         assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<Map<String, Int>>(hex("80 01 FF 00 00")) }
         assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<WithInt>(obj("n" to SnowedValue.Str("x"))) }

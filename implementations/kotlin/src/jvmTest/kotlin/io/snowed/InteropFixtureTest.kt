@@ -11,17 +11,20 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.fail
+import kotlin.time.Instant
+import kotlin.uuid.Uuid
 
 @Serializable private enum class SongKind { original, cover }
 
 /** Kotlin model of the record in `tests/interop/song.json`; mirrors the Swift `Song` in InteropFixtureTests.swift. */
+// Uses the standard-library Uuid and Instant, which Snowed writes as UUID and DateTime.
 @Serializable private data class Song(
-    val id: SnowedUuid,
+    val id: Uuid,
     val title: String,
     val plays: UInt,
     val bpm: Double,
     val artwork: ByteArray,
-    val addedAt: SnowedDateTime,
+    val addedAt: Instant,
     val price: SnowedDecimal,
     val tags: List<String>,
     val rating: Byte?,
@@ -47,8 +50,8 @@ class InteropFixtureTest {
     }
 
     private fun song(rating: Byte?) = Song(
-        SnowedUuid.parse("550e8400-e29b-41d4-a716-446655440000"), "Blue Monk", 4_000_000_000u, 92.5,
-        byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte()), SnowedDateTime(1_700_000_000_500.0),
+        Uuid.parse("550e8400-e29b-41d4-a716-446655440000"), "Blue Monk", 4_000_000_000u, 92.5,
+        byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte()), Instant.fromEpochMilliseconds(1_700_000_000_500),
         SnowedDecimal("1.25"), listOf("jazz", "piano"), rating, true, SongKind.cover,
         linkedMapOf(2023L to 10u, 2024L to 20u), linkedMapOf("alice" to 5L, "bob" to 4L),
     )
