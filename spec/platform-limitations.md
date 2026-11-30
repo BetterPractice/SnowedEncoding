@@ -25,6 +25,22 @@ Each platform normalizes with the Unicode version its library ships. NFC is stab
 
 **Rust without the feature.** `no_std` targets that can't afford the normalization tables can disable the `unicode-normalization` feature. Without it, every key that isn't pure ASCII is rejected with an encode or decode error. This is never a silent mismatch.
 
+### Maps and records (spec §5.11.1)
+
+Every implementation writes maps as Key-Value Arrays (0x41) and records as Objects (0x80), except Python:
+
+| Python value | Written as |
+|---|---|
+| Dataclass | Object (record) |
+| Plain `dict` whose keys are all exactly `str` (not `str` subclasses such as `StrEnum`); includes the empty `dict` | Object (record) |
+| Any other `dict` | Key-Value Array |
+| `snowed.Map(...)`, a `dict` subclass | Key-Value Array |
+| Dataclass field annotated `dict[...]` / `Mapping[...]` | Key-Value Array |
+
+Python code commonly builds records as plain dicts (`dataclasses.asdict`, Pydantic `model_dump()`), so treating a plain string-keyed dict as a record matches how Python data is produced. `loads()` returns a `dict` for an Object and a `snowed.Map` for a Key-Value Array, so decoding and re-encoding keeps the form. A Key-Value Array whose keys aren't hashable (lists, dicts) can't be a Python `dict`, so it's a decode error from `loads()`; use `loads_value()`.
+
+**Rust `#[serde(flatten)]`:** serde serializes a struct with flattened fields through `serialize_map`, so it is written as a Key-Value Array. Record decoders accept that (String keys), but other implementations' untyped values will see a map, not a record.
+
 ### Decimal precision (spec §5.9)
 
 | Platform | Native type | Limit | Lossless alternative |

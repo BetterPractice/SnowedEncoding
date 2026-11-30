@@ -59,6 +59,7 @@ Every Snowed value begins with a single **type indicator byte** that identifies 
 | 18      | 0x12 | Decimal       | Subtype of Binary  |
 | 19      | 0x13 | UUID          | Subtype of Binary  |
 | 64      | 0x40 | Array         | Base type          |
+| 65      | 0x41 | Key-Value Array | Subtype of Array |
 | 128     | 0x80 | Object        | Base type          |
 | 255     | 0xFF | Sentinel      | Base type          |
 
@@ -342,6 +343,59 @@ An ordered sequence of zero or more values. Each element is a complete Snowed va
 0xFF
 ```
 
+### 5.11.1 Key-Value Array
+
+**Type byte:** `0x41` — subtype of Array
+
+A map: a dictionary, hash map or similar collection of key/value entries. The layout is an Array (§5.11) whose elements are **pair Objects**. Each pair has exactly two keys: `k` holds the map key and `v` holds the map value.
+
+```
+0x41  [pair₁] [pair₂] ... [pairₙ]  0xFF
+
+pair = 0x80  0x01 'k' [key value]  0x01 'v' [value]  0x00
+```
+
+**Maps and records.** An Object (§5.12) is a **record**: a struct, class or data class whose fields are known by name. A Key-Value Array is a **map**, whose keys are data. Encoders write every map as a Key-Value Array, whatever its key type, including String keys. Encoders write records as Objects.
+
+Map keys are data, not field names, so they keep their own type and exact value:
+- Int64 key `1` stays Int64 rather than becoming the string `"1"`.
+- A String key is a value, so it is not normalized (§6.1 doesn't apply) and has no 255-byte limit.
+
+*Exception:* a language whose native map type is also its usual record type, such as a Python `dict`, may write a map whose keys are all exactly of the platform's string type as an Object. See [platform-limitations.md](platform-limitations.md).
+
+**Pair Objects.**
+- Every element must be an Object with exactly the two keys `k` and `v`. A non-Object element, a missing `k` or `v`, or any other key is a decode error.
+- Encoders write `k` before `v`. Decoders accept either order.
+- A key may be any Snowed value, including an Array or Object. Keys in one Key-Value Array may have different types.
+
+**Duplicate keys are an error.** An encoder writes from a map, so its keys are distinct. A decoder that finds two pairs with equal keys must fail; unlike Object keys (§5.12), this is not implementation-defined.
+- **Dynamic decoders** compare keys by Snowed type and value: Arrays and Objects compare element by element. Float64 and DateTime compare by bit pattern. Decimal compares by canonical string. Object keys inside a key compare after NFC normalization.
+- **Typed decoders** must also fail when the target map already contains a decoded key by the platform's own equality. For example, Float64 `0.0` and `-0.0` are different keys on the wire but the same key in a Swift `Dictionary`.
+
+**Reading the other form.** Decoders are lenient between the two forms, so data written as either can be read:
+- A **map** decoder also accepts an Object. Each object key is read as a String key value, so this works for maps whose key type can be decoded from a String. An empty Object is an empty map of any key type.
+- A **record** decoder also accepts a Key-Value Array whose keys are all Strings. Each key is normalized to NFC (§6.1) and matched to field names. Two keys equal after normalization are a decode error. A key that isn't a String is a decode error.
+
+**Empty map:** `0x41 0xFF`.
+
+**Nesting depth.** Pair Objects count toward the nesting depth (§7.2): a value inside a Key-Value Array at depth *d* is at depth *d* + 2.
+
+**Dynamic values.** Dynamic value types keep a Key-Value Array distinct from an Array, as an ordered list of key/value pairs, so that re-encoding writes `0x41` again.
+
+**Forward compatibility.** A parser without Key-Value Array support reads `0x41` as an Array of two-key Objects. Nothing is lost.
+
+**Example** — the map `{1: "one", 2: "two"}` with Int64 keys:
+```
+0x41
+  0x80  0x01 'k'  0x04 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 1)
+        0x01 'v'  0x11 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00 'o' 'n' 'e'
+  0x00
+  0x80  0x01 'k'  0x04 0x02 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 2)
+        0x01 'v'  0x11 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00 't' 'w' 'o'
+  0x00
+0xFF
+```
+
 ### 5.12 Object
 
 **Type byte:** `0x80`
@@ -436,7 +490,7 @@ Encoders must enforce the same limit, with the same default. Exceeding it is an 
 
 A conformant Snowed implementation must:
 
-1. Correctly encode and decode all types defined in §4.2.
+1. Correctly encode and decode all types defined in §4.2, including writing maps as Key-Value Arrays and records as Objects (§5.11.1).
 2. Use **little-endian** byte order for all multi-byte values: Int64, UInt64, Float64, DateTime, and the length fields of Binary and String.
 3. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout.
 4. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
@@ -466,7 +520,8 @@ A conformant Snowed implementation must:
 0x13        UUID
 0x14–0x3F   (unknown — Binary range, parse as Binary)
 0x40        Array
-0x41–0x7F   (unknown — Array range, parse as Array)
+0x41        Key-Value Array
+0x42–0x7F   (unknown — Array range, parse as Array)
 0x80        Object
 0x81–0xFE   (unknown — Object range, parse as Object)
 0xFF        Sentinel
@@ -489,6 +544,7 @@ A conformant Snowed implementation must:
 | Decimal  | 9 + N               | `[TY][l0..l7][utf-8 bytes]` |
 | UUID     | 25                  | `[TY][0x10 0x00 * 7][16 bytes RFC 4122]` |
 | Array    | 2 + Σ(elements)     | `[TY][elem]...[0xFF]` |
+| Key-Value Array | 2 + Σ(pairs) | `[0x41][0x80 0x01 'k' key 0x01 'v' value 0x00]...[0xFF]` |
 | Object   | 2 + Σ(key+value)    | `[TY][klen][kbytes][value]...[0x00]` |
 | Sentinel | 1                   | `[0xFF]` |
 
