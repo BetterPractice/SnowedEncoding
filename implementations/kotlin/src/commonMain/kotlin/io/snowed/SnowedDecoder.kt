@@ -124,7 +124,23 @@ internal class SnowedValueDecoder(
         Unsigned.of(descriptor)?.let { UnsignedDecoder(this, it) } ?: this
 
     override fun <T> decodeSerializableValue(deserializer: DeserializationStrategy<T>): T {
-        if (deserializer.descriptor == byteArrayDescriptor) {
+        val descriptor = deserializer.descriptor
+        if (descriptor.kind == StructureKind.MAP) {
+            // kotlinx inserts entries into the map itself, so two wire keys that are equal as
+            // Kotlin keys (e.g. Int64 1 and UInt64 1 into Map<Long, _>) would silently
+            // overwrite. A short result means that happened (§5.11.1).
+            val result = deserializer.deserialize(this)
+            val wireEntries = when (value) {
+                is SnowedValue.KeyValueArray -> value.pairs.size
+                is SnowedValue.Object -> value.entries.size
+                else -> -1
+            }
+            if (result is Map<*, *> && wireEntries >= 0 && result.size != wireEntries) throw SnowedDecodeException(
+                "Map at $path has keys that are different on the wire but equal as Kotlin keys (§5.11.1)"
+            )
+            return result
+        }
+        if (descriptor == byteArrayDescriptor) {
             @Suppress("UNCHECKED_CAST")
             val binary = valueAs<SnowedValue.Binary>("Binary")
             return (if (ctx.ownsTree) binary.data else binary.bytes) as T
@@ -134,9 +150,38 @@ internal class SnowedValueDecoder(
 
     override fun beginStructure(descriptor: SerialDescriptor): CompositeDecoder = when (descriptor.kind) {
         StructureKind.LIST -> ListDecoder(valueAs<SnowedValue.Array>("Array"), ctx, path)
-        StructureKind.MAP -> MapDecoder(valueAs<SnowedValue.Object>("Object"), ctx, path)
-        is PolymorphicKind -> PolymorphicDecoder(valueAs<SnowedValue.Object>("Object"), ctx, path)
-        else -> ClassDecoder(valueAs<SnowedValue.Object>("Object"), ctx, path, discriminatorKey)
+        StructureKind.MAP -> MapDecoder(mapPairs(), ctx, path)
+        is PolymorphicKind -> PolymorphicDecoder(record(), ctx, path)
+        else -> ClassDecoder(record(), ctx, path, discriminatorKey)
+    }
+
+    /** A map reads a Key-Value Array, or an Object whose keys become String key values (§5.11.1). */
+    private fun mapPairs(): List<Pair<SnowedValue, SnowedValue>> = when (value) {
+        is SnowedValue.KeyValueArray -> value.pairs
+        is SnowedValue.Object -> value.entries.map { (k, v) -> SnowedValue.Str(k) to v }
+        else -> mismatch("Key-Value Array")
+    }
+
+    /**
+     * A record reads an Object, or a Key-Value Array whose keys are all Strings: keys are
+     * normalized to NFC and must not collide (§5.11.1).
+     */
+    private fun record(): SnowedValue.Object = when (value) {
+        is SnowedValue.Object -> value
+        is SnowedValue.KeyValueArray -> {
+            val entries = LinkedHashMap<String, SnowedValue>()
+            for ((i, pair) in value.pairs.withIndex()) {
+                val key = (pair.first as? SnowedValue.Str)?.value ?: throw SnowedDecodeException(
+                    "Key-Value Array read as a record at $path: key $i is ${pair.first.typeName}, not a String"
+                )
+                val nfc = normalizeKey(key)
+                if (entries.put(nfc, pair.second) != null) throw SnowedDecodeException(
+                    "Key-Value Array read as a record at $path: two keys are \"${nfc.take(60)}\" after NFC (§6.1)"
+                )
+            }
+            SnowedValue.Object(entries)
+        }
+        else -> mismatch("Object")
     }
 
     // ── Integer coercion (matches Swift's coerceToSignedInt / coerceToUnsignedInt) ──
@@ -303,24 +348,25 @@ private class ListDecoder(
         SnowedValueDecoder(array.elements[index], ctx, path.child(index))
 }
 
-/** `Map<K, V>` from a Snowed Object. Even indices are keys, odd indices values. */
+/** `Map<K, V>` from key/value pairs. Even indices are keys, odd indices values. */
 private class MapDecoder(
-    obj: SnowedValue.Object,
+    private val pairs: List<Pair<SnowedValue, SnowedValue>>,
     ctx: DecodeContext,
     private val path: ValuePath,
 ) : SnowedCompositeDecoder(ctx) {
 
-    private val entries = obj.entries.entries.toList()
     private var next = 0
 
-    override fun decodeCollectionSize(descriptor: SerialDescriptor): Int = entries.size
+    override fun decodeCollectionSize(descriptor: SerialDescriptor): Int = pairs.size
 
     override fun decodeElementIndex(descriptor: SerialDescriptor): Int =
-        if (next < entries.size * 2) next++ else DECODE_DONE
+        if (next < pairs.size * 2) next++ else DECODE_DONE
 
     override fun element(descriptor: SerialDescriptor, index: Int): Decoder {
-        val (key, value) = entries[index / 2]
-        return if (index % 2 == 0) MapKeyDecoder(key, ctx, path) else SnowedValueDecoder(value, ctx, path.child(key))
+        val (key, value) = pairs[index / 2]
+        val entry = path.child(index / 2)
+        return if (index % 2 == 0) SnowedValueDecoder(key, ctx, entry.child("k"))
+        else SnowedValueDecoder(value, ctx, entry.child("v"))
     }
 }
 
@@ -346,55 +392,4 @@ private class PolymorphicDecoder(
         )
         else -> SnowedValueDecoder(obj, ctx, path, discriminatorKey = key)
     }
-}
-
-// ── Map keys ──────────────────────────────────────────────────────────────────
-
-/**
- * Decodes a map key (always a string on the wire) as the key type: `String`, `Char`, an enum,
- * an integer or unsigned integer (decimal text), or `Boolean` (`"true"`/`"false"`).
- */
-@OptIn(ExperimentalSerializationApi::class)
-private class MapKeyDecoder(
-    private val key: String,
-    private val ctx: DecodeContext,
-    private val path: ValuePath,
-) : Decoder {
-
-    override val serializersModule: SerializersModule get() = ctx.serializersModule
-
-    private fun invalid(type: String): Nothing =
-        throw SnowedDecodeException("Map key \"${key.take(60)}\" at $path is not a valid $type")
-
-    private fun integer(min: Long, max: Long, type: String): Long =
-        key.toLongOrNull()?.takeIf { it in min..max } ?: invalid(type)
-
-    override fun decodeNotNullMark() = true
-    override fun decodeNull(): Nothing? = invalid("null")
-    override fun decodeString() = key
-    override fun decodeChar() = key.singleOrNull() ?: invalid("Char")
-    override fun decodeBoolean() = key.toBooleanStrictOrNull() ?: invalid("Boolean")
-    override fun decodeByte() = integer(Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong(), "Byte").toByte()
-    override fun decodeShort() = integer(Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong(), "Short").toShort()
-    override fun decodeInt() = integer(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(), "Int").toInt()
-    override fun decodeLong() = integer(Long.MIN_VALUE, Long.MAX_VALUE, "Long")
-    override fun decodeFloat(): Float = invalid("Float (floating-point map keys aren't supported)")
-    override fun decodeDouble(): Double = invalid("Double (floating-point map keys aren't supported)")
-
-    override fun decodeEnum(enumDescriptor: SerialDescriptor): Int =
-        enumDescriptor.getElementIndex(key).takeIf { it != UNKNOWN_NAME } ?: invalid(enumDescriptor.serialName)
-
-    override fun decodeInline(descriptor: SerialDescriptor): Decoder {
-        val kind = Unsigned.of(descriptor) ?: return this
-        val v = key.toULongOrNull()?.takeIf { it <= kind.max } ?: invalid(kind.name)
-        return object : Decoder by this {
-            override fun decodeLong() = v.toLong()
-            override fun decodeInt() = v.toInt()
-            override fun decodeShort() = v.toShort()
-            override fun decodeByte() = v.toByte()
-        }
-    }
-
-    override fun beginStructure(descriptor: SerialDescriptor): CompositeDecoder =
-        throw SnowedDecodeException("Map keys must be strings, enums, integers or Booleans, not ${descriptor.serialName}")
 }

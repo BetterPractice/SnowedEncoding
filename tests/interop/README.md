@@ -4,7 +4,7 @@ The conformance vectors (`tests/conformance/`) check the wire format through eac
 
 These fixtures pin the bytes that each **typed** encoder writes for the same record, and every participating implementation decodes the other implementations' bytes into its own native model.
 
-`song.json` describes the record in `song` (and `rating` per fixture). It covers UInt32 → UInt64 (0x05), `Data`/`ByteArray` → Binary (0x10), `Date` → DateTime (0x09), `Decimal` → Decimal (0x12), `UUID` → UUID (0x13), an enum as a String, a Boolean with a default, and three forms of an optional:
+`song.json` describes the record in `song` (and `rating` per fixture). It covers UInt32 → UInt64 (0x05), `Data`/`ByteArray` → Binary (0x10), `Date` → DateTime (0x09), `Decimal` → Decimal (0x12), `UUID` → UUID (0x13), an enum as a String, a Boolean with a default, an Int-keyed and a String-keyed map → Key-Value Array (0x41), and three forms of an optional:
 
 | Fixture | Writer | `rating` |
 |---|---|---|
@@ -12,7 +12,7 @@ These fixtures pin the bytes that each **typed** encoder writes for the same rec
 | `kotlin_rating_4` | Kotlin | Int64 4 |
 | `kotlin_rating_null` | Kotlin | explicit Null |
 
-Key order differs between writers (Swift sorts keys, Kotlin uses declaration order). That's allowed by §5.12.
+Key order differs between writers: Swift sorts record keys and map entries (by encoded key), Kotlin uses declaration and insertion order. That's allowed by §5.11.1 and §5.12.
 
 ## Tests
 
@@ -23,4 +23,9 @@ Key order differs between writers (Swift sorts keys, Kotlin uses declaration ord
 
 ## Changing a fixture
 
-The hex is captured from the real encoders, not generated. If a typed encoder's output changes on purpose, update that writer's `hex` from its test's failure message, and check that every other implementation still decodes it.
+The hex is captured from the real encoders, not generated. If a typed encoder's output changes on purpose, print the new bytes and update that writer's `hex`, then check that every other implementation still decodes it:
+
+```sh
+SNOWED_DUMP_FIXTURES=1 swift test --filter dumpForFixtures                       # repo root
+SNOWED_DUMP_FIXTURES=1 ./gradlew jvmTest --tests '*InteropFixtureTest*' -i        # implementations/kotlin
+```

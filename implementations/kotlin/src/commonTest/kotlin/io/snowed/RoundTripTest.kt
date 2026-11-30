@@ -166,9 +166,9 @@ class ForwardCompatTest {
         val bytes = intArrayOf(0x14, 4, 0, 0, 0, 0, 0, 0, 0) + payload.map { it.toInt() and 0xFF }.toIntArray()
         assertEquals(SnowedValue.Binary(payload), decode(*bytes))
     }
-    @Test fun unknownArraySubtype0x41() {
-        // 0x41 [true] 0xFF
-        assertEquals(SnowedValue.Array(listOf(SnowedValue.Bool(true))), decode(0x41, 0x03, 0xFF))
+    @Test fun unknownArraySubtype0x42() {
+        // 0x42 [true] 0xFF — 0x41 is the Key-Value Array, so 0x42 is the first unassigned subtype
+        assertEquals(SnowedValue.Array(listOf(SnowedValue.Bool(true))), decode(0x42, 0x03, 0xFF))
     }
     @Test fun unknownObjectSubtype0xC0() {
         val bytes = intArrayOf(0xC0, 0x01, 'x'.code, 0x04, 1, 0, 0, 0, 0, 0, 0, 0, 0x00)

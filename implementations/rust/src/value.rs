@@ -55,7 +55,12 @@ pub enum SnowedValue {
     Uuid([u8; 16]),
     /// Ordered sequence of values (0x40)
     Array(Vec<SnowedValue>),
-    /// Key-value map with UTF-8 string keys (0x80)
+    /// Key-Value Array (0x41, §5.11.1): a map whose keys are any Snowed
+    /// values, as an ordered list of `(key, value)` pairs. Pair order is
+    /// kept and re-encoded as is. Keys must be distinct by Snowed type and
+    /// value; [`crate::encode`] and [`crate::decode`] reject duplicates.
+    KeyValueArray(Vec<(SnowedValue, SnowedValue)>),
+    /// Record with UTF-8 string keys (0x80)
     Object(BTreeMap<String, SnowedValue>),
 }
 

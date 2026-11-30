@@ -90,6 +90,7 @@ fn type_name(v: &SnowedValue) -> &'static str {
         SnowedValue::Decimal(_) => "decimal",
         SnowedValue::Uuid(_) => "uuid",
         SnowedValue::Array(_) => "array",
+        SnowedValue::KeyValueArray(_) => "kvarray",
         SnowedValue::Object(_) => "object",
     }
 }
@@ -229,6 +230,23 @@ fn check(expected: &Json, actual: &SnowedValue, path: &str) -> Result<(), String
             }
             Ok(())
         }
+        ("kvarray", SnowedValue::KeyValueArray(pairs)) => {
+            let e = ev.as_array().ok_or_else(|| format!("{path}: kvarray value not an array"))?;
+            if e.len() != pairs.len() {
+                return Err(format!(
+                    "{path}: expected {} pairs, got {}",
+                    e.len(),
+                    pairs.len()
+                ));
+            }
+            for (i, (ep, (ak, av))) in e.iter().zip(pairs).enumerate() {
+                let ek = ep.get("k").ok_or_else(|| format!("{path}[{i}]: pair missing \"k\""))?;
+                let evv = ep.get("v").ok_or_else(|| format!("{path}[{i}]: pair missing \"v\""))?;
+                check(ek, ak, &format!("{path}[{i}].k"))?;
+                check(evv, av, &format!("{path}[{i}].v"))?;
+            }
+            Ok(())
+        }
         ("object", SnowedValue::Object(map)) => {
             let e = ev.as_object().ok_or_else(|| format!("{path}: object value not an object"))?;
             if e.len() != map.len() {
@@ -246,7 +264,7 @@ fn check(expected: &Json, actual: &SnowedValue, path: &str) -> Result<(), String
         }
         (
             "null" | "bool" | "int64" | "uint64" | "float64" | "datetime" | "binary" | "string"
-            | "decimal" | "uuid" | "array" | "object",
+            | "decimal" | "uuid" | "array" | "kvarray" | "object",
             _,
         ) => mismatch(),
         _ => Err(format!("{path}: unknown expected type {ty:?}")),

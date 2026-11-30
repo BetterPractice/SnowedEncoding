@@ -183,6 +183,20 @@ class ConformanceTest {
                 }
             }
 
+            "kvarray" -> {
+                val want = value as? JsonArray ?: return "$path: bad kvarray value $value"
+                if (actual !is SnowedValue.KeyValueArray) return mismatch("of ${want.size} pairs", actual)
+                if (actual.pairs.size != want.size) {
+                    return "$path: expected kvarray of ${want.size} pairs, got ${actual.pairs.size}"
+                }
+                want.indices.firstNotNullOfOrNull { i ->
+                    val w = want[i] as? JsonObject ?: return "$path[$i]: pair is not an object"
+                    val wk = w["k"] as? JsonObject ?: return "$path[$i]: pair has no k"
+                    val wv = w["v"] as? JsonObject ?: return "$path[$i]: pair has no v"
+                    compare(wk, actual.pairs[i].first, "$path[$i].k") ?: compare(wv, actual.pairs[i].second, "$path[$i].v")
+                }
+            }
+
             "object" -> {
                 val want = value as? JsonObject ?: return "$path: bad object value $value"
                 if (actual !is SnowedValue.Object) return mismatch("with keys ${want.keys}", actual)

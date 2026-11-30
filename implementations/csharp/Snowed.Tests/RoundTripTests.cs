@@ -249,9 +249,14 @@ public class RoundTripTests
         Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(obj));
     }
 
+    // Map keys are values (§5.11.1): the empty string and keys over 255 bytes are fine.
     [Fact]
-    public void Dictionary_EmptyKey_Throws() =>
-        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new Dictionary<string, int> { [""] = 1 }));
+    public void Dictionary_EmptyAndLongKeys_RoundTrip()
+    {
+        var original = new Dictionary<string, int> { [""] = 1, [new string('k', 300)] = 2 };
+        var rt = Cycle(original);
+        Assert.Equal(original, rt);
+    }
 
     // ── Decoder validation ────────────────────────────────────────────────
 
@@ -358,11 +363,19 @@ public class RoundTripTests
         return node;
     }
 
+    /// <summary>
+    /// <paramref name="depth"/> levels of Lists and Dictionaries around a scalar. A Dictionary is a
+    /// Key-Value Array plus its pair Object, so it takes two levels (§5.11.1).
+    /// </summary>
     private static object NestedLists(int depth)
     {
         object value = 1;
-        for (int i = 0; i < depth; i++)
-            value = i % 2 == 0 ? new List<object> { value } : new Dictionary<string, object> { ["x"] = value };
+        for (int levels = 0, i = 0; levels < depth; i++)
+        {
+            bool dict = i % 2 == 1 && depth - levels >= 2;
+            value = dict ? new Dictionary<string, object> { ["x"] = value } : new List<object> { value };
+            levels += dict ? 2 : 1;
+        }
         return value;
     }
 

@@ -45,7 +45,7 @@ class KeyNormalizationTest {
     }
 
     @Test fun encoderWritesNfc() {
-        val bytes = f.encodeToByteArray(mapOf("caf$NFD_E" to 1))
+        val bytes = f.encodeToByteArray(CafeNfd(1))
         assertEquals(setOf("caf$NFC_E"), keysOf(bytes))
         val raw = f.encodeToByteArray<SnowedValue>(SnowedValue.Object(mapOf(KELVIN to SnowedValue.Null)))
         assertEquals(setOf("K"), keysOf(raw))
@@ -72,10 +72,13 @@ class KeyNormalizationTest {
         }
     }
 
+    @Test fun mapKeysAreValuesAndKeepTheirForm() {
+        // Map keys go in a Key-Value Array (§5.11.1): not normalized, so both forms survive.
+        val m = linkedMapOf(NFC_E to 1, NFD_E to 2, "K" to 3, KELVIN to 4)
+        assertEquals(m, f.decodeFromByteArray<Map<String, Int>>(f.encodeToByteArray(m)))
+    }
+
     @Test fun encodeCollisionIsAnError() {
-        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(linkedMapOf(NFC_E to 1, NFD_E to 2)) }
-        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(linkedMapOf(NFD_E to 1, NFC_E to 2)) }
-        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(linkedMapOf("K" to 1, KELVIN to 2)) }
         assertFailsWith<SnowedEncodeException> {
             f.encodeToByteArray<SnowedValue>(SnowedValue.Object(mapOf(NFC_E to SnowedValue.Null, NFD_E to SnowedValue.Null)))
         }
@@ -85,10 +88,11 @@ class KeyNormalizationTest {
     }
 
     @Test fun lengthLimitAppliesToTheNfcForm() {
+        fun record(key: String) = SnowedValue.Object(mapOf(key to SnowedValue.Null))
         // 86 × NFD é = 258 bytes as written, 172 after NFC: allowed.
-        f.encodeToByteArray(mapOf(NFD_E.repeat(86) to 1))
+        f.encodeToByteArray<SnowedValue>(record(NFD_E.repeat(86)))
         // 85 × QA = 255 bytes as written, 510 after NFC: rejected.
-        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(mapOf(QA.repeat(85) to 1)) }
+        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray<SnowedValue>(record(QA.repeat(85))) }
     }
 
     @Test fun decodedKeyMustFitAfterNfc() {

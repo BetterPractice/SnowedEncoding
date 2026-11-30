@@ -1,5 +1,5 @@
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec::Vec,
 };
@@ -36,6 +36,12 @@ pub enum DecodeError {
     /// An Object key is longer than 255 UTF-8 bytes after NFC normalization,
     /// so it couldn't be encoded again (§6.1); holds the normalized length.
     KeyTooLong(usize),
+    /// A Key-Value Array element isn't a pair Object with exactly the keys
+    /// `k` and `v` (§5.11.1).
+    InvalidKeyValuePair,
+    /// Two pairs in one Key-Value Array have equal keys, by Snowed type and
+    /// value (§5.11.1).
+    DuplicateMapKey,
 }
 
 impl From<NormalizeError> for DecodeError {
@@ -58,7 +64,10 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// byte-identical duplicate keys keep the last value. A key longer than 255
 /// bytes after normalization is rejected with [`DecodeError::KeyTooLong`].
 /// Trailing bytes after the root value
-/// are rejected with [`DecodeError::TrailingBytes`]. Containers nested deeper
+/// are rejected with [`DecodeError::TrailingBytes`]. A Key-Value Array
+/// (0x41) whose elements aren't `k`/`v` pair Objects is rejected with
+/// [`DecodeError::InvalidKeyValuePair`], and one with two equal keys with
+/// [`DecodeError::DuplicateMapKey`] (§5.11.1). Containers nested deeper
 /// than [`DEFAULT_MAX_DEPTH`] are rejected with
 /// [`DecodeError::DepthLimitExceeded`].
 pub fn decode(input: &[u8]) -> Result<SnowedValue, DecodeError> {
@@ -228,8 +237,30 @@ impl<'a> Reader<'a> {
                 Ok(SnowedValue::Binary(bytes.to_vec()))
             }
 
+            // ── Key-Value Array (0x41) ───────────────────────────────────────
+            0x41 => {
+                self.enter()?;
+                let mut pairs = Vec::new();
+                // Canonical encodings of the keys so far (§5.11.1).
+                let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+                loop {
+                    let next = self.read_byte()?;
+                    if next == 0xFF {
+                        break;
+                    }
+                    let (key, value) = self.read_pair(next)?;
+                    let canonical = crate::encode::canonical_key(&key).map_err(|_| DecodeError::DuplicateMapKey)?;
+                    if !seen.insert(canonical) {
+                        return Err(DecodeError::DuplicateMapKey);
+                    }
+                    pairs.push((key, value));
+                }
+                self.depth -= 1;
+                Ok(SnowedValue::KeyValueArray(pairs))
+            }
+
             // ── Array family (0x40–0x7F) ─────────────────────────────────────
-            0x40..=0x7F => {
+            0x40 | 0x42..=0x7F => {
                 self.enter()?;
                 let mut elements = Vec::new();
                 loop {
@@ -287,6 +318,43 @@ impl<'a> Reader<'a> {
 
             // ── Sentinel (0xFF) ──────────────────────────────────────────────
             0xFF => Err(DecodeError::UnexpectedSentinel),
+        }
+    }
+
+    /// Reads one Key-Value Array pair Object (§5.11.1), whose type byte
+    /// `type_byte` was already read: exactly the keys `k` and `v`, in
+    /// either order. The pair counts as a nesting level (§7.2).
+    fn read_pair(&mut self, type_byte: u8) -> Result<(SnowedValue, SnowedValue), DecodeError> {
+        if !(0x80..=0xFE).contains(&type_byte) {
+            return Err(DecodeError::InvalidKeyValuePair);
+        }
+        self.enter()?;
+        let mut key = None;
+        let mut value = None;
+        loop {
+            let key_len = self.read_byte()?;
+            if key_len == 0x00 {
+                break;
+            }
+            let name = self.read_bytes(key_len as usize)?;
+            let slot = match name {
+                b"k" => &mut key,
+                b"v" => &mut value,
+                _ => return Err(DecodeError::InvalidKeyValuePair),
+            };
+            if slot.is_some() {
+                return Err(DecodeError::InvalidKeyValuePair);
+            }
+            let value_type = self.read_byte()?;
+            if value_type == 0xFF {
+                break; // Sentinel in value position ends the pair; this entry has no value
+            }
+            *slot = Some(self.read_value_with_type(value_type)?);
+        }
+        self.depth -= 1;
+        match (key, value) {
+            (Some(k), Some(v)) => Ok((k, v)),
+            _ => Err(DecodeError::InvalidKeyValuePair),
         }
     }
 }

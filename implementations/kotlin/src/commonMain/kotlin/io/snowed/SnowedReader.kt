@@ -62,7 +62,9 @@ internal class SnowedReader(
 
     fun readValue(): SnowedValue = readValueWithType(source.readByte())
 
-    private fun readValueWithType(typeByte: Int): SnowedValue = when (baseType(typeByte)) {
+    // 0x41 (Key-Value Array) is a defined Array subtype with its own rules, so it's matched
+    // before rounding down to the base type.
+    private fun readValueWithType(typeByte: Int): SnowedValue = when (if (typeByte == 0x41) 0x41 else baseType(typeByte)) {
         0x00 -> when (typeByte) {
             0x02 -> SnowedValue.Bool(false)
             0x03 -> SnowedValue.Bool(true)
@@ -90,6 +92,26 @@ internal class SnowedReader(
                 SnowedValue.Uuid(SnowedUuid(source.readBytes(16)))
             }
             else -> SnowedValue.Binary.adopt(readLengthPrefixedBytes())
+        }
+        0x41 -> nested {
+            val pairs = ArrayList<Pair<SnowedValue, SnowedValue>>()
+            val seen = HashSet<SnowedValue>()
+            while (true) {
+                val next = source.readByte()
+                if (next == 0xFF) break
+                val element = readValueWithType(next)
+                val entries = (element as? SnowedValue.Object)?.entries
+                val k = entries?.get("k")
+                val v = entries?.get("v")
+                if (k == null || v == null || entries.size != 2) throw SnowedDecodeException(
+                    "Key-Value Array element ${pairs.size} must be an Object with exactly the keys k and v (§5.11.1)"
+                )
+                // Data-class equality is type + value; Float64 compares like Double.compare, so
+                // 0.0 and -0.0 are different keys, as on the wire.
+                if (!seen.add(k)) throw SnowedDecodeException("Key-Value Array has two pairs with the same key (§5.11.1)")
+                pairs.add(k to v)
+            }
+            SnowedValue.KeyValueArray(pairs)
         }
         0x40 -> nested {
             val elements = ArrayList<SnowedValue>()

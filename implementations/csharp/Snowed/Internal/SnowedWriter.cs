@@ -39,6 +39,7 @@ internal sealed class SnowedWriter
             case SnowedUuid u:        WriteUuid(u);                         break;
             case SnowedArray arr:     WriteArray(arr);                      break;
             case SnowedObject obj:    WriteObject(obj);                     break;
+            case SnowedKeyValueArray kva: WriteKeyValueArray(kva);          break;
             default: throw new SnowedException($"Unhandled SnowedValue type: {value.GetType().Name}");
         }
     }
@@ -132,6 +133,35 @@ internal sealed class SnowedWriter
             Write(kv.Value);
         }
         _stream.WriteByte(0x00);                            // zero-length key terminator
+        ExitDepth();
+    }
+
+    /// <summary>
+    /// A Key-Value Array (§5.11.1): each pair as an Object with key <c>k</c> then <c>v</c>, in the
+    /// order given. Keys are written as ordinary values, so no NFC or key length limit applies.
+    /// </summary>
+    /// <exception cref="SnowedException">Two pairs have equal keys (by Snowed type and value).</exception>
+    internal void WriteKeyValueArray(SnowedKeyValueArray kva)
+    {
+        EnterDepth();
+        var seen = new HashSet<SnowedValue>(SnowedValueEqualityComparer.Instance);
+        _stream.WriteByte(0x41);
+        foreach (var pair in kva.Pairs)
+        {
+            if (!seen.Add(pair.Key))
+                throw new SnowedException($"Duplicate Key-Value Array key {pair.Key} (§5.11.1)");
+            EnterDepth();
+            _stream.WriteByte(0x80);
+            _stream.WriteByte(0x01);
+            _stream.WriteByte((byte)'k');
+            Write(pair.Key);
+            _stream.WriteByte(0x01);
+            _stream.WriteByte((byte)'v');
+            Write(pair.Value);
+            _stream.WriteByte(0x00);
+            ExitDepth();
+        }
+        _stream.WriteByte(0xFF);                            // Sentinel
         ExitDepth();
     }
 

@@ -396,9 +396,9 @@ fn forward_compat_unknown_binary_subtype_0x14() {
 }
 
 #[test]
-fn forward_compat_unknown_array_subtype_0x41() {
-    // 0x41 → Array family → decode as Array
-    let bytes = [0x41u8, 0x03u8, 0xFFu8]; // array [true] with unknown array type byte
+fn forward_compat_unknown_array_subtype_0x42() {
+    // 0x42 (0x41 is the Key-Value Array) → Array family → decode as Array
+    let bytes = [0x42u8, 0x03u8, 0xFFu8]; // array [true] with unknown array type byte
     let result = decode(&bytes).unwrap();
     assert_eq!(result, SnowedValue::Array(vec![SnowedValue::Bool(true)]));
 }
@@ -812,4 +812,186 @@ fn encode_writes_canonical_decimal() {
         let bytes = encode(&SnowedValue::Decimal(text.to_string())).unwrap();
         assert_eq!(decode(&bytes).unwrap(), SnowedValue::Decimal(canonical.to_string()), "text {text:?}");
     }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Key-Value Array (0x41, §5.11.1)
+// ────────────────────────────────────────────────────────────────────────────
+
+fn hex(s: &str) -> Vec<u8> {
+    s.split_whitespace().map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
+}
+
+/// A pair Object `{k: <key bytes>, v: <value bytes>}`.
+fn pair(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x80, 0x01, b'k'];
+    out.extend_from_slice(key);
+    out.extend_from_slice(&[0x01, b'v']);
+    out.extend_from_slice(value);
+    out.push(0x00);
+    out
+}
+
+fn kvarray(pairs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![0x41];
+    for p in pairs {
+        out.extend_from_slice(p);
+    }
+    out.push(0xFF);
+    out
+}
+
+const INT1: [u8; 9] = [0x04, 1, 0, 0, 0, 0, 0, 0, 0];
+const INT2: [u8; 9] = [0x04, 2, 0, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn kvarray_empty() {
+    let v = SnowedValue::KeyValueArray(vec![]);
+    assert_bytes(&v, "41 FF");
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_spec_example_wire() {
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::Int64(1), SnowedValue::String("one".into())),
+        (SnowedValue::Int64(2), SnowedValue::String("two".into())),
+    ]);
+    assert_bytes(
+        &v,
+        "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 \
+         80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 FF",
+    );
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_round_trip_keeps_order_and_key_types() {
+    let mut obj_key = BTreeMap::new();
+    obj_key.insert("id".to_string(), SnowedValue::Int64(7));
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::String("z".into()), SnowedValue::Null),
+        (SnowedValue::Int64(1), SnowedValue::Bool(true)),
+        (SnowedValue::String("1".into()), SnowedValue::Bool(false)),
+        (SnowedValue::Object(obj_key), SnowedValue::Float64(1.5)),
+        (SnowedValue::Array(vec![SnowedValue::Int64(1)]), SnowedValue::Null),
+        (SnowedValue::Float64(0.0), SnowedValue::Int64(1)),
+        (SnowedValue::Float64(-0.0), SnowedValue::Int64(2)),
+        (SnowedValue::KeyValueArray(vec![]), SnowedValue::KeyValueArray(vec![
+            (SnowedValue::Null, SnowedValue::Null),
+        ])),
+    ]);
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_string_key_not_normalized_and_unlimited() {
+    let long = "x".repeat(300);
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::String("cafe\u{301}".into()), SnowedValue::Int64(1)),
+        (SnowedValue::String(long), SnowedValue::Int64(2)),
+    ]);
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_is_distinct_from_array() {
+    let array = SnowedValue::Array(vec![]);
+    let kv = SnowedValue::KeyValueArray(vec![]);
+    assert_ne!(array, kv);
+    assert_eq!(encode(&array).unwrap(), [0x40, 0xFF]);
+    assert_eq!(encode(&kv).unwrap(), [0x41, 0xFF]);
+}
+
+#[test]
+fn kvarray_accepts_v_before_k() {
+    let mut p = vec![0x80, 0x01, b'v'];
+    p.extend_from_slice(&INT2);
+    p.extend_from_slice(&[0x01, b'k']);
+    p.extend_from_slice(&INT1);
+    p.push(0x00);
+    assert_eq!(
+        decode(&kvarray(&[p])).unwrap(),
+        SnowedValue::KeyValueArray(vec![(SnowedValue::Int64(1), SnowedValue::Int64(2))])
+    );
+}
+
+#[test]
+fn kvarray_invalid_pairs() {
+    // Element not an Object.
+    assert_eq!(decode(&kvarray(&[INT1.to_vec()])), Err(DecodeError::InvalidKeyValuePair));
+    // Missing v / missing k.
+    let mut no_v = vec![0x80, 0x01, b'k'];
+    no_v.extend_from_slice(&INT1);
+    no_v.push(0x00);
+    assert_eq!(decode(&kvarray(&[no_v])), Err(DecodeError::InvalidKeyValuePair));
+    let mut no_k = vec![0x80, 0x01, b'v'];
+    no_k.extend_from_slice(&INT1);
+    no_k.push(0x00);
+    assert_eq!(decode(&kvarray(&[no_k])), Err(DecodeError::InvalidKeyValuePair));
+    // Extra key.
+    let mut extra = pair(&INT1, &INT2);
+    extra.pop();
+    extra.extend_from_slice(&[0x01, b'x', 0x00, 0x00]);
+    assert_eq!(decode(&kvarray(&[extra])), Err(DecodeError::InvalidKeyValuePair));
+    // k twice.
+    let mut twice = pair(&INT1, &INT2);
+    twice.pop();
+    twice.extend_from_slice(&[0x01, b'k', 0x00, 0x00]);
+    assert_eq!(decode(&kvarray(&[twice])), Err(DecodeError::InvalidKeyValuePair));
+    // Sentinel in the value position of k: no key value.
+    assert_eq!(decode(&kvarray(&[vec![0x80, 0x01, b'k', 0xFF]])), Err(DecodeError::InvalidKeyValuePair));
+}
+
+#[test]
+fn kvarray_duplicate_keys_rejected_on_decode() {
+    let dup = kvarray(&[pair(&INT1, &INT1), pair(&INT1, &INT2)]);
+    assert_eq!(decode(&dup), Err(DecodeError::DuplicateMapKey));
+    // Decimal keys compare by canonical string: "1.50" == "1.5".
+    let d1 = hex("12 04 00 00 00 00 00 00 00 31 2E 35 30");
+    let d2 = hex("12 03 00 00 00 00 00 00 00 31 2E 35");
+    assert_eq!(decode(&kvarray(&[pair(&d1, &INT1), pair(&d2, &INT2)])), Err(DecodeError::DuplicateMapKey));
+    // Object keys with the same entries written in a different order are equal.
+    let o1 = hex("80 01 61 04 01 00 00 00 00 00 00 00 01 62 04 02 00 00 00 00 00 00 00 00");
+    let o2 = hex("80 01 62 04 02 00 00 00 00 00 00 00 01 61 04 01 00 00 00 00 00 00 00 00");
+    assert_eq!(decode(&kvarray(&[pair(&o1, &INT1), pair(&o2, &INT2)])), Err(DecodeError::DuplicateMapKey));
+    // Int64 1 and UInt64 1 are different Snowed types: distinct keys.
+    let u1 = hex("05 01 00 00 00 00 00 00 00");
+    assert!(decode(&kvarray(&[pair(&INT1, &INT1), pair(&u1, &INT2)])).is_ok());
+}
+
+#[test]
+fn kvarray_duplicate_keys_rejected_on_encode() {
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::Int64(1), SnowedValue::Null),
+        (SnowedValue::Int64(1), SnowedValue::Null),
+    ]);
+    assert_eq!(encode(&v), Err(EncodeError::DuplicateMapKey));
+    // Decimals compare canonically.
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::Decimal("1.50".into()), SnowedValue::Null),
+        (SnowedValue::Decimal("1.5".into()), SnowedValue::Null),
+    ]);
+    assert_eq!(encode(&v), Err(EncodeError::DuplicateMapKey));
+}
+
+#[test]
+fn kvarray_pairs_count_toward_depth() {
+    // Root Key-Value Array (depth 1), pair Object (depth 2), Array value (depth 3).
+    let v = SnowedValue::KeyValueArray(vec![(SnowedValue::Null, SnowedValue::Array(vec![]))]);
+    assert!(encode_with_max_depth(&v, 3).is_ok());
+    assert_eq!(encode_with_max_depth(&v, 2), Err(EncodeError::DepthLimitExceeded));
+    let bytes = encode(&v).unwrap();
+    assert!(decode_with_max_depth(&bytes, 3).is_ok());
+    assert_eq!(decode_with_max_depth(&bytes, 2), Err(DecodeError::DepthLimitExceeded));
+    // A scalar value inside a pair needs only two levels.
+    let flat = encode(&SnowedValue::KeyValueArray(vec![(SnowedValue::Null, SnowedValue::Null)])).unwrap();
+    assert!(decode_with_max_depth(&flat, 2).is_ok());
+    assert_eq!(decode_with_max_depth(&flat, 1), Err(DecodeError::DepthLimitExceeded));
+}
+
+#[test]
+fn kvarray_debug_output() {
+    let v = SnowedValue::KeyValueArray(vec![(SnowedValue::Int64(1), SnowedValue::Null)]);
+    assert_eq!(format!("{v:?}"), "KeyValueArray([(Int64(1), Null)])");
 }

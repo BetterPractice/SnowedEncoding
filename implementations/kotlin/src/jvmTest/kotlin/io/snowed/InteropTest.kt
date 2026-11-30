@@ -202,32 +202,88 @@ class InteropTest {
     // ── 10: empty keys ────────────────────────────────────────────────────────
 
     @Test fun emptyKeyRejected() {
-        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(mapOf("" to 1, "z" to 2)) }
+        // Object (record) keys: 1–255 bytes.
         assertFailsWith<SnowedEncodeException> { f.encodeToByteArray<SnowedValue>(SnowedValue.Object(mapOf("" to SnowedValue.Null))) }
-        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(mapOf("x".repeat(256) to 1)) }
-        f.encodeToByteArray(mapOf("x".repeat(255) to 1))
+        assertFailsWith<SnowedEncodeException> {
+            f.encodeToByteArray<SnowedValue>(SnowedValue.Object(mapOf("x".repeat(256) to SnowedValue.Null)))
+        }
+        f.encodeToByteArray<SnowedValue>(SnowedValue.Object(mapOf("x".repeat(255) to SnowedValue.Null)))
+        // Map keys are values (0x41): an empty or 300-byte String key is fine.
+        val m = mapOf("" to 1, "x".repeat(300) to 2)
+        assertEquals(m, f.decodeFromByteArray<Map<String, Int>>(f.encodeToByteArray(m)))
     }
 
     // ── 11: map keys ──────────────────────────────────────────────────────────
 
-    @Test fun mapKeyTypes() {
-        val e = WithEnumMap(mapOf(RColor.Red to 1, RColor.Green to 2))
-        val decoded = f.decodeFromByteArray<WithEnumMap>(f.encodeToByteArray(e))
-        assertEquals(e, decoded)
-        assertIs<RColor>(decoded.m.keys.first())
+    @Test fun mapsAreKeyValueArrays() {
+        // Keys keep their type (§5.11.1): Int key 1 is Int64 1, not "1".
         val i = WithIntMap(mapOf(1 to "a", -5 to "b"))
         assertEquals(i, f.decodeFromByteArray(f.encodeToByteArray(i)))
-        assertEquals(setOf("1", "-5"), (tree(f.encodeToByteArray(i)) as SnowedValue.Object).entries["m"]!!
-            .let { (it as SnowedValue.Object).entries.keys })
+        assertEquals(
+            SnowedValue.KeyValueArray(listOf(
+                SnowedValue.Int64(1) to SnowedValue.Str("a"), SnowedValue.Int64(-5) to SnowedValue.Str("b"))),
+            (tree(f.encodeToByteArray(i)) as SnowedValue.Object).entries["m"],
+        )
+        assertEquals("41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 03 00 FF",
+            f.encodeToByteArray(mapOf(1L to true)).toHex())
+        // String keys too, and the empty map.
+        assertEquals("41 FF", f.encodeToByteArray(emptyMap<String, Int>()).toHex())
+        assertIs<SnowedValue.KeyValueArray>(tree(f.encodeToByteArray(mapOf("a" to 1))))
+        // Any key type round-trips.
+        val e = WithEnumMap(mapOf(RColor.Red to 1, RColor.Green to 2))
+        assertEquals(e, f.decodeFromByteArray(f.encodeToByteArray(e)))
         val u = WithULongMap(mapOf(ULong.MAX_VALUE to "max"))
         assertEquals(u, f.decodeFromByteArray(f.encodeToByteArray(u)))
+        val d = mapOf(1.5 to 1, -0.0 to 2)
+        assertEquals(d, f.decodeFromByteArray<Map<Double, Int>>(f.encodeToByteArray(d)))
+        val uuidKey = mapOf(SnowedUuid(ByteArray(16) { it.toByte() }) to "u")
+        assertEquals(uuidKey, f.decodeFromByteArray<Map<SnowedUuid, String>>(f.encodeToByteArray(uuidKey)))
+        val pointKey = mapOf(Point(1, 2) to "p")
+        assertEquals(pointKey, f.decodeFromByteArray<Map<Point, String>>(f.encodeToByteArray(pointKey)))
+    }
+
+    @Test fun mapsReadObjectsToo() {
+        // Data written as an Object (e.g. by Python, or before 0x41) reads into a map.
+        val bytes = obj("m" to SnowedValue.Object(mapOf("Red" to SnowedValue.Int64(1))))
+        assertEquals(WithEnumMap(mapOf(RColor.Red to 1)), f.decodeFromByteArray(bytes))
+        assertEquals(mapOf("a" to 1), f.decodeFromByteArray<Map<String, Int>>(obj("a" to SnowedValue.Int64(1))))
+        assertEquals(emptyMap(), f.decodeFromByteArray<Map<Int, Int>>(hex("80 00")))
+        // A non-empty Object can't become Int keys: "1" is a String.
+        assertFailsWith<SnowedDecodeException> {
+            f.decodeFromByteArray<Map<Int, String>>(obj("1" to SnowedValue.Str("a")))
+        }
         assertFailsWith<SnowedDecodeException> {
             f.decodeFromByteArray<WithEnumMap>(obj("m" to SnowedValue.Object(mapOf("Blue" to SnowedValue.Int64(1)))))
         }
+    }
+
+    @Test fun recordsReadStringKeyedKeyValueArrays() {
+        fun kv(vararg pairs: Pair<String, SnowedValue>) = f.encodeToByteArray<SnowedValue>(
+            SnowedValue.KeyValueArray(pairs.map { SnowedValue.Str(it.first) to it.second }))
+        assertEquals(WithDefault("a", false),
+            f.decodeFromByteArray(kv("name" to SnowedValue.Str("a"), "enabled" to SnowedValue.Bool(false))))
+        // Keys are NFC-normalized to match field names, and NFC collisions are errors.
+        @Serializable data class Cafe(val café: Int)
+        assertEquals(Cafe(1), f.decodeFromByteArray(kv("cafe\u0301" to SnowedValue.Int64(1))))
         assertFailsWith<SnowedDecodeException> {
-            f.decodeFromByteArray<WithIntMap>(obj("m" to SnowedValue.Object(mapOf("x" to SnowedValue.Str("a")))))
+            f.decodeFromByteArray<Cafe>(kv("caf\u00e9" to SnowedValue.Int64(1), "cafe\u0301" to SnowedValue.Int64(2)))
         }
-        assertFailsWith<SnowedEncodeException> { f.encodeToByteArray(mapOf(1.5 to 1)) }
+        // A non-String key can't name a field.
+        assertFailsWith<SnowedDecodeException> {
+            f.decodeFromByteArray<WithInt>(f.encodeToByteArray<SnowedValue>(
+                SnowedValue.KeyValueArray(listOf(SnowedValue.Int64(1) to SnowedValue.Int64(2)))))
+        }
+        // Polymorphic records too.
+        assertEquals(RCircle(2.5), f.decodeFromByteArray<RShape>(
+            kv("type" to SnowedValue.Str("circle"), "radius" to SnowedValue.Float64(2.5))))
+    }
+
+    @Test fun keysEqualInKotlinButDifferentOnTheWireFail() {
+        // Int64 1 and UInt64 1 are different wire keys but the same Long.
+        val bytes = f.encodeToByteArray<SnowedValue>(SnowedValue.KeyValueArray(listOf(
+            SnowedValue.Int64(1) to SnowedValue.Str("a"), SnowedValue.UInt64(1u) to SnowedValue.Str("b"))))
+        assertEquals(2, (f.decodeFromByteArray<SnowedValue>(bytes) as SnowedValue.KeyValueArray).pairs.size)
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<Map<Long, String>>(bytes) }
     }
 
     // ── 12, 24: consistent coercion at every level ────────────────────────────

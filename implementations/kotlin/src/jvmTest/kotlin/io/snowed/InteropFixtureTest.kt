@@ -27,8 +27,10 @@ import kotlin.test.fail
     val rating: Byte?,
     val enabled: Boolean = true,
     val kind: SongKind,
+    val playsByYear: Map<Long, UInt>,
+    val ratings: Map<String, Long>,
 ) {
-    private fun fields() = listOf(id, title, plays, bpm, artwork.toList(), addedAt, price, tags, rating, enabled, kind)
+    private fun fields() = listOf(id, title, plays, bpm, artwork.toList(), addedAt, price, tags, rating, enabled, kind, playsByYear, ratings)
     override fun equals(other: Any?) = other is Song && fields() == other.fields()
     override fun hashCode() = title.hashCode()
 }
@@ -48,7 +50,14 @@ class InteropFixtureTest {
         SnowedUuid.parse("550e8400-e29b-41d4-a716-446655440000"), "Blue Monk", 4_000_000_000u, 92.5,
         byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte()), SnowedDateTime(1_700_000_000_500.0),
         SnowedDecimal("1.25"), listOf("jazz", "piano"), rating, true, SongKind.cover,
+        linkedMapOf(2023L to 10u, 2024L to 20u), linkedMapOf("alice" to 5L, "bob" to 4L),
     )
+
+    @Test fun dumpForFixtures() {
+        if (System.getenv("SNOWED_DUMP_FIXTURES") == null) return
+        for (r in listOf<Byte?>(4, null)) println("FIXTURE kotlin rating=$r " +
+            snowed.encodeToByteArray(song(r)).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) })
+    }
 
     private fun JsonObject.rating(): Byte? = this["rating"].let { if (it == null || it is JsonNull) null else it.jsonPrimitive.int.toByte() }
     private fun JsonObject.hex() = this["hex"]!!.jsonPrimitive.content

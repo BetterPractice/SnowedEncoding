@@ -16,6 +16,8 @@ private struct Song: Codable, Equatable {
     var rating: Int8?
     var enabled: Bool = true
     var kind: Kind
+    var playsByYear: [Int: UInt32]
+    var ratings: [String: Int]
 }
 
 private struct Fixture: Decodable {
@@ -39,7 +41,8 @@ private func loadFixtures() throws -> [Fixture] {
 private func song(rating: Int8?) -> Song {
     Song(id: UUID(uuidString: "550E8400-E29B-41D4-A716-446655440000")!, title: "Blue Monk", plays: 4_000_000_000,
          bpm: 92.5, artwork: Data([0xDE, 0xAD, 0xBE, 0xEF]), addedAt: Date(timeIntervalSince1970: 1_700_000_000.5),
-         price: Decimal(string: "1.25")!, tags: ["jazz", "piano"], rating: rating, kind: .cover)
+         price: Decimal(string: "1.25")!, tags: ["jazz", "piano"], rating: rating, kind: .cover,
+         playsByYear: [2023: 10, 2024: 20], ratings: ["alice": 5, "bob": 4])
 }
 
 /// Typed fixtures shared with Kotlin (see `tests/interop/README.md`).
@@ -53,6 +56,12 @@ struct InteropFixtureTests {
             let decoded = try SnowedDecoder().decode(Song.self, from: fx.bytes)
             #expect(decoded == song(rating: fx.rating), "\(fx.name)")
         }
+    }
+
+    @Test func dumpForFixtures() throws {
+        guard ProcessInfo.processInfo.environment["SNOWED_DUMP_FIXTURES"] != nil else { return }
+        let hex = try SnowedEncoder().encode(song(rating: nil)).map { String(format: "%02X", $0) }.joined(separator: " ")
+        print("FIXTURE swift rating=nil \(hex)")
     }
 
     @Test func encoderStillWritesSwiftFixtures() throws {

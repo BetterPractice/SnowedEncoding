@@ -257,6 +257,7 @@ fn decimal_roundtrip() {
 
 // --- UUID ---
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SnowedUuid([u8; 16]);
 
 impl Serialize for SnowedUuid {
@@ -508,29 +509,51 @@ fn btreemap_roundtrip() {
     m.insert("alpha".to_string(), 1i64);
     m.insert("beta".to_string(), -2i64);
     let bytes = to_bytes(&m).unwrap();
-    assert_eq!(bytes[0], 0x80); // Object
+    assert_eq!(bytes[0], 0x41); // Key-Value Array: maps aren't records (§5.11.1)
     let back: BTreeMap<String, i64> = from_bytes(&bytes).unwrap();
     assert_eq!(back, m);
+}
+
+/// A struct with one field named at run time, for field names that
+/// `#[serde(rename)]` can't build.
+struct OneField(&'static str);
+
+impl Serialize for OneField {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("OneField", 1)?;
+        st.serialize_field(self.0, &1i64)?;
+        st.end()
+    }
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
 }
 
 // ── Serializer error: key exceeds 255 bytes ───────────────────────────────────
 
 #[test]
 fn error_key_too_long() {
+    assert!(to_bytes(&OneField(leak("x".repeat(256)))).is_err());
+}
+
+#[test]
+fn map_string_key_has_no_length_limit() {
     use std::collections::BTreeMap;
-    let mut m = BTreeMap::new();
-    m.insert("x".repeat(256), 0i64);
-    assert!(to_bytes(&m).is_err());
+    let m = BTreeMap::from([("x".repeat(256), 0i64)]);
+    let back: BTreeMap<String, i64> = from_bytes(&to_bytes(&m).unwrap()).unwrap();
+    assert_eq!(back, m);
 }
 
 // ── Serializer error: empty key ───────────────────────────────────────────────
 
 #[test]
-fn error_empty_map_key() {
+fn map_empty_string_key_is_a_value() {
     use std::collections::BTreeMap;
-    let mut m = BTreeMap::new();
-    m.insert(String::new(), 0i64);
-    assert!(to_bytes(&m).is_err());
+    let m = BTreeMap::from([(String::new(), 0i64)]);
+    let back: BTreeMap<String, i64> = from_bytes(&to_bytes(&m).unwrap()).unwrap();
+    assert_eq!(back, m);
 }
 
 #[derive(Serialize)]
@@ -819,22 +842,27 @@ mod normalization {
     fn encode_nfc_and_nfd_forms_collide() {
         let err = to_bytes(&CollidingFields { a: 1, b: 2 }).unwrap_err();
         assert!(err.to_string().contains("collide"), "{err}");
+    }
+
+    #[test]
+    fn map_string_keys_are_not_normalized() {
+        // Map keys are values (§5.11.1): NFC and NFD forms are distinct keys.
         let map = BTreeMap::from([(NFC_E_ACUTE.to_string(), 1), (NFD_E_ACUTE.to_string(), 2)]);
-        assert!(to_bytes(&map).is_err());
+        let back: BTreeMap<String, i64> = from_bytes(&to_bytes(&map).unwrap()).unwrap();
+        assert_eq!(back, map);
         let map = BTreeMap::from([("K".to_string(), 1), ("\u{212A}".to_string(), 2)]);
-        assert!(to_bytes(&map).is_err());
+        let back: BTreeMap<String, i64> = from_bytes(&to_bytes(&map).unwrap()).unwrap();
+        assert_eq!(back, map);
     }
 
     #[test]
     fn encode_key_length_judged_after_normalization() {
         // 300 bytes as written, 200 in NFC.
-        let map = BTreeMap::from([(NFD_E_ACUTE.repeat(100), 1i64)]);
-        let bytes = to_bytes(&map).unwrap();
+        let bytes = to_bytes(&OneField(leak(NFD_E_ACUTE.repeat(100)))).unwrap();
         let back: BTreeMap<String, i64> = from_bytes(&bytes).unwrap();
         assert_eq!(back, BTreeMap::from([(NFC_E_ACUTE.repeat(100), 1)]));
         // 255 bytes as written, 510 in NFC.
-        let map = BTreeMap::from([("\u{958}".repeat(85), 1i64)]);
-        assert!(to_bytes(&map).is_err());
+        assert!(to_bytes(&OneField(leak("\u{958}".repeat(85)))).is_err());
     }
 
     #[test]
@@ -1020,4 +1048,337 @@ fn encode_many_distinct_keys_is_fine() {
     let nested = BTreeMap::from([("a".to_string(), BTreeMap::from([("a".to_string(), 1i64)]))]);
     let pair = (nested.clone(), nested);
     assert!(to_bytes(&pair).is_ok());
+}
+
+// ── Maps as Key-Value Arrays, records as Objects (§5.11.1) ────────────────────
+
+mod kvarray {
+    use super::*;
+    use snowed::{decode, encode, SnowedValue};
+    use std::collections::{BTreeMap, HashMap};
+
+    fn hex(s: &str) -> Vec<u8> {
+        s.split_whitespace().map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
+    }
+
+    fn string(s: &str) -> Vec<u8> {
+        let mut out = vec![0x11u8];
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    fn int(i: i64) -> Vec<u8> {
+        let mut out = vec![0x04u8];
+        out.extend_from_slice(&i.to_le_bytes());
+        out
+    }
+
+    fn pair(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x80, 0x01, b'k'];
+        out.extend_from_slice(key);
+        out.extend_from_slice(&[0x01, b'v']);
+        out.extend_from_slice(value);
+        out.push(0x00);
+        out
+    }
+
+    fn kv(pairs: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0x41];
+        for p in pairs {
+            out.extend_from_slice(p);
+        }
+        out.push(0xFF);
+        out
+    }
+
+    fn round_trip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: &T) -> Vec<u8> {
+        let bytes = to_bytes(v).unwrap();
+        assert_eq!(&from_bytes::<T>(&bytes).unwrap(), v);
+        bytes
+    }
+
+    #[test]
+    fn int_keyed_map_matches_spec_example() {
+        let m = BTreeMap::from([(1i64, "one".to_string()), (2, "two".to_string())]);
+        let bytes = round_trip(&m);
+        assert_eq!(
+            bytes,
+            hex("41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 \
+                 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 FF")
+        );
+        // The dynamic decoder sees the same map.
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            SnowedValue::KeyValueArray(vec![
+                (SnowedValue::Int64(1), SnowedValue::String("one".into())),
+                (SnowedValue::Int64(2), SnowedValue::String("two".into())),
+            ])
+        );
+    }
+
+    #[test]
+    fn string_keyed_map_is_a_kvarray() {
+        let m = BTreeMap::from([("a".to_string(), 1i64)]);
+        let bytes = round_trip(&m);
+        assert_eq!(bytes, kv(&[pair(&string("a"), &int(1))]));
+        let empty: BTreeMap<String, i64> = BTreeMap::new();
+        assert_eq!(round_trip(&empty), [0x41, 0xFF]);
+        let hm: HashMap<String, i64> = HashMap::from([("x".into(), 1), ("y".into(), 2)]);
+        assert_eq!(round_trip(&hm)[0], 0x41);
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Hash)]
+    enum Color {
+        Red,
+        Green,
+    }
+
+    #[test]
+    fn enum_keyed_map() {
+        let m = BTreeMap::from([(Color::Red, 1i64), (Color::Green, 2)]);
+        let bytes = round_trip(&m);
+        assert_eq!(bytes, kv(&[pair(&string("Red"), &int(1)), pair(&string("Green"), &int(2))]));
+    }
+
+    #[test]
+    fn uuid_keyed_map() {
+        let a = SnowedUuid([1; 16]);
+        let b = SnowedUuid([2; 16]);
+        let m = BTreeMap::from([(a, 1i64), (b, 2)]);
+        let bytes = round_trip(&m);
+        match decode(&bytes).unwrap() {
+            SnowedValue::KeyValueArray(pairs) => {
+                assert_eq!(pairs[0].0, SnowedValue::Uuid([1; 16]));
+                assert_eq!(pairs[1].0, SnowedValue::Uuid([2; 16]));
+            }
+            other => panic!("expected KeyValueArray, got {other:?}"),
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
+    struct Coord {
+        x: i64,
+        y: i64,
+    }
+
+    #[test]
+    fn struct_and_tuple_keyed_maps() {
+        let m = BTreeMap::from([(Coord { x: 1, y: 2 }, "a".to_string()), (Coord { x: 3, y: 4 }, "b".to_string())]);
+        let bytes = round_trip(&m);
+        match decode(&bytes).unwrap() {
+            SnowedValue::KeyValueArray(pairs) => assert!(matches!(pairs[0].0, SnowedValue::Object(_))),
+            other => panic!("expected KeyValueArray, got {other:?}"),
+        }
+        let t = BTreeMap::from([((1i64, "a".to_string()), true), ((1, "b".to_string()), false)]);
+        round_trip(&t);
+        // Nested maps.
+        let n = BTreeMap::from([(1i64, BTreeMap::from([(2i64, 3i64)]))]);
+        round_trip(&n);
+    }
+
+    #[test]
+    fn records_stay_objects() {
+        assert_eq!(to_bytes(&Coord { x: 1, y: 2 }).unwrap()[0], 0x80);
+    }
+
+    #[test]
+    fn map_reads_object_form() {
+        let obj = object_with_raw_keys(&[(b"a", 1), (b"b", 2)]);
+        let m: BTreeMap<String, i64> = from_bytes(&obj).unwrap();
+        assert_eq!(m, BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)]));
+        let m: BTreeMap<Color, i64> = from_bytes(&object_with_raw_keys(&[(b"Red", 1)])).unwrap();
+        assert_eq!(m, BTreeMap::from([(Color::Red, 1)]));
+        // An empty Object is an empty map of any key type.
+        let m: BTreeMap<i64, i64> = from_bytes(&[0x80, 0x00]).unwrap();
+        assert!(m.is_empty());
+        let m: BTreeMap<Coord, i64> = from_bytes(&[0x80, 0x00]).unwrap();
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn record_reads_string_keyed_kvarray() {
+        let bytes = kv(&[pair(&string("y"), &int(2)), pair(&string("x"), &int(1))]);
+        assert_eq!(from_bytes::<Coord>(&bytes).unwrap(), Coord { x: 1, y: 2 });
+        // Unknown keys are skipped, as for an Object.
+        let bytes = kv(&[pair(&string("x"), &int(1)), pair(&string("z"), &kv(&[])), pair(&string("y"), &int(2))]);
+        assert_eq!(from_bytes::<Coord>(&bytes).unwrap(), Coord { x: 1, y: 2 });
+        // A non-String key is an error.
+        let bytes = kv(&[pair(&int(1), &int(1))]);
+        assert!(from_bytes::<Coord>(&bytes).is_err());
+        // Duplicate String keys are an error.
+        let bytes = kv(&[pair(&string("x"), &int(1)), pair(&string("x"), &int(2)), pair(&string("y"), &int(2))]);
+        assert!(from_bytes::<Coord>(&bytes).is_err());
+    }
+
+    #[cfg(feature = "unicode-normalization")]
+    #[test]
+    fn record_from_kvarray_normalizes_keys() {
+        let bytes = kv(&[pair(&string(NFD_E_ACUTE), &int(7))]);
+        assert_eq!(from_bytes::<NfcField>(&bytes).unwrap(), NfcField { e: 7 });
+        // NFC and NFD forms of one key collide.
+        let bytes = kv(&[pair(&string(NFC_E_ACUTE), &int(1)), pair(&string(NFD_E_ACUTE), &int(2))]);
+        let err = from_bytes::<NfcField>(&bytes).unwrap_err();
+        assert!(err.to_string().contains("NFC"), "{err}");
+        // ...but are distinct keys to a map.
+        let m: BTreeMap<String, i64> = from_bytes(&bytes).unwrap();
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn v_before_k() {
+        let mut p = vec![0x80, 0x01, b'v'];
+        p.extend_from_slice(&string("one"));
+        p.extend_from_slice(&[0x01, b'k']);
+        p.extend_from_slice(&int(1));
+        p.push(0x00);
+        let m: BTreeMap<i64, String> = from_bytes(&kv(&[p.clone(), pair(&int(2), &string("two"))])).unwrap();
+        assert_eq!(m, BTreeMap::from([(1, "one".to_string()), (2, "two".to_string())]));
+        // Record, too.
+        let mut q = vec![0x80, 0x01, b'v'];
+        q.extend_from_slice(&int(5));
+        q.extend_from_slice(&[0x01, b'k']);
+        q.extend_from_slice(&string("x"));
+        q.push(0x00);
+        assert_eq!(from_bytes::<Coord>(&kv(&[q, pair(&string("y"), &int(6))])).unwrap(), Coord { x: 5, y: 6 });
+    }
+
+    #[test]
+    fn invalid_pairs() {
+        type M = BTreeMap<i64, i64>;
+        assert!(from_bytes::<M>(&kv(&[int(1)])).is_err()); // not an Object
+        let mut no_v = vec![0x80, 0x01, b'k'];
+        no_v.extend_from_slice(&int(1));
+        no_v.push(0x00);
+        assert!(from_bytes::<M>(&kv(&[no_v])).is_err());
+        let mut no_k = vec![0x80, 0x01, b'v'];
+        no_k.extend_from_slice(&int(1));
+        no_k.push(0x00);
+        assert!(from_bytes::<M>(&kv(&[no_k])).is_err());
+        let mut extra = pair(&int(1), &int(2));
+        extra.pop();
+        extra.extend_from_slice(&[0x01, b'x', 0x00, 0x00]);
+        assert!(from_bytes::<M>(&kv(&[extra])).is_err());
+        assert!(from_bytes::<M>(&kv(&[vec![0x80, 0x00]])).is_err());
+    }
+
+    #[test]
+    fn duplicate_keys_on_the_wire_are_errors() {
+        let bytes = kv(&[pair(&int(1), &int(1)), pair(&int(1), &int(2))]);
+        assert!(from_bytes::<BTreeMap<i64, i64>>(&bytes).is_err());
+        let bytes = kv(&[pair(&string("a"), &int(1)), pair(&string("a"), &int(2))]);
+        assert!(from_bytes::<HashMap<String, i64>>(&bytes).is_err());
+        // Object keys compare by content, not field order.
+        let a = hex("80 01 78 04 01 00 00 00 00 00 00 00 01 79 04 02 00 00 00 00 00 00 00 00");
+        let b = hex("80 01 79 04 02 00 00 00 00 00 00 00 01 78 04 01 00 00 00 00 00 00 00 00");
+        let bytes = kv(&[pair(&a, &int(1)), pair(&b, &int(2))]);
+        assert!(from_bytes::<BTreeMap<Coord, i64>>(&bytes).is_err());
+    }
+
+    #[test]
+    fn duplicate_keys_by_platform_equality_are_not_detected() {
+        // Documented gap: Int64 1 and UInt64 1 are distinct Snowed keys, but
+        // both are `1u64`. Serde gives the deserializer no view of the target
+        // map, so the later value replaces the earlier one.
+        let u1 = hex("05 01 00 00 00 00 00 00 00");
+        let bytes = kv(&[pair(&int(1), &int(1)), pair(&u1, &int(2))]);
+        assert!(decode(&bytes).is_ok());
+        let m: BTreeMap<u64, i64> = from_bytes(&bytes).unwrap();
+        assert_eq!(m, BTreeMap::from([(1, 2)]));
+    }
+
+    #[derive(Serialize)]
+    struct CoordYX {
+        y: i64,
+        x: i64,
+    }
+
+    /// A map with two equal keys, as a buggy hand-written impl might write.
+    struct DupKeys;
+    impl Serialize for DupKeys {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = s.serialize_map(None)?;
+            m.serialize_entry(&Coord { x: 1, y: 2 }, &1)?;
+            // Same Object, fields written in another order.
+            m.serialize_entry(&CoordYX { y: 2, x: 1 }, &2)?;
+            m.end()
+        }
+    }
+
+    #[test]
+    fn encode_duplicate_structured_key_is_an_error() {
+        assert!(to_bytes(&DupKeys).is_err());
+        // Decimal keys compare canonically.
+        struct DupDecimal;
+        impl Serialize for DupDecimal {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(None)?;
+                m.serialize_entry(&SnowedDecimal("1.50".into()), &1)?;
+                m.serialize_entry(&SnowedDecimal("1.5".into()), &2)?;
+                m.end()
+            }
+        }
+        assert!(to_bytes(&DupDecimal).is_err());
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Flattened {
+        id: i64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, i64>,
+    }
+
+    #[test]
+    fn flatten_is_written_as_kvarray() {
+        let v = Flattened { id: 1, extra: BTreeMap::from([("a".to_string(), 2)]) };
+        let bytes = round_trip(&v);
+        assert_eq!(bytes[0], 0x41);
+        assert_eq!(bytes, kv(&[pair(&string("id"), &int(1)), pair(&string("a"), &int(2))]));
+        // An Object written by another implementation reads too.
+        let obj = object_with_raw_keys(&[(b"id", 1), (b"a", 2)]);
+        assert_eq!(from_bytes::<Flattened>(&obj).unwrap(), v);
+    }
+
+    #[test]
+    fn serde_map_bytes_match_snowed_value_encode() {
+        let m = BTreeMap::from([(1i64, true)]);
+        let value = SnowedValue::KeyValueArray(vec![(SnowedValue::Int64(1), SnowedValue::Bool(true))]);
+        assert_eq!(to_bytes(&m).unwrap(), encode(&value).unwrap());
+    }
+
+    #[test]
+    fn pairs_count_toward_depth() {
+        use snowed::serde::{Deserializer, Serializer};
+        // Map (1) → pair (2) → Vec value (3).
+        let m = BTreeMap::from([(1i64, vec![1i64])]);
+        let mut s = Serializer::with_max_depth(2);
+        assert!(m.serialize(&mut s).is_err());
+        let mut s = Serializer::with_max_depth(3);
+        m.serialize(&mut s).unwrap();
+        let bytes = s.into_bytes();
+        let mut d = Deserializer::with_max_depth(&bytes, 2);
+        assert!(BTreeMap::<i64, Vec<i64>>::deserialize(&mut d).is_err());
+        let mut d = Deserializer::with_max_depth(&bytes, 3);
+        assert_eq!(BTreeMap::<i64, Vec<i64>>::deserialize(&mut d).unwrap(), m);
+        // v before k: the skipped value is depth-checked too.
+        let mut p = vec![0x80, 0x01, b'v', 0x40];
+        p.extend_from_slice(&int(1));
+        p.extend_from_slice(&[0xFF, 0x01, b'k']);
+        p.extend_from_slice(&int(1));
+        p.push(0x00);
+        let bytes = kv(&[p]);
+        let mut d = Deserializer::with_max_depth(&bytes, 2);
+        assert!(BTreeMap::<i64, Vec<i64>>::deserialize(&mut d).is_err());
+        let mut d = Deserializer::with_max_depth(&bytes, 3);
+        assert_eq!(BTreeMap::<i64, Vec<i64>>::deserialize(&mut d).unwrap(), m);
+    }
+
+    #[test]
+    fn deserialize_any_reads_kvarray_as_map() {
+        let bytes = kv(&[pair(&string("a"), &int(1))]);
+        let v: serde_json::Value = from_bytes(&bytes).unwrap();
+        assert_eq!(v, serde_json::json!({"a": 1}));
+    }
 }

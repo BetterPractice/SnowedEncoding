@@ -73,8 +73,8 @@
     },
     {
       "name": "unknown_array_range",
-      "description": "0x41 rounds down to Array",
-      "hex": "41 03 FF",
+      "description": "0x42 (first unassigned Array subtype) rounds down to Array",
+      "hex": "42 03 FF",
       "decoded": {
         "type": "array",
         "value": [

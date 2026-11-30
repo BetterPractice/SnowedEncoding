@@ -544,10 +544,16 @@ func nestedSlices(depth int) any {
 	return v
 }
 
+// nestedMaps nests maps to the given container depth. Each map is a
+// Key-Value Array plus a pair Object, so it counts as two levels (§7.2); an
+// odd depth adds a slice at the root.
 func nestedMaps(depth int) any {
 	var v any = 1
-	for range depth {
+	for i := 0; i+2 <= depth; i += 2 {
 		v = map[string]any{"x": v}
+	}
+	if depth%2 == 1 {
+		v = []any{v}
 	}
 	return v
 }
@@ -656,8 +662,12 @@ func TestEncodeEmptyKeyRejected(t *testing.T) {
 	if _, err := snowed.Marshal(snowed.ObjectValue(map[string]snowed.Value{"": snowed.NullValue()})); err == nil {
 		t.Error("expected error for empty object key")
 	}
-	if _, err := snowed.Marshal(map[string]int{"": 1}); err == nil {
-		t.Error("expected error for empty map key")
+	// Map keys are values, not object keys (§5.11.1): the empty string is
+	// an ordinary String key.
+	var m map[string]int
+	mustUnmarshal(t, mustMarshal(t, map[string]int{"": 1}), &m)
+	if len(m) != 1 || m[""] != 1 {
+		t.Errorf("empty map key: got %v", m)
 	}
 }
 

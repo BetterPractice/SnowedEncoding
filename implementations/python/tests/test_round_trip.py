@@ -486,9 +486,11 @@ class TestObject:
         v = {"a": {"b": {"c": None}}}
         assert rt(v) == v
 
-    def test_non_string_key_raises(self):
-        with pytest.raises(SnowedEncodeError):
-            snowed.dumps({1: "value"})
+    def test_non_string_key_writes_key_value_array(self):
+        # A dict with a non-str key is a map (§5.11.1), not an Object.
+        data = snowed.dumps({1: "value"})
+        assert data[0] == 0x41
+        assert snowed.loads(data) == snowed.Map({1: "value"})
 
     def test_key_too_long_raises(self):
         with pytest.raises(SnowedEncodeError):
@@ -896,9 +898,9 @@ class TestErrors:
         with pytest.raises(SnowedEncodeError):
             snowed.dumps(object())
 
-    def test_encode_non_str_dict_key_raises(self):
+    def test_encode_unencodable_dict_key_raises(self):
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps({42: "value"})
+            snowed.dumps({object(): "value"})
 
     def test_int64_overflow_raises(self):
         with pytest.raises(SnowedEncodeError):

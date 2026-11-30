@@ -1,4 +1,8 @@
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
 
 use crate::keys::{canonical_decimal, normalize_key, NormalizeError};
 use crate::{SnowedValue, DEFAULT_MAX_DEPTH};
@@ -23,6 +27,10 @@ pub enum EncodeError {
     InvalidDecimal(String),
     /// Arrays and Objects were nested more deeply than the maximum depth (§7.2).
     DepthLimitExceeded,
+    /// Two pairs in one Key-Value Array have equal keys (§5.11.1): equal by
+    /// Snowed type and value, which for Object keys inside a key means equal
+    /// after NFC normalization.
+    DuplicateMapKey,
 }
 
 /// Encodes a [`SnowedValue`] into Snowed binary format.
@@ -32,7 +40,9 @@ pub enum EncodeError {
 /// output. Decimal text is validated and written in canonical form (§5.9).
 /// Fails if an Object key is empty or longer than 255 UTF-8 bytes after
 /// normalization (§6), if two keys collide after normalization, if a Decimal
-/// isn't a finite decimal in plain notation, or with [`EncodeError::DepthLimitExceeded`] if
+/// isn't a finite decimal in plain notation, if two pairs of a
+/// [`SnowedValue::KeyValueArray`] have equal keys
+/// ([`EncodeError::DuplicateMapKey`]; §5.11.1), or with [`EncodeError::DepthLimitExceeded`] if
 /// containers are nested deeper than [`DEFAULT_MAX_DEPTH`] (§7.2), so the
 /// output is always accepted by [`crate::decode`].
 pub fn encode(value: &SnowedValue) -> Result<Vec<u8>, EncodeError> {
@@ -122,6 +132,29 @@ fn append_value(value: &SnowedValue, out: &mut Vec<u8>, remaining: usize) -> Res
             out.push(0xFF);
         }
 
+        SnowedValue::KeyValueArray(pairs) => {
+            let remaining = remaining.checked_sub(1).ok_or(EncodeError::DepthLimitExceeded)?;
+            out.push(0x41);
+            // The encoding is canonical (Object keys normalized and sorted,
+            // Decimals canonical), so equal keys (§5.11.1) encode to equal
+            // bytes.
+            let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for (key, val) in pairs {
+                // Each pair is an Object, one level below the Key-Value Array (§7.2).
+                let inner = remaining.checked_sub(1).ok_or(EncodeError::DepthLimitExceeded)?;
+                out.extend_from_slice(&[0x80, 0x01, b'k']);
+                let start = out.len();
+                append_value(key, out, inner)?;
+                if !seen.insert(out[start..].to_vec()) {
+                    return Err(EncodeError::DuplicateMapKey);
+                }
+                out.extend_from_slice(&[0x01, b'v']);
+                append_value(val, out, inner)?;
+                out.push(0x00);
+            }
+            out.push(0xFF);
+        }
+
         SnowedValue::Object(map) => {
             let remaining = remaining.checked_sub(1).ok_or(EncodeError::DepthLimitExceeded)?;
             out.push(0x80);
@@ -183,4 +216,11 @@ impl From<NormalizeError> for EncodeError {
             NormalizeError::NonAsciiWithoutNormalization => EncodeError::NonAsciiKeyWithoutNormalization,
         }
     }
+}
+
+/// The canonical encoding of a map key, used to compare keys by Snowed type
+/// and value (§5.11.1). No depth limit: the key was already depth-checked
+/// as part of the value it came from.
+pub(crate) fn canonical_key(value: &SnowedValue) -> Result<Vec<u8>, EncodeError> {
+    encode_with_max_depth(value, usize::MAX)
 }

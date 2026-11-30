@@ -41,12 +41,37 @@
 //	snowed.UUID      → UUID (0x13)
 //	string + uuid    → UUID (0x13)
 //	slice/array      → Array (0x40)
-//	struct/map       → Object (0x80)
-//	nil pointer      → Null (0x00)
+//	map[K]V          → Key-Value Array (0x41)
+//	struct           → Object (0x80)
+//	nil pointer/map  → Null (0x00)
+//
+// # Maps and records
+//
+// A struct is a record: it is written as an Object (0x80) whose keys are its
+// field names. A map is written as a Key-Value Array (0x41, §5.11.1), with any
+// key type the encoder supports, string keys included. Map keys are ordinary
+// values: an int key stays Int64, and a string key is a String value that is
+// not normalized and has no length limit. Pairs are sorted by their encoded
+// key bytes, so output is deterministic. Two keys that encode to the same
+// value (int(1) and int64(1) in a map[any]V) are an encode error.
+//
+// Decoding is lenient between the forms. A map accepts a Key-Value Array,
+// decoding each key as the map's key type, or an Object, whose keys decode as
+// String values (an empty Object is an empty map of any key type). A key the
+// map already holds by Go equality, such as Float64 0.0 after -0.0, is a
+// decode error. A struct accepts an Object, or a Key-Value Array whose keys
+// are all Strings; those keys are normalized to NFC and matched to field
+// names, and two keys equal after normalization, or a non-String key, are a
+// decode error.
+//
+// A [Value] keeps a Key-Value Array as [TypeKeyValueArray] with its pairs in
+// wire order ([Value].Pairs), so re-encoding writes the same pairs again.
+// Two pairs with equal keys, compared by Snowed type and value, are an error
+// on both decode and encode.
 //
 // # Object keys
 //
-// Map keys and struct field names are converted to Unicode Normalization
+// Struct field names and [Value] object keys are converted to Unicode Normalization
 // Form C (NFC) before they're written, and decoded keys are converted to NFC
 // before they're stored or matched against field names (§6.1). The 1–255 byte
 // key limit applies to the normalized form. Two keys in one object that are

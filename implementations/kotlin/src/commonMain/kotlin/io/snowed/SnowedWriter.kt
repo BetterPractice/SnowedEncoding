@@ -59,6 +59,13 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
     }
 
     fun writeArrayBegin() { enter(); sink.write(0x40) }
+    fun writeKeyValueArrayBegin() { enter(); sink.write(0x41) }
+
+    /** Opens a pair Object of a Key-Value Array and writes its `k` key; the key value follows. */
+    fun writePairKey() { writeObjectBegin(); writeKeyBytes(K) }
+
+    /** Writes the `v` key of the open pair Object; the value follows, then [writeObjectEnd]. */
+    fun writePairValueKey() = writeKeyBytes(V)
     fun writeArrayEnd()   { sink.write(0xFF); depth-- }
 
     fun writeObjectBegin() { enter(); sink.write(0x80) }
@@ -96,6 +103,15 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
                 value.elements.forEach { writeValue(it) }
                 writeArrayEnd()
             }
+            is SnowedValue.KeyValueArray -> {
+                writeKeyValueArrayBegin()
+                for ((k, v) in value.pairs) {
+                    writePairKey(); writeValue(k)
+                    writePairValueKey(); writeValue(v)
+                    writeObjectEnd()
+                }
+                writeArrayEnd()
+            }
             is SnowedValue.Object   -> {
                 writeObjectBegin()
                 // Raw keys are distinct (it's a Map), so a collision needs a key that NFC changes:
@@ -128,6 +144,9 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
         sink.write(header)
     }
 }
+
+private val K = byteArrayOf('k'.code.toByte())
+private val V = byteArrayOf('v'.code.toByte())
 
 internal fun keyCollision(nfc: String) = SnowedEncodeException(
     "Two object keys are both \"${nfc.take(60)}\" after NFC normalization (§6.1)"

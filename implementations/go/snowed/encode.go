@@ -1,11 +1,13 @@
 package snowed
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 )
@@ -143,6 +145,9 @@ func encodeValue(w *encodeState, v Value) error {
 			}
 		}
 		return writeByte(w, 0xFF)
+
+	case TypeKeyValueArray:
+		return encodeKeyValueArray(w, v.Pairs)
 
 	case TypeObject:
 		if err := w.enter(); err != nil {
@@ -333,36 +338,123 @@ func encodeSlice(w *encodeState, v reflect.Value) error {
 	return writeByte(w, 0xFF)
 }
 
+// encodeMap writes a Go map as a Key-Value Array (§5.11.1). Keys of any
+// type the encoder supports are written as ordinary values: a string key is
+// a String value, not an object key, so it isn't normalized and has no length
+// limit. Pairs are sorted by their encoded key bytes for deterministic
+// output. Two keys that are distinct in Go but encode to the same bytes (for
+// example int(1) and int64(1) in a map[any]V) are an error.
 func encodeMap(w *encodeState, v reflect.Value) error {
-	if v.Type().Key().Kind() != reflect.String {
-		return &marshalError{fmt.Sprintf("map key type must be string, got %s", v.Type().Key())}
-	}
 	if err := w.enter(); err != nil {
 		return err
 	}
 	defer w.leave()
-	if err := writeByte(w, 0x80); err != nil {
-		return err
+
+	type entry struct {
+		key []byte
+		val reflect.Value
 	}
-	// Normalize keys to NFC (§6.1) and sort for deterministic output.
-	raw := make([]string, 0, v.Len())
-	for _, k := range v.MapKeys() {
-		raw = append(raw, k.String())
-	}
-	keys, err := normalizeEncodeKeys(raw, "map")
-	if err != nil {
-		return err
-	}
-	keyType := v.Type().Key()
-	for _, k := range keys {
-		if err := writeKey(w, k.nfc); err != nil {
+	entries := make([]entry, 0, v.Len())
+	// Keys sit inside a pair Object, one level below the Key-Value Array.
+	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth}
+	iter := v.MapRange()
+	for iter.Next() {
+		buf := &bytesBuffer{}
+		keyState.Writer = buf
+		if err := encodeReflect(keyState, iter.Key()); err != nil {
 			return err
 		}
-		if err := encodeReflect(w, v.MapIndex(reflect.ValueOf(k.raw).Convert(keyType))); err != nil {
+		entries = append(entries, entry{key: buf.b, val: iter.Value()})
+	}
+	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].key, entries[j].key) < 0 })
+	for i := 1; i < len(entries); i++ {
+		if bytes.Equal(entries[i-1].key, entries[i].key) {
+			return &marshalError{fmt.Sprintf("map %s has two keys that encode to the same value", v.Type())}
+		}
+	}
+
+	if err := writeByte(w, 0x41); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := writePair(w, e.key, func() error { return encodeReflect(w, e.val) }); err != nil {
 			return err
 		}
+	}
+	return writeByte(w, 0xFF)
+}
+
+// writePair writes one pair Object of a Key-Value Array: key k (already
+// encoded) and then the value written by writeValue. It counts the pair
+// Object toward the nesting depth (§7.2).
+func writePair(w *encodeState, key []byte, writeValue func() error) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
+	if _, err := w.Write([]byte{0x80, 0x01, 'k'}); err != nil {
+		return err
+	}
+	if _, err := w.Write(key); err != nil {
+		return err
+	}
+	if _, err := w.Write([]byte{0x01, 'v'}); err != nil {
+		return err
+	}
+	if err := writeValue(); err != nil {
+		return err
 	}
 	return writeByte(w, 0x00)
+}
+
+// encodeKeyValueArray writes a dynamic Key-Value Array in pair order. Two
+// pairs with equal keys (§5.11.1, compared by canonical encoding) are an
+// error, since a decoder must reject them.
+func encodeKeyValueArray(w *encodeState, pairs []KeyValuePair) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
+	if err := writeByte(w, 0x41); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(pairs))
+	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth}
+	for _, p := range pairs {
+		buf := &bytesBuffer{}
+		keyState.Writer = buf
+		if err := encodeValue(keyState, p.Key); err != nil {
+			return err
+		}
+		if _, dup := seen[string(buf.b)]; dup {
+			return &marshalError{fmt.Sprintf("duplicate Key-Value Array key %s", describeKey(p.Key))}
+		}
+		seen[string(buf.b)] = struct{}{}
+		val := p.Value
+		if err := writePair(w, buf.b, func() error { return encodeValue(w, val) }); err != nil {
+			return err
+		}
+	}
+	return writeByte(w, 0xFF)
+}
+
+// describeKey renders a Key-Value Array key for error messages.
+func describeKey(v Value) string {
+	switch v.Type {
+	case TypeString:
+		return fmt.Sprintf("%q", v.String)
+	case TypeInt64:
+		return fmt.Sprintf("%d", v.Int64)
+	case TypeUInt64:
+		return fmt.Sprintf("%d", v.UInt64)
+	case TypeFloat64:
+		return fmt.Sprintf("%v", v.Float64)
+	case TypeUUID:
+		return v.UUID.String()
+	case TypeDecimal:
+		return v.Decimal
+	}
+	return valueTypeName(v.Type)
 }
 
 func encodeStruct(w *encodeState, v reflect.Value) error {

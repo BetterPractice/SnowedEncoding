@@ -1,4 +1,4 @@
-use alloc::{format, string::String, string::ToString, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, string::ToString, vec::Vec};
 use core::fmt;
 
 use serde::de::{self, DeserializeOwned, IntoDeserializer, Visitor};
@@ -35,6 +35,18 @@ impl de::Error for DeError {
 /// differ but which are equal after normalization are an error (§6.1).
 /// Arrays and Objects nested deeper than [`crate::DEFAULT_MAX_DEPTH`] are
 /// rejected; use [`Deserializer::with_max_depth`] to change the limit.
+///
+/// Maps and records (§5.11.1): a map (`deserialize_map`) reads a Key-Value
+/// Array (0x41), with each key deserialized as a value of the key type, or
+/// an Object, with each key given to the key type as a string. A struct
+/// reads an Object, or a Key-Value Array whose keys are all Strings: each
+/// key is normalized to NFC and matched to the field names, and two keys
+/// equal after normalization, or a key that isn't a String, are an error.
+/// Two pairs whose keys are equal by Snowed type and value are an error.
+/// Serde gives the deserializer no access to the target map, so keys that
+/// differ on the wire but are equal to the target type (for example Int64
+/// `1` and UInt64 `1` into a `BTreeMap<u64, _>`) aren't detected: the later
+/// value replaces the earlier one.
 pub fn from_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, DeError> {
     let mut de = Deserializer::new(input);
     let v = T::deserialize(&mut de)?;
@@ -62,6 +74,19 @@ impl<'de> Deserializer<'de> {
     /// than `max_depth` (the root container is depth 1; §7.2).
     pub fn with_max_depth(buf: &'de [u8], max_depth: usize) -> Self {
         Self { buf, depth: 0, max_depth }
+    }
+
+    /// Enters one container level, failing past `max_depth`. Paired with `leave`.
+    fn enter(&mut self) -> Result<(), DeError> {
+        if self.depth >= self.max_depth {
+            return Err(DeError(format!("nesting depth exceeds maximum of {}", self.max_depth)));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
     }
 
     /// Runs `f` one container level deeper, failing past `max_depth`.
@@ -125,8 +150,11 @@ impl<'de> Deserializer<'de> {
         visitor: V,
     ) -> Result<V::Value, DeError> {
         let b = self.take_u8()?;
+        if b == 0x41 {
+            return self.nested(|de| visitor.visit_map(KvMapAccess::new(de, Some(fields))));
+        }
         if Deserializer::base_type(b) != 0x80 {
-            return Err(DeError(format!("expected Object, got 0x{:02X}", b)));
+            return Err(DeError(format!("expected Object or Key-Value Array, got 0x{:02X}", b)));
         }
         self.nested(|de| visitor.visit_map(MapAccess::new(de, fields)))
     }
@@ -195,6 +223,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 0x13 => { let bs = self.take_bytes()?; visitor.visit_borrowed_bytes(bs) }
                 _    => { let bs = self.take_bytes()?; visitor.visit_borrowed_bytes(bs) }
             },
+            0x40 if b == 0x41 => self.nested(|de| visitor.visit_map(KvMapAccess::new(de, None))),
             0x40 => self.nested(|de| visitor.visit_seq(SeqAccess { de, done: false })),
             0x80 => self.nested(|de| visitor.visit_map(MapAccess::new(de, &[]))),
             _    => Err(DeError(format!("unexpected type byte 0x{:02X}", b))),
@@ -356,7 +385,15 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        self.deserialize_object(&[], visitor)
+        if self.peek()? == 0x41 {
+            self.take_u8()?;
+            return self.nested(|de| visitor.visit_map(KvMapAccess::new(de, None)));
+        }
+        let b = self.take_u8()?;
+        if Deserializer::base_type(b) != 0x80 {
+            return Err(DeError(format!("expected Key-Value Array or Object, got 0x{:02X}", b)));
+        }
+        self.nested(|de| visitor.visit_map(MapAccess::new(de, &[])))
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -588,6 +625,168 @@ impl<'de, 'a> de::MapAccess<'de> for MapAccess<'a, 'de> {
         seed: V,
     ) -> Result<V::Value, DeError> {
         seed.deserialize(&mut *self.de)
+    }
+}
+
+// ── Key-Value Array access ────────────────────────────────────────────────────
+
+/// Reads a Key-Value Array (§5.11.1), whose 0x41 was already read, as a map
+/// or, with `fields`, as a record.
+struct KvMapAccess<'a, 'de> {
+    de: &'a mut Deserializer<'de>,
+    done: bool,
+    /// Field names for a record; `None` for a map.
+    fields: Option<&'static [&'static str]>,
+    fields_need_normalizing: bool,
+    /// Map: canonical encodings of the keys so far. Record: the
+    /// NFC-normalized keys so far, as bytes.
+    seen: BTreeSet<Vec<u8>>,
+    /// The current pair's value, when it came before its key.
+    pending_value: Option<&'de [u8]>,
+}
+
+impl<'a, 'de> KvMapAccess<'a, 'de> {
+    fn new(de: &'a mut Deserializer<'de>, fields: Option<&'static [&'static str]>) -> Self {
+        let fields_need_normalizing = fields.is_some_and(|f| f.iter().any(|f| !f.is_ascii()));
+        Self { de, done: false, fields, fields_need_normalizing, seen: BTreeSet::new(), pending_value: None }
+    }
+
+    /// Reads a pair Object key name, which must be exactly `expected`, and
+    /// checks that a value follows.
+    fn expect_name(&mut self, expected: u8) -> Result<(), DeError> {
+        match self.read_name()? {
+            Some(name) if name == expected => Ok(()),
+            _ => Err(DeError(format!(
+                "Key-Value Array pair must have exactly the keys \"k\" and \"v\" (missing {:?})",
+                expected as char
+            ))),
+        }
+    }
+
+    /// Reads a pair Object key name: `Some(b'k')`, `Some(b'v')`, or `None`
+    /// at the terminator; anything else is an error. A Sentinel in the value
+    /// position after the name means the entry has no value: an error.
+    fn read_name(&mut self) -> Result<Option<u8>, DeError> {
+        let klen = self.de.take_u8()? as usize;
+        if klen == 0 {
+            return Ok(None);
+        }
+        let name = self.de.take(klen)?;
+        let name = match name {
+            b"k" => b'k',
+            b"v" => b'v',
+            _ => {
+                return Err(DeError(format!(
+                    "Key-Value Array pair has a key {:?} other than \"k\" and \"v\"",
+                    core::str::from_utf8(name).unwrap_or("<invalid UTF-8>")
+                )))
+            }
+        };
+        if self.de.peek()? == 0xFF {
+            return Err(DeError("Key-Value Array pair entry has no value".to_string()));
+        }
+        Ok(Some(name))
+    }
+
+    /// Deserializes the pair's key from the input.
+    fn read_key<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<K::Value, DeError> {
+        match self.fields {
+            None => {
+                let start = self.de.buf;
+                let k = seed.deserialize(&mut *self.de)?;
+                let key_bytes = &start[..start.len() - self.de.buf.len()];
+                let remaining = self.de.max_depth.saturating_sub(self.de.depth);
+                let value = crate::decode_with_max_depth(key_bytes, remaining)
+                    .map_err(|e| DeError(format!("invalid map key: {:?}", e)))?;
+                let canonical = crate::encode::canonical_key(&value)
+                    .map_err(|e| DeError(format!("invalid map key: {:?}", e)))?;
+                if !self.seen.insert(canonical) {
+                    return Err(DeError("duplicate key in Key-Value Array".to_string()));
+                }
+                Ok(k)
+            }
+            Some(fields) => {
+                // A record reads only String keys, normalized to NFC (§6.1).
+                let b = self.de.take_u8()?;
+                if b != 0x11 {
+                    return Err(DeError(format!(
+                        "a record read from a Key-Value Array needs String keys, got type 0x{:02X}",
+                        b
+                    )));
+                }
+                let raw = self.de.take_str()?;
+                let normalized = normalize_key(raw).map_err(|e| match e {
+                    NormalizeError::NonAsciiWithoutNormalization => DeError(format!(
+                        "key {:?} is not ASCII and the unicode-normalization feature is disabled",
+                        raw
+                    )),
+                })?;
+                let key: &str = normalized.as_deref().unwrap_or(raw);
+                if !self.seen.insert(key.as_bytes().to_vec()) {
+                    return Err(DeError(format!("keys equal after NFC normalization: {:?}", key)));
+                }
+                let key = match_name(key, fields, self.fields_need_normalizing);
+                seed.deserialize(key.into_deserializer())
+            }
+        }
+    }
+}
+
+impl<'de, 'a> de::MapAccess<'de> for KvMapAccess<'a, 'de> {
+    type Error = DeError;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, DeError> {
+        if self.done { return Ok(None); }
+        let b = self.de.take_u8()?;
+        if b == 0xFF {
+            self.done = true;
+            return Ok(None);
+        }
+        if Deserializer::base_type(b) != 0x80 {
+            return Err(DeError(format!("Key-Value Array element must be a pair Object, got 0x{:02X}", b)));
+        }
+        // The pair Object is a nesting level (§7.2); `next_value_seed` leaves it.
+        self.de.enter()?;
+        match self.read_name()? {
+            Some(b'k') => {
+                let k = self.read_key(seed)?;
+                self.expect_name(b'v')?;
+                self.pending_value = None;
+                Ok(Some(k))
+            }
+            Some(_) => {
+                // `v` before `k`: keep the value's bytes for `next_value_seed`.
+                let start = self.de.buf;
+                self.de.skip_value()?;
+                self.pending_value = Some(&start[..start.len() - self.de.buf.len()]);
+                self.expect_name(b'k')?;
+                Ok(Some(self.read_key(seed)?))
+            }
+            None => Err(DeError("Key-Value Array pair is missing \"k\" and \"v\"".to_string())),
+        }
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, DeError> {
+        let v = match self.pending_value.take() {
+            Some(bytes) => {
+                let mut sub = Deserializer { buf: bytes, depth: self.de.depth, max_depth: self.de.max_depth };
+                seed.deserialize(&mut sub)?
+            }
+            None => seed.deserialize(&mut *self.de)?,
+        };
+        if self.de.take_u8()? != 0x00 {
+            return Err(DeError(
+                "Key-Value Array pair must have exactly the keys \"k\" and \"v\"".to_string(),
+            ));
+        }
+        self.de.leave();
+        Ok(v)
     }
 }
 

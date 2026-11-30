@@ -19,6 +19,7 @@ from ._decoder import decode, decode_dataclass, decode_value
 from ._encoder import encode
 from ._reader import SnowedReader
 from ._types import (
+    Map,
     SnowedDateTime,
     SnowedDecimal,
     SnowedDecodeError,
@@ -39,6 +40,7 @@ __all__ = [
     "load",
     "loads_dataclass",
     # Special types
+    "Map",
     "SnowedUInt64",
     "SnowedDecimal",
     "SnowedUUID",
@@ -73,8 +75,12 @@ def dumps(obj: Any, *, max_depth: int = 64) -> bytes:
     - ``decimal.Decimal``     → Decimal (0x12)
     - ``uuid.UUID``           → UUID (0x13)
     - ``list``/``tuple``      → Array (0x40)
-    - ``dict``                → Object (0x80) — keys must be ``str``
-    - ``@dataclass`` instance → Object (0x80)
+    - ``dict`` with only ``str`` keys (exactly ``str``, not subclasses such
+      as ``StrEnum``; includes ``{}``) → Object (0x80)
+    - any other ``dict``      → Key-Value Array (0x41), keys encoded as values
+    - :class:`Map`            → Key-Value Array (0x41), whatever its keys
+    - ``@dataclass`` instance → Object (0x80); fields annotated as a mapping
+      (``dict[...]``, ``Mapping[...]``, ``snowed.Map``) → Key-Value Array
     - :class:`SnowedValue`    → dispatched to the appropriate wire type
 
     :raises SnowedEncodeError: if *obj* cannot be encoded.
@@ -116,9 +122,13 @@ def loads(
     - Decimal  → ``decimal.Decimal``
     - UUID     → ``uuid.UUID``
     - Array    → ``list``
+    - Key-Value Array → :class:`Map` (a ``dict`` subclass)
     - Object   → ``dict[str, ...]``
 
-    :raises SnowedDecodeError: if *data* is not valid Snowed.
+    :raises SnowedDecodeError: if *data* is not valid Snowed, including a
+        Key-Value Array with duplicate keys, or with keys that aren't
+        hashable in Python (lists, dicts) or collide as Python dict keys
+        (e.g. Int64 ``1`` and Bool ``True``) — use :func:`loads_value`.
     :raises SnowedDecodeError: if there are trailing bytes after the root value.
     """
     reader = SnowedReader(bytes(data), max_depth=max_depth)
@@ -160,6 +170,9 @@ def loads_dataclass(
 ) -> T:
     """
     Decode Snowed wire bytes directly into an instance of the ``@dataclass`` *cls*.
+
+    The root may be an Object or a Key-Value Array whose keys are all
+    Strings (normalized to NFC and matched to field names).
 
     - Fields present in the wire data are assigned to the dataclass.
     - Fields absent in the wire data use their dataclass default values.

@@ -69,7 +69,7 @@ struct KeyAndDecimalTests {
     }
 
     @Test func encoderWritesNfc() throws {
-        let bytes = try encoder.encode(["caf" + nfdE: 1])
+        let bytes = try encoder.encode(SnowedValue.object(["caf" + nfdE: .int64(1)]))
         #expect(try rawKeys(bytes) == [Array(("caf" + nfcE).utf8)])
         #expect(try rawKeys(try encoder.encode(SnowedValue.object([kelvin: .null]))) == [Array("K".utf8)])
     }
@@ -89,8 +89,19 @@ struct KeyAndDecimalTests {
     }
 
     @Test func lengthLimitAppliesToNfcForm() throws {
-        _ = try encoder.encode([String(repeating: nfdE, count: 86): 1])     // 258 bytes as NFD, 172 as NFC
-        #expect(throws: EncodingError.self) { try encoder.encode([String(repeating: qa, count: 85): 1]) } // 255 → 510
+        _ = try encoder.encode(SnowedValue.object([String(repeating: nfdE, count: 86): .null]))     // 258 bytes as NFD, 172 as NFC
+        #expect(throws: EncodingError.self) { try encoder.encode(SnowedValue.object([String(repeating: qa, count: 85): .null])) } // 255 → 510
+    }
+
+    @Test func dictionaryKeysAreValuesAndKeepTheirForm() throws {
+        // A Dictionary is a map (0x41): its String keys are values, so the NFD form is kept.
+        let bytes = try encoder.encode(["caf" + nfdE: 1])
+        guard case .keyValueArray(let pairs) = try decoder.decode(from: bytes), case .string(let k) = pairs.first?.key
+        else { Issue.record("not a Key-Value Array"); return }
+        #expect(Array(k.utf8) == Array(("caf" + nfdE).utf8))
+        // Long keys are fine as values.
+        let long = [String(repeating: "x", count: 300): 1]
+        #expect(try decoder.decode([String: Int].self, from: try encoder.encode(long)) == long)
     }
 
     @Test func decodedKeyMustFitAfterNfc() throws {

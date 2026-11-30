@@ -85,7 +85,14 @@ sealed class SnowedValue {
     /** Ordered sequence of values (0x40) */
     data class Array(val elements: List<SnowedValue>) : SnowedValue()
 
-    /** Key-value map with UTF-8 string keys (0x80). Keys must be 1–255 UTF-8 bytes to encode. */
+    /**
+     * A map (0x41, §5.11.1): ordered key/value pairs whose keys may be any value. Typed maps
+     * (`Map<K, V>`) are written as this; records (`@Serializable` classes) as [Object].
+     * Keys must be distinct: decoding fails on two equal keys.
+     */
+    data class KeyValueArray(val pairs: List<Pair<SnowedValue, SnowedValue>>) : SnowedValue()
+
+    /** A record (0x80): field names to values. Keys must be 1–255 UTF-8 bytes to encode, and are NFC. */
     data class Object(val entries: Map<String, SnowedValue>) : SnowedValue()
 }
 
@@ -102,6 +109,7 @@ internal val SnowedValue.typeName: String get() = when (this) {
     is SnowedValue.Decimal  -> "Decimal"
     is SnowedValue.Uuid     -> "UUID"
     is SnowedValue.Array    -> "Array"
+    is SnowedValue.KeyValueArray -> "KeyValueArray"
     is SnowedValue.Object   -> "Object"
 }
 

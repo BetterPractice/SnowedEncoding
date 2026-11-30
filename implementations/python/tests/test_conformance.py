@@ -160,6 +160,15 @@ def _assert_matches(actual: SnowedValue, expected: dict[str, Any], path: str = "
         for i, (a, e) in enumerate(zip(actual.elements, evalue)):
             _assert_matches(a, e, f"{path}[{i}]")
 
+    elif etype == "kvarray":
+        if not isinstance(actual, SnowedValue.KeyValueArray):
+            fail(f"got {actual!r}")
+        if len(actual.pairs) != len(evalue):
+            fail(f"got {len(actual.pairs)} pair(s): {actual!r}")
+        for i, ((ak, av), e) in enumerate(zip(actual.pairs, evalue)):
+            _assert_matches(ak, e["k"], f"{path}[{i}].k")
+            _assert_matches(av, e["v"], f"{path}[{i}].v")
+
     elif etype == "object":
         if not isinstance(actual, SnowedValue.Object):
             fail(f"got {actual!r}")

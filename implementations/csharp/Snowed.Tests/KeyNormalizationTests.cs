@@ -164,26 +164,21 @@ public class KeyNormalizationTests
         Assert.Throws<KeyNotFoundException>(() => built["a\uD800"]);
     }
 
-    [Fact]
-    public void Encode_DictionaryWithNfcAndNfdForms_Throws()
+    // Map keys are values, not field names (§5.11.1): no NFC, so spellings that collide as
+    // Object keys are distinct map keys and survive a round trip unchanged.
+    [Theory]
+    [InlineData(Nfc, Nfd)]
+    [InlineData("e\u0301\u0323", "e\u0323\u0301")]   // e + acute + dot below, marks in either order
+    [InlineData("K", "\u212A")]               // U+212A KELVIN SIGN normalizes to ASCII 'K'
+    public void Encode_DictionaryKeysEqualAfterNfc_AreDistinctMapKeys(string first, string second)
     {
-        var dict = new Dictionary<string, int> { [Nfc] = 1, [Nfd] = 2 };
-        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(dict));
-    }
-
-    [Fact]
-    public void Encode_TwoNonNfcKeysWithSameNfc_Throws()
-    {
-        // e + acute + dot below, with the two marks in either order: neither is NFC, both have the same NFC.
-        var dict = new Dictionary<string, int> { ["ẹ́"] = 1, ["ẹ́"] = 2 };
-        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(dict));
-    }
-
-    [Fact]
-    public void Encode_AsciiKeyAndNonAsciiKeyWithAsciiNfc_Throws()
-    {
-        var dict = new Dictionary<string, int> { ["K"] = 1, ["K"] = 2 };
-        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(dict));
+        var dict = new Dictionary<string, int> { [first] = 1, [second] = 2 };
+        byte[] bytes = SnowedSerializer.Serialize(dict);
+        Assert.Equal(0x41, bytes[0]);
+        var rt = SnowedSerializer.Deserialize<Dictionary<string, int>>(bytes)!;
+        Assert.Equal(2, rt.Count);
+        Assert.Equal(1, rt[first]);
+        Assert.Equal(2, rt[second]);
     }
 
     public class CollidingProperties

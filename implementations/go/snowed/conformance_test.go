@@ -184,18 +184,19 @@ func expectedFromMap(m map[string]any) (expectedValue, error) {
 }
 
 var conformanceTypeNames = map[snowed.ValueType]string{
-	snowed.TypeNull:     "null",
-	snowed.TypeBool:     "bool",
-	snowed.TypeInt64:    "int64",
-	snowed.TypeUInt64:   "uint64",
-	snowed.TypeFloat64:  "float64",
-	snowed.TypeDateTime: "datetime",
-	snowed.TypeBinary:   "binary",
-	snowed.TypeString:   "string",
-	snowed.TypeDecimal:  "decimal",
-	snowed.TypeUUID:     "uuid",
-	snowed.TypeArray:    "array",
-	snowed.TypeObject:   "object",
+	snowed.TypeNull:          "null",
+	snowed.TypeBool:          "bool",
+	snowed.TypeInt64:         "int64",
+	snowed.TypeUInt64:        "uint64",
+	snowed.TypeFloat64:       "float64",
+	snowed.TypeDateTime:      "datetime",
+	snowed.TypeBinary:        "binary",
+	snowed.TypeString:        "string",
+	snowed.TypeDecimal:       "decimal",
+	snowed.TypeUUID:          "uuid",
+	snowed.TypeArray:         "array",
+	snowed.TypeKeyValueArray: "kvarray",
+	snowed.TypeObject:        "object",
 }
 
 func typeName(t snowed.ValueType) string {
@@ -327,6 +328,38 @@ func compareValue(exp expectedValue, got snowed.Value, path string) error {
 			}
 			if err := compareValue(e, got.Array[i], fmt.Sprintf("%s[%d]", path, i)); err != nil {
 				return err
+			}
+		}
+		return nil
+
+	case "kvarray":
+		items, ok := exp.Value.([]any)
+		if !ok {
+			return fmt.Errorf("%s: vector kvarray value is %T", path, exp.Value)
+		}
+		if len(got.Pairs) != len(items) {
+			return fmt.Errorf("%s: kvarray length: got %d, want %d", path, len(got.Pairs), len(items))
+		}
+		for i, item := range items {
+			pair, ok := item.(map[string]any)
+			if !ok || len(pair) != 2 {
+				return fmt.Errorf("%s[%d]: vector pair must be {\"k\", \"v\"}, got %v", path, i, item)
+			}
+			for _, part := range []struct {
+				name string
+				got  snowed.Value
+			}{{"k", got.Pairs[i].Key}, {"v", got.Pairs[i].Value}} {
+				m, ok := pair[part.name].(map[string]any)
+				if !ok {
+					return fmt.Errorf("%s[%d].%s: vector value is %T", path, i, part.name, pair[part.name])
+				}
+				e, err := expectedFromMap(m)
+				if err != nil {
+					return fmt.Errorf("%s[%d].%s: %v", path, i, part.name, err)
+				}
+				if err := compareValue(e, part.got, fmt.Sprintf("%s[%d].%s", path, i, part.name)); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

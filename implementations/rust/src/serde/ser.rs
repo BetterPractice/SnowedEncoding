@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, format, string::String, string::ToString, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, string::ToString, vec::Vec};
 use core::fmt;
 
 use serde::ser::{self, Serialize};
@@ -30,7 +30,14 @@ impl ser::Error for SerError {
 
 /// Encodes a `Serialize` value into Snowed binary bytes.
 ///
-/// Object keys (struct field names, map keys and enum variant keys) are
+/// Structs are written as Objects (records) and every map (`serialize_map`:
+/// `HashMap`, `BTreeMap`, and structs with `#[serde(flatten)]` fields) as a
+/// Key-Value Array (0x41, §5.11.1), whatever its key type. Map keys are
+/// written as ordinary values: a `String` key isn't normalized and has no
+/// length limit, an integer key stays an integer. Two map keys equal by
+/// Snowed type and value are an error.
+///
+/// Object keys (struct field names and enum variant keys) are
 /// normalized to NFC, and two keys in one object that are equal after
 /// normalization are an error (§6.1), as is writing the same key twice
 /// (§5.12), for example from a custom `Serialize` impl. Decimal text written through
@@ -390,8 +397,8 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<MapState<'a>, SerError> {
-        self.open(0x80)?;
-        Ok(MapState { ser: self, pending_key: None })
+        self.open(0x41)?;
+        Ok(MapState { ser: self, seen: BTreeSet::new(), in_pair: false })
     }
 
     fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self, SerError> {
@@ -508,10 +515,31 @@ impl ser::SerializeStructVariant for &mut Serializer {
 
 // ── Map serializer ────────────────────────────────────────────────────────────
 
-/// State for serializing maps (key-value pairs where keys come from serde).
+/// State for serializing a map as a Key-Value Array (§5.11.1): each entry
+/// is a pair Object `{k: key, v: value}`.
 pub struct MapState<'a> {
     ser: &'a mut Serializer,
-    pending_key: Option<String>,
+    /// Canonical encodings of the keys written so far, for duplicate
+    /// detection: equal keys by Snowed type and value are an error.
+    seen: BTreeSet<Vec<u8>>,
+    /// Whether a pair Object is open, awaiting its value.
+    in_pair: bool,
+}
+
+/// The canonical encoding of the map key whose serde encoding is `bytes`
+/// (§5.11.1). Scalars other than Decimal are canonical as written; any
+/// other key is decoded and re-encoded (sorting and normalizing Object keys,
+/// canonicalizing Decimals).
+fn canonical_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, SerError> {
+    match bytes.first() {
+        Some(&b) if b < 0x40 && b != 0x12 => Ok(bytes.to_vec()),
+        _ => {
+            let value = crate::decode_with_max_depth(bytes, usize::MAX)
+                .map_err(|e| SerError(format!("map key is not a valid Snowed value: {:?}", e)))?;
+            crate::encode::canonical_key(&value)
+                .map_err(|e| SerError(format!("map key can't be encoded: {:?}", e)))
+        }
+    }
 }
 
 impl ser::SerializeMap for MapState<'_> {
@@ -519,29 +547,38 @@ impl ser::SerializeMap for MapState<'_> {
     type Error = SerError;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), SerError> {
-        let buf = serialize_to_buf(key)?;
-        // Expect: 0x11 <len8> <utf8>
-        if buf.len() >= 9 && buf[0] == 0x11 {
-            let s = core::str::from_utf8(&buf[9..])
-                .map_err(|_| SerError("map key not valid UTF-8".to_string()))?;
-            // Normalization, length and collision checks happen in
-            // `write_key`, on the normalized key (§6.1).
-            self.pending_key = Some(s.to_string());
-            Ok(())
-        } else {
-            Err(SerError("map key must serialize as a string".to_string()))
+        if self.in_pair {
+            return Err(SerError("serialize_key called twice without serialize_value".to_string()));
         }
+        // The pair Object is one nesting level below the Key-Value Array (§7.2).
+        self.ser.open(0x80)?;
+        self.in_pair = true;
+        self.ser.write_key("k")?;
+        let start = self.ser.out.len();
+        key.serialize(&mut *self.ser)?;
+        let canonical = canonical_key_bytes(&self.ser.out[start..])?;
+        if !self.seen.insert(canonical) {
+            return Err(SerError("duplicate map key".to_string()));
+        }
+        Ok(())
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
-        let key = self.pending_key.take()
-            .ok_or_else(|| SerError("serialize_value called without serialize_key".to_string()))?;
-        self.ser.write_key(&key)?;
-        value.serialize(&mut *self.ser)
+        if !self.in_pair {
+            return Err(SerError("serialize_value called without serialize_key".to_string()));
+        }
+        self.ser.write_key("v")?;
+        value.serialize(&mut *self.ser)?;
+        self.ser.close(0x00);
+        self.in_pair = false;
+        Ok(())
     }
 
     fn end(self) -> Result<(), SerError> {
-        self.ser.close(0x00);
+        if self.in_pair {
+            return Err(SerError("map ended after a key without a value".to_string()));
+        }
+        self.ser.close(0xFF);
         Ok(())
     }
 }

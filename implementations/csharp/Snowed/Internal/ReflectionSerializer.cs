@@ -54,6 +54,7 @@ internal sealed class ReflectionSerializer
             Memory<byte> m     => SnowedValue.Create(m),
             ReadOnlyMemory<byte> m => SnowedValue.Create(m),
             Guid g             => SnowedValue.Create(g),
+            Enum e             => SerializeEnum(e),
             _                  => SerializeComplex(value, type, depth)
         };
     }
@@ -66,13 +67,15 @@ internal sealed class ReflectionSerializer
         if (depth >= _options.MaxDepth)
             throw new SnowedException($"Maximum nesting depth {_options.MaxDepth} exceeded");
 
-        // Dictionary<string, TValue>
-        if (TryGetStringDictionary(value, type, out var dictItems))
+        // Maps (any key type, string keys included) are Key-Value Arrays (§5.11.1). Keys are
+        // values, so they keep their own type and exact spelling. The pair Objects are a second
+        // level, so keys and values sit two levels below the Key-Value Array.
+        if (TryGetMapEntries(value, type, out var entries))
         {
-            var obj = SnowedValue.CreateObject();
-            foreach (var (k, v) in dictItems!)
-                obj[k] = Serialize(v, depth + 1);
-            return obj;
+            var kva = SnowedValue.CreateKeyValueArray();
+            foreach (var (k, v) in entries)
+                kva.Add(Serialize(k, depth + 2), Serialize(v, depth + 2));
+            return kva;
         }
 
         // IEnumerable (non-string, non-dictionary)
@@ -87,6 +90,10 @@ internal sealed class ReflectionSerializer
         // POCO — serialize public instance properties
         return SerializePoco(value, type, depth);
     }
+
+    // An enum is written as a String holding its name (Flags combinations as "A, B"), as the
+    // Kotlin and Swift implementations write theirs.
+    private static SnowedString SerializeEnum(Enum e) => SnowedValue.Create(e.ToString());
 
     private SnowedValue SerializePoco(object value, Type type, int depth)
     {
@@ -146,6 +153,7 @@ internal sealed class ReflectionSerializer
             _ when underlying == typeof(string)            => CoerceToString(value),
             _ when underlying == typeof(byte[])            => CoerceToBinary(value),
             _ when underlying == typeof(Guid)              => CoerceToGuid(value),
+            _ when underlying.IsEnum                       => CoerceToEnum(value, underlying),
             _ => DeserializeComplex(value, underlying, depth)
         };
     }
@@ -180,26 +188,94 @@ internal sealed class ReflectionSerializer
                 return list;
             }
 
-            if (genDef == typeof(Dictionary<,>) || genDef == typeof(IDictionary<,>))
-            {
-                if (args[0] != typeof(string))
-                    throw new SnowedException("Only Dictionary<string, T> is supported");
-                var obj = RequireObject(value);
-                Type dictType = typeof(Dictionary<,>).MakeGenericType(args[0], args[1]);
-                var dict = (IDictionary)Activator.CreateInstance(dictType)!;
-                foreach (var kv in obj.Pairs)
-                    dict[kv.Key] = Deserialize(kv.Value, args[1], depth + 1)!;
-                return dict;
-            }
         }
+
+        if (FindGenericMapInterface(type) is { } mapInterface)
+            return DeserializeMap(value, type, mapInterface, depth);
 
         // POCO
         return DeserializePoco(value, type, depth);
     }
 
+    /// <summary>
+    /// A map from a Key-Value Array, keys decoded as the map's key type, or from an Object, each
+    /// key read as a String value of the key type (§5.11.1). A key the map already holds by its
+    /// own equality (e.g. Float64 <c>0.0</c> and <c>-0.0</c> as <see cref="double"/>) is an error.
+    /// </summary>
+    private object DeserializeMap(SnowedValue value, Type type, Type mapInterface, int depth)
+    {
+        Type[] args = mapInterface.GetGenericArguments();
+        Type concrete = type.IsInterface || type.IsAbstract
+            ? typeof(Dictionary<,>).MakeGenericType(args)
+            : type;
+        if (!typeof(IDictionary<,>).MakeGenericType(args).IsAssignableFrom(concrete))
+            throw new SnowedException($"Cannot deserialize map type {type.FullName}: it doesn't implement IDictionary<{args[0].Name}, {args[1].Name}>");
+        object map = Activator.CreateInstance(concrete)
+            ?? throw new SnowedException($"Cannot create instance of {concrete.FullName}");
+        var add = MapAdder(args[0], args[1]);
+
+        switch (value)
+        {
+            case SnowedKeyValueArray kva:
+                foreach (var pair in kva.Pairs)
+                    add(map, Deserialize(pair.Key, args[0], depth + 2), Deserialize(pair.Value, args[1], depth + 2));
+                break;
+            case SnowedObject obj:
+                foreach (var kv in obj.Pairs)
+                    add(map, Deserialize(SnowedValue.Create(kv.Key), args[0], depth + 1), Deserialize(kv.Value, args[1], depth + 1));
+                break;
+            default:
+                throw Mismatch(value, type);
+        }
+        return map;
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Type, Type), Action<object, object?, object?>> MapAdders = new();
+
+    private static Action<object, object?, object?> MapAdder(Type keyType, Type valueType)
+        => MapAdders.GetOrAdd((keyType, valueType), static t =>
+            typeof(ReflectionSerializer).GetMethod(nameof(AddMapEntry), BindingFlags.NonPublic | BindingFlags.Static)!
+                .MakeGenericMethod(t.Item1, t.Item2)
+                .CreateDelegate<Action<object, object?, object?>>());
+
+    private static void AddMapEntry<TKey, TValue>(object map, object? key, object? value)
+    {
+        if (key is null)
+            throw new SnowedException($"Map key decoded as null, which a map of {typeof(TKey).Name} keys can't hold");
+        var dict = (IDictionary<TKey, TValue>)map;
+        if (dict.ContainsKey((TKey)key))
+            throw new SnowedException($"Duplicate map key {key}: equal to an earlier key as {typeof(TKey).Name} (§5.11.1)");
+        dict.Add((TKey)key, (TValue)value!);
+    }
+
+    /// <summary>
+    /// The fields of a record: an Object, or a Key-Value Array whose keys are all Strings, each
+    /// normalized to NFC (§5.11.1). Two keys that are equal after NFC are an error.
+    /// </summary>
+    private static (IEnumerable<KeyValuePair<string, SnowedValue>> Fields, int ValueDepth) RecordFields(SnowedValue value, Type type)
+    {
+        if (value is SnowedObject obj) return (obj.Pairs, 1);
+        if (value is not SnowedKeyValueArray kva) throw Mismatch(value, type);
+
+        var fields = new List<KeyValuePair<string, SnowedValue>>(kva.Count);
+        var rawByNfc = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in kva.Pairs)
+        {
+            if (pair.Key is not SnowedString s)
+                throw new SnowedException(
+                    $"Cannot read a Key-Value Array with a {pair.Key.GetType().Name} key as {type.Name}: record field names must be Strings (§5.11.1)");
+            string nfc = KeyNormalization.Normalize(s.Value);
+            if (rawByNfc.TryGetValue(nfc, out var previous))
+                throw KeyNormalization.Collision(previous, s.Value, nfc);
+            rawByNfc[nfc] = s.Value;
+            fields.Add(new(nfc, pair.Value));
+        }
+        return (fields, 2);
+    }
+
     private object DeserializePoco(SnowedValue value, Type type, int depth)
     {
-        var obj = RequireObject(value);
+        var (fields, valueDepth) = RecordFields(value, type);
         object instance = Activator.CreateInstance(type)
             ?? throw new SnowedException($"Cannot create instance of {type.FullName}: no parameterless constructor");
 
@@ -224,11 +300,11 @@ internal sealed class ReflectionSerializer
             propByKey[key] = prop;
         }
 
-        foreach (var kv in obj.Pairs)
+        foreach (var kv in fields)
         {
             if (propByKey.TryGetValue(kv.Key, out var prop))
             {
-                object? propVal = Deserialize(kv.Value, prop.PropertyType, depth + 1);
+                object? propVal = Deserialize(kv.Value, prop.PropertyType, depth + valueDepth);
                 prop.SetValue(instance, propVal);
             }
             else if (_options.UnknownFieldHandling == UnknownFieldHandling.Error)
@@ -327,16 +403,26 @@ internal sealed class ReflectionSerializer
         throw Mismatch(v, typeof(Guid));
     }
 
+    private static object CoerceToEnum(SnowedValue v, Type enumType)
+    {
+        switch (v)
+        {
+            case SnowedString s:
+                // By name only: Enum.TryParse also accepts digits, which a name never starts with.
+                if (s.Value.Length > 0 && !char.IsAsciiDigit(s.Value[0]) && s.Value[0] is not ('-' or '+') &&
+                    Enum.TryParse(enumType, s.Value, ignoreCase: false, out var named))
+                    return named!;
+                throw new SnowedException($"'{s.Value}' is not a name of enum {enumType.Name}");
+            case SnowedInt64 i:  return Enum.ToObject(enumType, i.Value);
+            case SnowedUInt64 u: return Enum.ToObject(enumType, u.Value);
+            default:             throw Mismatch(v, enumType);
+        }
+    }
+
     private static SnowedArray RequireArray(SnowedValue v)
     {
         if (v is SnowedArray a) return a;
         throw Mismatch(v, typeof(IEnumerable<object>));
-    }
-
-    private static SnowedObject RequireObject(SnowedValue v)
-    {
-        if (v is SnowedObject o) return o;
-        throw Mismatch(v, typeof(object));
     }
 
     // ── Property helpers ──────────────────────────────────────────────────
@@ -352,27 +438,42 @@ internal sealed class ReflectionSerializer
         return _options.PropertyNamingPolicy?.ConvertName(prop.Name) ?? prop.Name;
     }
 
-    // ── Dictionary detection ──────────────────────────────────────────────
+    // ── Map detection ─────────────────────────────────────────────────────
 
-    private static bool TryGetStringDictionary(object value, Type type,
-        out IEnumerable<(string Key, object? Value)>? items)
+    /// <summary>
+    /// Entries of a map: a type implementing <see cref="IDictionary{TKey, TValue}"/>,
+    /// <see cref="IReadOnlyDictionary{TKey, TValue}"/> or the non-generic <see cref="IDictionary"/>,
+    /// in the map's own enumeration order.
+    /// </summary>
+    private static bool TryGetMapEntries(object value, Type type, out IEnumerable<(object? Key, object? Value)> entries)
     {
-        // Look for IDictionary<string, TValue>
-        foreach (var iface in type.GetInterfaces())
+        if (FindGenericMapInterface(type) is { } iface)
         {
-            if (!iface.IsGenericType) continue;
-            var genDef = iface.GetGenericTypeDefinition();
-            if (genDef != typeof(IDictionary<,>)) continue;
-            var args = iface.GetGenericArguments();
-            if (args[0] != typeof(string)) continue;
-
-            var dict = (IDictionary)value;
-            items = dict.Keys.Cast<string>()
-                        .Select(k => (k, (object?)dict[k]));
+            Type pairType = typeof(KeyValuePair<,>).MakeGenericType(iface.GetGenericArguments());
+            PropertyInfo keyProp = pairType.GetProperty("Key")!;
+            PropertyInfo valueProp = pairType.GetProperty("Value")!;
+            entries = ((IEnumerable)value).Cast<object>().Select(p => (keyProp.GetValue(p), valueProp.GetValue(p)));
             return true;
         }
-        items = null;
+        if (value is IDictionary dict)
+        {
+            entries = dict.Cast<DictionaryEntry>().Select(e => ((object?)e.Key, e.Value));
+            return true;
+        }
+        entries = [];
         return false;
+    }
+
+    /// <summary>The <c>IDictionary&lt;K, V&gt;</c> or <c>IReadOnlyDictionary&lt;K, V&gt;</c> that <paramref name="type"/> is or implements.</summary>
+    private static Type? FindGenericMapInterface(Type type)
+    {
+        static bool IsMapInterface(Type t) =>
+            t.IsGenericType && (t.GetGenericTypeDefinition() == typeof(IDictionary<,>) ||
+                                t.GetGenericTypeDefinition() == typeof(IReadOnlyDictionary<,>));
+
+        if (type.IsInterface && IsMapInterface(type)) return type;
+        return type.GetInterfaces().FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IDictionary<,>))
+            ?? type.GetInterfaces().FirstOrDefault(IsMapInterface);
     }
 
     // ── Error factories ───────────────────────────────────────────────────

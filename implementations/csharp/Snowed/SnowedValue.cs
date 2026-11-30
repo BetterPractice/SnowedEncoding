@@ -34,6 +34,8 @@ public abstract class SnowedValue
     public static SnowedArray    Create(IEnumerable<SnowedValue> items) => new(items);
     public static SnowedObject   CreateObject()               => new();
     public static SnowedObject   CreateObject(IEnumerable<KeyValuePair<string, SnowedValue>> pairs) => new(pairs);
+    public static SnowedKeyValueArray CreateKeyValueArray()   => new();
+    public static SnowedKeyValueArray CreateKeyValueArray(IEnumerable<KeyValuePair<SnowedValue, SnowedValue>> pairs) => new(pairs);
 
     // Nested class trick — all subclasses are sealed and defined below.
     // They are part of the same namespace, not nested, to keep usage clean.
@@ -284,6 +286,52 @@ public sealed class SnowedArray : SnowedValue
     public SnowedValue this[int index] => Items[index];
     public int Count => Items.Count;
     public override string ToString() => $"[{string.Join(", ", Items)}]";
+}
+
+// ── Key-Value Array ──────────────────────────────────────────────────────────
+
+/// <summary>
+/// A Key-Value Array (0x41, §5.11.1): a map, held as an ordered list of key/value pairs. Keys are
+/// any Snowed values, kept exactly as given: a String key is not NFC-normalized and has no length
+/// limit, and an Int64 key stays an Int64.
+/// </summary>
+/// <remarks>
+/// Pairs keep their order, so re-encoding writes them as they were read. Keys must be distinct,
+/// compared by Snowed type and value (Float64 and DateTime by bit pattern, Decimal by canonical
+/// string, Arrays and Objects element by element). <see cref="Add"/> doesn't check this; encoding a
+/// Key-Value Array with two equal keys throws a <see cref="SnowedException"/>, as decoding one does.
+/// </remarks>
+public sealed class SnowedKeyValueArray : SnowedValue
+{
+    public IList<KeyValuePair<SnowedValue, SnowedValue>> Pairs { get; }
+
+    internal SnowedKeyValueArray() { Pairs = new List<KeyValuePair<SnowedValue, SnowedValue>>(); }
+    internal SnowedKeyValueArray(IEnumerable<KeyValuePair<SnowedValue, SnowedValue>> pairs)
+    {
+        Pairs = new List<KeyValuePair<SnowedValue, SnowedValue>>(pairs);
+    }
+
+    public void Add(SnowedValue key, SnowedValue value) => Pairs.Add(new(key, value));
+    public KeyValuePair<SnowedValue, SnowedValue> this[int index] => Pairs[index];
+    public int Count => Pairs.Count;
+
+    /// <summary>Finds the value for <paramref name="key"/>, compared by Snowed type and value. Linear time.</summary>
+    public bool TryGetValue(SnowedValue key, out SnowedValue value)
+    {
+        foreach (var pair in Pairs)
+        {
+            if (SnowedValueEqualityComparer.Instance.Equals(pair.Key, key))
+            {
+                value = pair.Value;
+                return true;
+            }
+        }
+        value = null!;
+        return false;
+    }
+
+    public override string ToString()
+        => $"{{{string.Join(", ", Pairs.Select(p => $"{p.Key} => {p.Value}"))}}}";
 }
 
 // ── Object ───────────────────────────────────────────────────────────────────

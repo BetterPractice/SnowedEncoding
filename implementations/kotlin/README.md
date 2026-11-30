@@ -152,7 +152,8 @@ both platforms agree:
 | Decimal (0x12) | `SnowedDecimal`, or `java.math.BigDecimal` with `BigDecimalSerializer` | `Decimal` | Scale isn't preserved |
 | UUID (0x13) | `SnowedUuid`, or `java.util.UUID` with `JavaUuidSerializer` | `UUID` | |
 | Array (0x40) | `List`, `Set`, arrays | `Array` | |
-| Object (0x80) | `@Serializable` classes, `Map<K, V>` | `Codable` structs, `Dictionary` | |
+| Key-Value Array (0x41) | `Map<K, V>`, any key type | `Dictionary`, any key type | Maps |
+| Object (0x80) | `@Serializable` classes | `Codable` structs and classes | Records |
 
 A plain `String` property does **not** read a Decimal or UUID, and a `Long` does
 not read a DateTime. Declare the property with the Snowed type, as shown in the
@@ -163,10 +164,22 @@ accept Int64, UInt64 and integral Float64 values, with exact range checks. A
 value that doesn't fit is a `SnowedDecodeException`, never silently truncated.
 `Double` and `Float` accept Float64, Int64 and UInt64.
 
-**Map keys** are always strings on the wire. `Map<K, V>` supports `String`,
-`Char`, enum, `Boolean`, integer and unsigned integer keys; integers are written
-as decimal text (`"42"`), which matches Swift's `[Int: V]`. Floating-point and
-structured keys are rejected.
+**Maps and records** (spec §5.11.1). A `Map<K, V>` is written as a Key-Value
+Array (0x41): a list of `{k, v}` pairs whose keys keep their own type, so
+`Map<Int, _>` key `1` is Int64 `1`, not `"1"`. Any key type works, including
+`String`, enums, `SnowedUuid`, `Double` and `@Serializable` classes. A `String`
+key is a value, so it isn't NFC-normalized and has no 255-byte limit.
+`@Serializable` classes are records and are written as Objects (0x80).
+
+Reading is lenient both ways:
+- A map also reads an Object; each object key is read as a String key, so that
+  works for `String` and enum keys. An empty Object is an empty map.
+- A class also reads a Key-Value Array whose keys are all Strings, matching
+  field names after NFC.
+
+Two keys that are different on the wire but equal as Kotlin keys, such as Int64
+`1` and UInt64 `1` into a `Map<Long, _>`, are a `SnowedDecodeException`, never a
+silent overwrite.
 
 **JVM types.** Add `SnowedJvmModule` to use `UUID`, `BigDecimal` and `Instant`
 as `@Contextual` properties:
@@ -418,7 +431,8 @@ sealed class SnowedValue {
     data class Decimal(val value: String)                    : SnowedValue()  // canonical only
     data class Uuid(val uuid: SnowedUuid)                    : SnowedValue()  // also Uuid(bytes)
     data class Array(val elements: List<SnowedValue>)        : SnowedValue()
-    data class Object(val entries: Map<String, SnowedValue>) : SnowedValue()
+    data class KeyValueArray(val pairs: List<Pair<SnowedValue, SnowedValue>>) : SnowedValue()  // maps, 0x41
+    data class Object(val entries: Map<String, SnowedValue>) : SnowedValue()  // records, 0x80
 }
 ```
 

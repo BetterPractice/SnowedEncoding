@@ -33,7 +33,7 @@ Encodes `obj` to Snowed wire bytes. Accepts any supported Python value (see type
 
 ### `snowed.loads(data, *, max_depth=64) -> object`
 
-Decodes Snowed wire bytes (`bytes`, `bytearray` or `memoryview`) to native Python types. Objects decode as `dict`, arrays as `list`. Raises `SnowedDecodeError` for invalid input, including trailing bytes after the root value.
+Decodes Snowed wire bytes (`bytes`, `bytearray` or `memoryview`) to native Python types. Objects decode as `dict`, Key-Value Arrays as `snowed.Map`, arrays as `list`. Raises `SnowedDecodeError` for invalid input, including trailing bytes after the root value.
 
 ### `snowed.loads_value(data, *, max_depth=64) -> SnowedValue`
 
@@ -41,7 +41,7 @@ Decodes to a type-preserving `SnowedValue` tree. Use this when you need to disti
 
 ### `snowed.loads_dataclass(data, cls, *, max_depth=64) -> cls`
 
-Decodes a root Object into an instance of the `@dataclass` `cls`. See [Dataclasses](#dataclasses).
+Decodes a root Object (or a Key-Value Array with String keys) into an instance of the `@dataclass` `cls`. See [Dataclasses](#dataclasses).
 
 ### `snowed.dump(obj, fp, *, max_depth=64)` / `snowed.load(fp, *, max_depth=64)`
 
@@ -64,7 +64,9 @@ File-object equivalents of `dumps` / `loads`: `dump` calls `fp.write(bytes)`, an
 | `decimal.Decimal` | Decimal (0x12) | Canonicalised per §5.9, exactly at any precision; NaN, sNaN and ±Infinity raise `SnowedEncodeError` |
 | `uuid.UUID` | UUID (0x13) | `uuid.UUID.bytes` is RFC 4122 order; no swap needed |
 | `list` / `tuple` | Array (0x40) | |
-| `dict` | Object (0x80) | Keys must be `str`; normalized to NFC (see [Object keys](#object-keys)) |
+| `dict` with only `str` keys | Object (0x80) | Keys exactly `str` (not subclasses such as `StrEnum`); `{}` counts. Normalized to NFC (see [Object keys](#object-keys)) |
+| any other `dict` | Key-Value Array (0x41) | Keys encoded as ordinary values; see [Maps and records](#maps-and-records) |
+| `snowed.Map` | Key-Value Array (0x41) | Always, whatever the key types |
 | `@dataclass` | Object (0x80) | Fields encoded by name; see field annotations below |
 | `SnowedValue` | (dispatch) | Type-preserving value; written according to its subtype |
 
@@ -83,6 +85,7 @@ File-object equivalents of `dumps` / `loads`: `dump` calls `fp.write(bytes)`, an
 | Decimal | `decimal.Decimal` |
 | UUID | `uuid.UUID` |
 | Array | `list` |
+| Key-Value Array | `snowed.Map` (a `dict` subclass) |
 | Object | `dict[str, ...]` |
 
 ---
@@ -132,6 +135,32 @@ back = snowed.loads_dataclass(data, Document)
 ```
 
 Fields are encoded in declaration order, and every field is encoded, including one equal to its default. On decode, fields missing from the data take their defaults, and unknown keys are ignored. Only the root Object is decoded into `cls`: a field whose type is itself a dataclass receives the decoded `dict`.
+
+---
+
+## Maps and records
+
+Snowed distinguishes **records** (Objects, 0x80: fields known by name) from **maps** (Key-Value Arrays, 0x41: keys are data, spec §5.11.1). Every other implementation writes maps as Key-Value Arrays and records as Objects. A Python `dict` is commonly both, so Python decides by the value:
+
+| Python value | Written as |
+|---|---|
+| Dataclass | Object |
+| Plain `dict` whose keys are all exactly `str` (`type(k) is str`); includes `{}` | Object |
+| Any other `dict` (an `int`, `UUID`, `tuple`, `StrEnum`, … key) | Key-Value Array |
+| `snowed.Map(...)` | Key-Value Array |
+| Dataclass field annotated as a mapping (`dict`, `dict[...]`, `Mapping[...]`, `snowed.Map`, also inside `Optional`/`Annotated`) | Key-Value Array |
+
+```python
+snowed.dumps({"a": 1})              # Object
+snowed.dumps({1: "one"})            # Key-Value Array, key Int64 1
+snowed.dumps(snowed.Map({"a": 1}))  # Key-Value Array, key String "a"
+```
+
+Map keys are values, not field names: they keep their own type (Int64 `1` is not the string `"1"`), and String keys are not NFC-normalized and have no 255-byte limit. A tuple key is written as an Array.
+
+**Decoding.** `loads()` returns a `dict` for an Object and a `snowed.Map` for a Key-Value Array, so re-encoding keeps the form. It raises `SnowedDecodeError` when two pairs have the same key on the wire (compared by Snowed type and value; Float64 by bit pattern), when two keys are distinct on the wire but equal as Python dict keys (Float64 `0.0` and `-0.0`, Int64 `1` and Bool `True`, Int64 `1` and Float64 `1.0`), and when a key isn't hashable (an Array or Object key decodes to a `list` or `dict`). Use `loads_value()` for those: `SnowedValue.KeyValueArray` keeps any key.
+
+`loads_dataclass` accepts a Key-Value Array whose keys are all Strings as the record: keys are normalized to NFC and matched to field names. Two keys equal after normalization, or a non-String key, raise `SnowedDecodeError`. Mapping-typed fields receive a `dict` from an Object or a `snowed.Map` from a Key-Value Array; key and value types are not checked or converted.
 
 ---
 
@@ -190,11 +219,21 @@ back = snowed.loads_value(data)
 assert isinstance(back, snowed.SnowedValue.Object)
 ```
 
+`SnowedValue.KeyValueArray(pairs)` holds a map as an ordered tuple of `(key, value)` pairs (`.pairs`), where each key is any `SnowedValue`:
+
+```python
+m = snowed.SnowedValue.KeyValueArray([
+    (snowed.SnowedValue.Int64(1), snowed.SnowedValue.Str("one")),
+])
+```
+
+Encoding one with two equal keys raises `SnowedEncodeError`.
+
 ---
 
 ## Configuration
 
-All encode and decode functions accept a `max_depth` keyword argument (default: 64). Arrays and Objects (including dataclasses) count toward the depth, the root container is depth 1, and scalars don't count. Encoding a structure nested deeper than `max_depth` raises `SnowedEncodeError`, so `dumps` never produces bytes that `loads` with the same limit rejects. Decoding one raises `SnowedDecodeError`.
+All encode and decode functions accept a `max_depth` keyword argument (default: 64). Arrays, Key-Value Arrays, their pair Objects and Objects (including dataclasses) count toward the depth (a value inside a Key-Value Array is two levels deeper), the root container is depth 1, and scalars don't count. Encoding a structure nested deeper than `max_depth` raises `SnowedEncodeError`, so `dumps` never produces bytes that `loads` with the same limit rejects. Decoding one raises `SnowedDecodeError`.
 
 ```python
 data = snowed.dumps(obj, max_depth=128)
@@ -214,7 +253,7 @@ Unknown type bytes are rounded down to the nearest base type per §4.4 of the sp
 | 0x06–0x07 | Int64 |
 | 0x0A–0x0F | Float64 |
 | 0x14–0x3F | Binary |
-| 0x41–0x7F | Array element (sentinel still terminates) |
+| 0x42–0x7F | Array (sentinel still terminates) |
 | 0x81–0xFE | Object |
 
 ---

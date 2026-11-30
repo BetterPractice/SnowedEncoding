@@ -23,7 +23,22 @@ public enum SnowedValue {
     case decimal(SnowedDecimal)
     case uuid(UUID)
     case array([SnowedValue])
+    /// A map (0x41, spec §5.11.1): ordered key/value pairs whose keys may be any value.
+    /// `Dictionary` values are written as this; `Codable` structs and classes as ``object(_:)``.
+    case keyValueArray([SnowedKeyValuePair])
+    /// A record (0x80): field names to values. Keys are written in NFC (§6.1).
     case object([String: SnowedValue])
+}
+
+/// One entry of a ``SnowedValue/keyValueArray(_:)``.
+public struct SnowedKeyValuePair: Equatable {
+    public var key: SnowedValue
+    public var value: SnowedValue
+
+    public init(key: SnowedValue, value: SnowedValue) {
+        self.key = key
+        self.value = value
+    }
 }
 
 // MARK: - Equatable
@@ -42,6 +57,7 @@ extension SnowedValue: Equatable {
         case let (.decimal(l), .decimal(r)):       return l == r
         case let (.uuid(l),    .uuid(r)):          return l == r
         case let (.array(l),   .array(r)):         return l == r
+        case let (.keyValueArray(l), .keyValueArray(r)): return l == r
         case let (.object(l),  .object(r)):        return l == r
         default:                                    return false
         }

@@ -124,6 +124,18 @@ public class ConformanceTests
                 return;
             }
 
+            case ("kvarray", SnowedKeyValueArray kva):
+            {
+                var pairs = value.EnumerateArray().ToList();
+                if (pairs.Count != kva.Count) Fail($"with {pairs.Count} pairs");
+                for (var i = 0; i < pairs.Count; i++)
+                {
+                    AssertMatches(kva[i].Key, pairs[i].GetProperty("k"), $"{path}[{i}].k", id, stage);
+                    AssertMatches(kva[i].Value, pairs[i].GetProperty("v"), $"{path}[{i}].v", id, stage);
+                }
+                return;
+            }
+
             case ("object", SnowedObject obj):
             {
                 var props = value.EnumerateObject().ToList();

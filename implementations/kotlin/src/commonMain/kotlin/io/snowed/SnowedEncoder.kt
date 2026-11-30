@@ -246,32 +246,34 @@ private class ListEncoder(ctx: EncodeContext, override val path: ValuePath) : Sn
     override fun end() = ctx.writer.writeArrayEnd()
 }
 
-/** `Map<K, V>` as a Snowed Object. Even indices are keys, odd indices values. */
+/**
+ * `Map<K, V>` as a Key-Value Array (0x41, §5.11.1): each entry is a pair Object `{k, v}`.
+ * Keys are encoded as ordinary values, so they keep their type (no string conversion, no NFC).
+ * kotlinx sends even indices for keys and odd indices for values.
+ */
 private class MapEncoder(ctx: EncodeContext, override val path: ValuePath) : SnowedCompositeEncoder(ctx) {
 
-    init { ctx.writer.writeObjectBegin() }
+    init { ctx.writer.writeKeyValueArrayBegin() }
 
-    // Only the NFC keys are remembered (at most 255 bytes each), to reject keys that collide
-    // after normalization (§6.1) or duplicates that a custom key serializer could produce.
-    private val seen = HashSet<String>()
-    private var lastKey: String? = null
+    private var pairOpen = false
 
-    override fun open(descriptor: SerialDescriptor, index: Int): Encoder =
-        if (index % 2 == 0) {
-            MapKeyEncoder(ctx, path) { key ->
-                val nfc = normalizeKey(key)
-                val bytes = keyBytes(nfc)
-                if (!seen.add(nfc)) throw if (nfc != key) keyCollision(nfc)
-                    else SnowedEncodeException("Duplicate map key \"$key\" at $path")
-                ctx.writer.writeKeyBytes(bytes)
-                lastKey = nfc
-            }
+    override fun open(descriptor: SerialDescriptor, index: Int): Encoder {
+        val w = ctx.writer
+        return if (index % 2 == 0) {
+            if (pairOpen) w.writeObjectEnd()
+            w.writePairKey()
+            pairOpen = true
+            SnowedValueEncoder(ctx, path.child(index / 2).child("k"))
         } else {
-            SnowedValueEncoder(ctx, path.child(lastKey ?: throw SnowedEncodeException("Map value without a key at $path")))
-                .also { lastKey = null }
+            w.writePairValueKey()
+            SnowedValueEncoder(ctx, path.child(index / 2).child("v"))
         }
+    }
 
-    override fun end() = ctx.writer.writeObjectEnd()
+    override fun end() {
+        if (pairOpen) ctx.writer.writeObjectEnd()
+        ctx.writer.writeArrayEnd()
+    }
 }
 
 /**
@@ -284,7 +286,7 @@ private class PolymorphicEncoder(ctx: EncodeContext, override val path: ValuePat
     private var serialName: String? = null
 
     override fun open(descriptor: SerialDescriptor, index: Int): Encoder = when (index) {
-        0 -> MapKeyEncoder(ctx, path) { serialName = it }
+        0 -> TypeNameEncoder(ctx) { serialName = it }
         else -> SnowedValueEncoder(
             ctx, path,
             discriminator = ctx.config.classDiscriminator to
@@ -295,51 +297,29 @@ private class PolymorphicEncoder(ctx: EncodeContext, override val path: ValuePat
     override fun end() {}
 }
 
-// ── Map keys ──────────────────────────────────────────────────────────────────
-
-/** Encodes a map key as a string: `String`, `Char`, enum name, integer, unsigned integer or Boolean. */
+/** Captures the polymorphic type name (element 0) without writing it. */
 @OptIn(ExperimentalSerializationApi::class)
-private class MapKeyEncoder(
+private class TypeNameEncoder(
     private val ctx: EncodeContext,
-    private val path: ValuePath,
     private val sink: (String) -> Unit,
 ) : Encoder, ValueSlot {
-
     override val serializersModule: SerializersModule get() = ctx.serializersModule
-
     override var written = false
         private set
 
-    private fun key(value: String) {
-        if (written) throw SnowedEncodeException("More than one map key written at $path")
-        written = true
-        sink(value)
-    }
+    override fun encodeString(value: String) { written = true; sink(value) }
 
-    private fun unsupported(type: String): Nothing =
-        throw SnowedEncodeException("Map keys at $path must be strings, enums, integers or Booleans, not $type")
-
-    override fun encodeString(value: String)   = key(value)
-    override fun encodeChar(value: Char)       = key(value.toString())
-    override fun encodeBoolean(value: Boolean) = key(value.toString())
-    override fun encodeByte(value: Byte)       = key(value.toString())
-    override fun encodeShort(value: Short)     = key(value.toString())
-    override fun encodeInt(value: Int)         = key(value.toString())
-    override fun encodeLong(value: Long)       = key(value.toString())
-    override fun encodeFloat(value: Float)     = unsupported("Float")
-    override fun encodeDouble(value: Double)   = unsupported("Double")
-    override fun encodeNull()                  = unsupported("null")
-    override fun encodeEnum(enumDescriptor: SerialDescriptor, index: Int) = key(enumDescriptor.getElementName(index))
-
-    override fun encodeInline(descriptor: SerialDescriptor): Encoder {
-        if (Unsigned.of(descriptor) == null) return this
-        return object : Encoder by this {
-            override fun encodeLong(value: Long)   = key(value.toULong().toString())
-            override fun encodeInt(value: Int)     = key(value.toUInt().toString())
-            override fun encodeShort(value: Short) = key(value.toUShort().toString())
-            override fun encodeByte(value: Byte)   = key(value.toUByte().toString())
-        }
-    }
-
-    override fun beginStructure(descriptor: SerialDescriptor): CompositeEncoder = unsupported(descriptor.serialName)
+    private fun unexpected(): Nothing = throw SnowedEncodeException("Polymorphic type name must be a String")
+    override fun encodeBoolean(value: Boolean) = unexpected()
+    override fun encodeByte(value: Byte) = unexpected()
+    override fun encodeShort(value: Short) = unexpected()
+    override fun encodeInt(value: Int) = unexpected()
+    override fun encodeLong(value: Long) = unexpected()
+    override fun encodeFloat(value: Float) = unexpected()
+    override fun encodeDouble(value: Double) = unexpected()
+    override fun encodeChar(value: Char) = unexpected()
+    override fun encodeNull() = unexpected()
+    override fun encodeEnum(enumDescriptor: SerialDescriptor, index: Int) = unexpected()
+    override fun encodeInline(descriptor: SerialDescriptor): Encoder = unexpected()
+    override fun beginStructure(descriptor: SerialDescriptor): CompositeEncoder = unexpected()
 }

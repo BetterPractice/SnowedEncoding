@@ -40,9 +40,20 @@ type Value struct {
 	// Set when Type == TypeArray.
 	Array []Value
 
+	// Set when Type == TypeKeyValueArray (§5.11.1): a map's entries, in
+	// wire order. Keys are values of any type. Encoding writes the pairs in
+	// this order; two pairs with equal keys are an error.
+	Pairs []KeyValuePair
+
 	// Set when Type == TypeObject. Keys are UTF-8 strings; order is
 	// not significant on decode but is deterministic (sorted) on encode.
 	Object map[string]Value
+}
+
+// KeyValuePair is one entry of a Key-Value Array (§5.11.1).
+type KeyValuePair struct {
+	Key   Value
+	Value Value
 }
 
 // ValueType identifies which Snowed type a Value holds.
@@ -60,7 +71,9 @@ const (
 	TypeDecimal  ValueType = 0x12
 	TypeUUID     ValueType = 0x13
 	TypeArray    ValueType = 0x40
-	TypeObject   ValueType = 0x80
+	// TypeKeyValueArray is a map whose keys are values (§5.11.1).
+	TypeKeyValueArray ValueType = 0x41
+	TypeObject        ValueType = 0x80
 )
 
 // Convenience constructors.
@@ -77,3 +90,8 @@ func DecimalValue(s string) Value          { return Value{Type: TypeDecimal, Dec
 func UUIDValue(u UUID) Value               { return Value{Type: TypeUUID, UUID: u} }
 func ArrayValue(v []Value) Value           { return Value{Type: TypeArray, Array: v} }
 func ObjectValue(m map[string]Value) Value { return Value{Type: TypeObject, Object: m} }
+
+// KeyValueArrayValue returns a Key-Value Array (§5.11.1) holding pairs in order.
+func KeyValueArrayValue(pairs []KeyValuePair) Value {
+	return Value{Type: TypeKeyValueArray, Pairs: pairs}
+}

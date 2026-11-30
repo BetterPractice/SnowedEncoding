@@ -154,6 +154,12 @@ private struct _SnowedParser {
         case 0x14 ... 0x3F:                                 // unknown Binary subtypes
             return .binary(try readLengthPrefixed())
 
+        // ── Key-Value Array (0x41), a defined Array subtype ──────────────────
+        case 0x41:
+            try enterContainer()
+            defer { depth -= 1 }
+            return .keyValueArray(try readKeyValuePairs())
+
         // ── Array family (0x40–0x7F) ─────────────────────────────────────────
         case 0x40 ... 0x7F:
             try enterContainer()
@@ -200,6 +206,27 @@ private struct _SnowedParser {
         return elements
     }
 
+    /// Pairs of a Key-Value Array (§5.11.1): each element is an Object with exactly `k` and `v`,
+    /// and no two keys are equal. Keys are compared by their encoded bytes, which compares
+    /// floats by bit pattern and objects regardless of key order.
+    private mutating func readKeyValuePairs() throws -> [SnowedKeyValuePair] {
+        var pairs: [SnowedKeyValuePair] = []
+        var seen = Set<[UInt8]>()
+        while true {
+            let next = try readByte()
+            if next == 0xFF { break }
+            guard case .object(let o) = try parseValue(typeByte: next),
+                  o.count == 2, let k = o["k"], let v = o["v"] else {
+                throw corrupted("Key-Value Array element \(pairs.count) must be an Object with exactly the keys k and v")
+            }
+            guard seen.insert(try keyIdentity(k)).inserted else {
+                throw corrupted("Key-Value Array has two pairs with the same key")
+            }
+            pairs.append(SnowedKeyValuePair(key: k, value: v))
+        }
+        return pairs
+    }
+
     private mutating func readObjectPairs() throws -> [String: SnowedValue] {
         var dict: [String: SnowedValue] = [:]
         // Raw bytes of each key seen. Swift's String equality already treats NFC and NFD
@@ -241,6 +268,38 @@ private struct _SnowedParser {
     }
 }
 
+/// Bytes that identify a key for duplicate detection: its canonical encoding.
+func keyIdentity(_ key: SnowedValue) throws -> [UInt8] {
+    Array(try SnowedEncoder().encode(key))
+}
+
+/// A record read from either form (§5.11.1): an Object, or a Key-Value Array whose keys are
+/// all Strings, normalized to NFC. Keys equal after NFC are an error.
+func recordFields(_ value: SnowedValue, codingPath: [CodingKey]) throws -> [String: SnowedValue] {
+    func fail(_ message: String) -> DecodingError {
+        DecodingError.typeMismatch([String: Any].self, DecodingError.Context(codingPath: codingPath, debugDescription: message))
+    }
+    switch value {
+    case .object(let d):
+        return d
+    case .keyValueArray(let pairs):
+        var d: [String: SnowedValue] = [:]
+        for (i, pair) in pairs.enumerated() {
+            guard case .string(let raw) = pair.key else {
+                throw fail("Key-Value Array read as a record: key \(i) is not a String")
+            }
+            let key = normalizedKey(raw)
+            // Swift String equality is canonical, so NFC and NFD forms find each other here.
+            guard d.updateValue(pair.value, forKey: key) == nil else {
+                throw fail("Key-Value Array read as a record: two keys are \"\(key)\" after NFC normalization")
+            }
+        }
+        return d
+    default:
+        throw fail("Expected object")
+    }
+}
+
 // MARK: - Internal decoder
 
 final class _SnowedDecoder: Decoder {
@@ -255,9 +314,7 @@ final class _SnowedDecoder: Decoder {
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
-        guard case .object(let dict) = value else {
-            throw typeMismatch([String: Any].self, "Expected object")
-        }
+        let dict = try recordFields(value, codingPath: codingPath)
         return KeyedDecodingContainer(
             _SnowedKeyedDecodingContainer(dict: dict, codingPath: codingPath, userInfo: userInfo)
         )
@@ -427,11 +484,7 @@ private struct _SnowedKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     }
 
     func nestedContainer<NK: CodingKey>(keyedBy type: NK.Type, forKey key: Key) throws -> KeyedDecodingContainer<NK> {
-        guard case .object(let d) = try require(key) else {
-            throw DecodingError.typeMismatch([String: Any].self, DecodingError.Context(
-                codingPath: path(key), debugDescription: "Expected object"
-            ))
-        }
+        let d = try recordFields(try require(key), codingPath: path(key))
         return KeyedDecodingContainer(_SnowedKeyedDecodingContainer<NK>(dict: d, codingPath: path(key), userInfo: userInfo))
     }
 
@@ -520,9 +573,7 @@ private final class _SnowedUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     }
 
     func nestedContainer<NK: CodingKey>(keyedBy type: NK.Type) throws -> KeyedDecodingContainer<NK> {
-        guard case .object(let d) = try nextValue() else {
-            throw DecodingError.typeMismatch([String: Any].self, DecodingError.Context(codingPath: currentPath(), debugDescription: "Expected object"))
-        }
+        let d = try recordFields(try nextValue(), codingPath: currentPath())
         return KeyedDecodingContainer(_SnowedKeyedDecodingContainer<NK>(dict: d, codingPath: currentPath(), userInfo: userInfo))
     }
 
@@ -624,6 +675,45 @@ private func decodeTyped<T: Decodable>(
         }
         return u as! T
     }
+    if let D = T.self as? _SnowedDecodableDictionary.Type {
+        return try D._snowedDecode(value, codingPath: codingPath, userInfo: userInfo) as! T
+    }
     let dec = _SnowedDecoder(value: value, codingPath: codingPath, userInfo: userInfo)
     return try T(from: dec)
+}
+
+// MARK: - Dictionaries (maps, §5.11.1)
+
+/// Dictionaries are read from a Key-Value Array, or from an Object whose keys become String key
+/// values, rather than through `Dictionary`'s own `Decodable` conformance.
+protocol _SnowedDecodableDictionary {
+    static func _snowedDecode(_ value: SnowedValue, codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> Self
+}
+
+extension Dictionary: _SnowedDecodableDictionary where Key: Decodable, Value: Decodable {
+    static func _snowedDecode(_ value: SnowedValue, codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> Self {
+        let pairs: [SnowedKeyValuePair]
+        switch value {
+        case .keyValueArray(let p): pairs = p
+        case .object(let o):        pairs = o.map { SnowedKeyValuePair(key: .string($0.key), value: $0.value) }
+        default:
+            throw DecodingError.typeMismatch(Self.self, DecodingError.Context(
+                codingPath: codingPath, debugDescription: "Expected Key-Value Array (0x41) or Object"
+            ))
+        }
+        var result: [Key: Value] = [:]
+        result.reserveCapacity(pairs.count)
+        for (i, pair) in pairs.enumerated() {
+            let at = codingPath + [_SnowedKey(intValue: i)]
+            let key = try decodeTyped(pair.key, as: Key.self, codingPath: at + [_SnowedKey(stringValue: "k")], userInfo: userInfo)
+            let val = try decodeTyped(pair.value, as: Value.self, codingPath: at + [_SnowedKey(stringValue: "v")], userInfo: userInfo)
+            guard result.updateValue(val, forKey: key) == nil else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: at,
+                    debugDescription: "Two keys are different on the wire but equal as Swift Dictionary keys (§5.11.1)"
+                ))
+            }
+        }
+        return result
+    }
 }

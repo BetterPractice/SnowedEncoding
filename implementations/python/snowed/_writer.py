@@ -7,11 +7,13 @@ import struct
 
 from ._decimal_text import canonical_decimal_text
 from ._keys import nfc_key
+from ._kv import canonical_key
 from ._types import (
     SnowedEncodeError,
     SnowedValue,
     _SVNull, _SVBool, _SVInt64, _SVUInt64, _SVFloat64, _SVDateTime,
     _SVBinary, _SVStr, _SVDecimal, _SVUuid, _SVArray, _SVObject,
+    _SVKeyValueArray,
 )
 
 
@@ -112,6 +114,23 @@ class SnowedWriter:
     def write_array_end(self) -> None:
         self._buf.append(0xFF)
 
+    def write_kvarray_begin(self) -> None:
+        self._buf.append(0x41)
+
+    def write_kvarray_end(self) -> None:
+        self._buf.append(0xFF)
+
+    def write_pair_key(self) -> None:
+        """Begin a pair Object and write its ``k`` key (spec §5.11.1)."""
+        self._buf += b"\x80\x01k"
+
+    def write_pair_value(self) -> None:
+        """Write the ``v`` key of a pair Object, after its key value."""
+        self._buf += b"\x01v"
+
+    def write_pair_end(self) -> None:
+        self._buf.append(0x00)
+
     def write_object_begin(self) -> None:
         self._buf.append(0x80)
 
@@ -179,6 +198,27 @@ class SnowedWriter:
             for elem in value.elements:
                 self.write_value(elem, depth=depth + 1, max_depth=max_depth)
             self.write_array_end()
+        elif isinstance(value, _SVKeyValueArray):
+            # The Key-Value Array and each pair Object are containers (§7.2).
+            _check_depth(depth, max_depth)
+            self.write_kvarray_begin()
+            seen_keys: set[object] = set()
+            for k, v in value.pairs:
+                _check_depth(depth + 1, max_depth)
+                ck = canonical_key(k)
+                if ck in seen_keys:
+                    # A decoder must reject duplicate keys (§5.11.1), so
+                    # don't write bytes that can't be read back.
+                    raise SnowedEncodeError(
+                        f"Duplicate key {k!r} in SnowedValue.KeyValueArray"
+                    )
+                seen_keys.add(ck)
+                self.write_pair_key()
+                self.write_value(k, depth=depth + 2, max_depth=max_depth)
+                self.write_pair_value()
+                self.write_value(v, depth=depth + 2, max_depth=max_depth)
+                self.write_pair_end()
+            self.write_kvarray_end()
         elif isinstance(value, _SVObject):
             _check_depth(depth, max_depth)
             self.write_object_begin()
