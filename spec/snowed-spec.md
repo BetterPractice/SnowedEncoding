@@ -93,7 +93,7 @@ When a parser encounters a type indicator byte that is **not** in the defined ty
 | 0x06 | Int64 (0x04) | Read 8 bytes; return as Int64 |
 | 0x0A | Float64 (0x08) | Read 8 bytes; return as Float64 |
 | 0x14 | Binary (0x10) | Read 8-byte length, then that many bytes; return as Binary |
-| 0x41 | Array (0x40) | Read elements until Sentinel; return as Array |
+| 0x42 | Array (0x40) | Read elements until Sentinel; return as Array |
 | 0xC0 | Object (0x80) | Read key-value pairs until terminator; return as Object |
 
 **Defined subtypes and older parsers:** A parser that does not implement UInt64 (0x05) will parse it as Int64 — values ≤ Int64 max are preserved correctly; larger values will appear as negative numbers. A parser that does not implement DateTime (0x09) will parse it as Float64 — the raw millisecond value is preserved. A parser that does not implement String (0x11), Decimal (0x12), or UUID (0x13) will parse them as Binary — the raw bytes are preserved and remain decodeable.
