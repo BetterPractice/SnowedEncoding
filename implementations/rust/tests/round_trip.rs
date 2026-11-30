@@ -1,3 +1,5 @@
+#![allow(clippy::approx_constant)] // 3.14 is a wire-format test value, not an approximation of PI
+
 extern crate alloc;
 
 use alloc::{
@@ -7,19 +9,21 @@ use alloc::{
     vec::Vec,
 };
 
-use snowed::{decode, encode, DecodeError, SnowedValue};
+use snowed::{
+    decode, decode_with_max_depth, encode, encode_with_max_depth, DecodeError, EncodeError, SnowedValue,
+};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ────────────────────────────────────────────────────────────────────────────
 
 fn round_trip(value: &SnowedValue) -> SnowedValue {
-    let encoded = encode(value);
+    let encoded = encode(value).expect("encode failed");
     decode(&encoded).expect("round-trip decode failed")
 }
 
 fn assert_bytes(value: &SnowedValue, expected_hex: &str) {
-    let encoded = encode(value);
+    let encoded = encode(value).expect("encode failed");
     let expected: Vec<u8> = expected_hex
         .split_whitespace()
         .map(|h| u8::from_str_radix(h, 16).unwrap())
@@ -392,9 +396,9 @@ fn forward_compat_unknown_binary_subtype_0x14() {
 }
 
 #[test]
-fn forward_compat_unknown_array_subtype_0x41() {
-    // 0x41 → Array family → decode as Array
-    let bytes = [0x41u8, 0x03u8, 0xFFu8]; // array [true] with unknown array type byte
+fn forward_compat_unknown_array_subtype_0x42() {
+    // 0x42 (0x41 is the Key-Value Array) → Array family → decode as Array
+    let bytes = [0x42u8, 0x03u8, 0xFFu8]; // array [true] with unknown array type byte
     let result = decode(&bytes).unwrap();
     assert_eq!(result, SnowedValue::Array(vec![SnowedValue::Bool(true)]));
 }
@@ -452,7 +456,7 @@ fn error_uuid_wrong_length() {
 
 #[test]
 fn error_trailing_bytes() {
-    let mut bytes = encode(&SnowedValue::Null);
+    let mut bytes = encode(&SnowedValue::Null).unwrap();
     bytes.push(0x00); // extra byte
     assert_eq!(decode(&bytes), Err(DecodeError::TrailingBytes));
 }
@@ -465,6 +469,133 @@ fn error_invalid_decimal_string() {
     bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&payload);
     assert_eq!(decode(&bytes), Err(DecodeError::InvalidDecimalString));
+}
+
+#[test]
+fn error_decimal_not_plain_notation() {
+    for payload in ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3", " 1", "\u{0661}"] {
+        let mut bytes = vec![0x12u8];
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(payload.as_bytes());
+        assert_eq!(decode(&bytes), Err(DecodeError::InvalidDecimalString), "payload {payload:?}");
+    }
+}
+
+#[test]
+fn decimal_non_canonical_accepted() {
+    let mut bytes = vec![0x12u8];
+    bytes.extend_from_slice(&4u64.to_le_bytes());
+    bytes.extend_from_slice(b"1.50");
+    assert_eq!(decode(&bytes), Ok(SnowedValue::Decimal("1.50".to_string())));
+}
+
+#[test]
+fn error_length_near_int32_max() {
+    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(decode(&bytes), Err(DecodeError::UnexpectedEof));
+}
+
+#[test]
+fn error_length_near_usize_max() {
+    // `pos + count` would overflow here.
+    let mut bytes = vec![0x10u8];
+    bytes.extend_from_slice(&(usize::MAX as u64 - 3).to_le_bytes());
+    assert!(decode(&bytes).is_err());
+}
+
+fn nested_arrays(depth: usize, inner: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x40u8; depth];
+    bytes.extend_from_slice(inner);
+    bytes.extend(core::iter::repeat_n(0xFFu8, depth));
+    bytes
+}
+
+#[test]
+fn depth_limit_allows_scalars_at_max_depth() {
+    let mut value = decode(&nested_arrays(64, &[0x03])).unwrap();
+    for _ in 0..64 {
+        match value {
+            SnowedValue::Array(mut elems) => value = elems.remove(0),
+            other => panic!("expected array, got {other:?}"),
+        }
+    }
+    assert_eq!(value, SnowedValue::Bool(true));
+}
+
+#[test]
+fn error_depth_limit_exceeded() {
+    assert_eq!(decode(&nested_arrays(65, &[])), Err(DecodeError::DepthLimitExceeded));
+    // Objects count too.
+    assert_eq!(decode(&nested_arrays(64, &[0x80, 0x00])), Err(DecodeError::DepthLimitExceeded));
+}
+
+#[test]
+fn depth_limit_configurable() {
+    assert_eq!(decode_with_max_depth(&nested_arrays(3, &[]), 2), Err(DecodeError::DepthLimitExceeded));
+    assert!(decode_with_max_depth(&nested_arrays(100, &[]), 100).is_ok());
+}
+
+/// `depth` nested containers, alternating Object and Array, around a scalar.
+fn nested_values(depth: usize) -> SnowedValue {
+    let mut value = SnowedValue::Bool(true);
+    for i in 0..depth {
+        value = if i % 2 == 0 {
+            let mut map = BTreeMap::new();
+            map.insert("x".to_string(), value);
+            SnowedValue::Object(map)
+        } else {
+            SnowedValue::Array(vec![value])
+        };
+    }
+    value
+}
+
+#[test]
+fn encode_depth_limit_allows_max_depth() {
+    let value = nested_values(64);
+    let bytes = encode(&value).unwrap();
+    assert_eq!(decode(&bytes).unwrap(), value);
+}
+
+#[test]
+fn error_encode_depth_limit_exceeded() {
+    assert_eq!(encode(&nested_values(65)), Err(EncodeError::DepthLimitExceeded));
+    assert_eq!(
+        encode(&SnowedValue::Array(vec![nested_values(64)])),
+        Err(EncodeError::DepthLimitExceeded)
+    );
+}
+
+#[test]
+fn encode_depth_limit_configurable() {
+    assert!(encode_with_max_depth(&nested_values(3), 3).is_ok());
+    assert_eq!(encode_with_max_depth(&nested_values(4), 3), Err(EncodeError::DepthLimitExceeded));
+    let value = nested_values(100);
+    let bytes = encode_with_max_depth(&value, 100).unwrap();
+    assert_eq!(decode_with_max_depth(&bytes, 100).unwrap(), value);
+}
+
+#[test]
+fn encode_depth_limit_ignores_scalars() {
+    // A scalar root needs no depth; one container of scalars is depth 1.
+    assert!(encode_with_max_depth(&SnowedValue::Int64(1), 0).is_ok());
+    assert_eq!(encode_with_max_depth(&SnowedValue::Array(vec![]), 0), Err(EncodeError::DepthLimitExceeded));
+    let flat = SnowedValue::Array(vec![SnowedValue::Null, SnowedValue::String("a".into())]);
+    assert!(encode_with_max_depth(&flat, 1).is_ok());
+}
+
+#[test]
+fn error_encode_empty_key() {
+    let mut map = BTreeMap::new();
+    map.insert(String::new(), SnowedValue::Null);
+    assert_eq!(encode(&SnowedValue::Object(map)), Err(EncodeError::EmptyKey));
+}
+
+#[test]
+fn error_encode_key_too_long() {
+    let mut map = BTreeMap::new();
+    map.insert("k".repeat(256), SnowedValue::Null);
+    assert_eq!(encode(&SnowedValue::Object(map)), Err(EncodeError::KeyTooLong(256)));
 }
 
 #[test]
@@ -481,4 +612,386 @@ fn object_sentinel_in_value_position() {
     // 0x80 + key "x" (len=1) + 0xFF in value position → terminates the object
     let bytes = [0x80u8, 0x01, b'x', 0xFF];
     assert_eq!(decode(&bytes).unwrap(), SnowedValue::Object(BTreeMap::new()));
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Key normalization (§6.1)
+// ────────────────────────────────────────────────────────────────────────────
+
+const NFC_E_ACUTE: &str = "\u{E9}"; // é, precomposed
+const NFD_E_ACUTE: &str = "e\u{301}"; // e + combining acute
+
+/// Bytes of an Object whose keys are given raw and whose values are all Null.
+fn object_with_raw_keys(keys: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = vec![0x80u8];
+    for key in keys {
+        bytes.push(key.len() as u8);
+        bytes.extend_from_slice(key);
+        bytes.push(0x00);
+    }
+    bytes.push(0x00);
+    bytes
+}
+
+fn object_of(keys: &[&str]) -> SnowedValue {
+    SnowedValue::Object(keys.iter().map(|k| (k.to_string(), SnowedValue::Null)).collect())
+}
+
+#[test]
+fn ascii_keys_unaffected_by_normalization() {
+    let value = object_of(&["a", "b", "Kelvin"]);
+    assert_eq!(round_trip(&value), value);
+}
+
+#[test]
+fn duplicate_raw_identical_keys_keep_last_value() {
+    // Byte-identical duplicates aren't collisions; they follow §5.12.
+    let bytes = [0x80u8, 0x01, b'a', 0x04, 1, 0, 0, 0, 0, 0, 0, 0, 0x01, b'a', 0x04, 2, 0, 0, 0, 0, 0, 0, 0, 0x00];
+    let mut map = BTreeMap::new();
+    map.insert("a".to_string(), SnowedValue::Int64(2));
+    assert_eq!(decode(&bytes).unwrap(), SnowedValue::Object(map));
+}
+
+#[cfg(feature = "unicode-normalization")]
+mod normalization {
+    use super::*;
+
+    #[test]
+    fn nfd_key_decodes_as_nfc() {
+        let bytes = object_with_raw_keys(&[NFD_E_ACUTE.as_bytes()]);
+        assert_eq!(decode(&bytes).unwrap(), object_of(&[NFC_E_ACUTE]));
+    }
+
+    #[test]
+    fn nfd_key_encodes_as_nfc() {
+        let encoded = encode(&object_of(&[NFD_E_ACUTE])).unwrap();
+        assert_eq!(encoded, object_with_raw_keys(&[NFC_E_ACUTE.as_bytes()]));
+    }
+
+    #[test]
+    fn nfc_non_ascii_key_round_trips_unchanged() {
+        let value = object_of(&[NFC_E_ACUTE, "日本"]);
+        assert_eq!(round_trip(&value), value);
+    }
+
+    #[test]
+    fn decode_nfc_and_nfd_forms_collide() {
+        for keys in [
+            [NFC_E_ACUTE.as_bytes(), NFD_E_ACUTE.as_bytes()],
+            [NFD_E_ACUTE.as_bytes(), NFC_E_ACUTE.as_bytes()],
+        ] {
+            assert_eq!(
+                decode(&object_with_raw_keys(&keys)),
+                Err(DecodeError::KeyCollision(NFC_E_ACUTE.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn decode_raw_identical_nfd_duplicates_are_not_collisions() {
+        let bytes = object_with_raw_keys(&[NFD_E_ACUTE.as_bytes(), NFD_E_ACUTE.as_bytes()]);
+        assert_eq!(decode(&bytes).unwrap(), object_of(&[NFC_E_ACUTE]));
+    }
+
+    #[test]
+    fn decode_ascii_key_collides_with_kelvin_sign() {
+        // U+212A KELVIN SIGN normalizes to ASCII "K".
+        let bytes = object_with_raw_keys(&[b"K", "\u{212A}".as_bytes()]);
+        assert_eq!(decode(&bytes), Err(DecodeError::KeyCollision("K".to_string())));
+    }
+
+    #[test]
+    fn encode_nfc_and_nfd_forms_collide() {
+        assert_eq!(
+            encode(&object_of(&[NFC_E_ACUTE, NFD_E_ACUTE])),
+            Err(EncodeError::KeyCollision(NFC_E_ACUTE.to_string()))
+        );
+        assert_eq!(
+            encode(&object_of(&["K", "\u{212A}"])),
+            Err(EncodeError::KeyCollision("K".to_string()))
+        );
+    }
+
+    #[test]
+    fn encode_key_length_judged_after_normalization() {
+        // 100 × (e + U+0301) is 300 bytes as written but 200 bytes in NFC.
+        let shrinks = NFD_E_ACUTE.repeat(100);
+        assert_eq!(shrinks.len(), 300);
+        let encoded = encode(&object_of(&[&shrinks])).unwrap();
+        assert_eq!(decode(&encoded).unwrap(), object_of(&[&NFC_E_ACUTE.repeat(100)]));
+
+        // U+0958 is excluded from composition: NFC is U+0915 U+093C, so
+        // 85 of them grow from 255 bytes to 510.
+        let grows = "\u{958}".repeat(85);
+        assert_eq!(grows.len(), 255);
+        assert_eq!(encode(&object_of(&[&grows])), Err(EncodeError::KeyTooLong(510)));
+    }
+
+    #[test]
+    fn encode_writes_normalized_keys_in_sorted_order() {
+        // "f" sorts before "é" either way, but NFD "e\u{301}" sorts before "f"
+        // as written; output is sorted by the normalized key.
+        let encoded = encode(&object_of(&[NFD_E_ACUTE, "f"])).unwrap();
+        assert_eq!(encoded, object_with_raw_keys(&[b"f", NFC_E_ACUTE.as_bytes()]));
+    }
+
+    #[test]
+    fn decode_key_that_grows_past_255_bytes() {
+        // A 255-byte key on the wire whose NFC form is 510 bytes is a decode
+        // error, so every decoded key can be encoded again (§6.1).
+        let raw = "\u{958}".repeat(85);
+        assert_eq!(raw.len(), 255);
+        assert_eq!(decode(&object_with_raw_keys(&[raw.as_bytes()])), Err(DecodeError::KeyTooLong(510)));
+    }
+
+    #[test]
+    fn decode_key_that_shrinks_under_nfc() {
+        // 85 × (e + U+0301) is 255 bytes on the wire, 170 in NFC.
+        let raw = NFD_E_ACUTE.repeat(85);
+        assert_eq!(raw.len(), 255);
+        let decoded = decode(&object_with_raw_keys(&[raw.as_bytes()])).unwrap();
+        assert_eq!(decoded, object_of(&[&NFC_E_ACUTE.repeat(85)]));
+    }
+}
+
+#[cfg(not(feature = "unicode-normalization"))]
+mod without_normalization {
+    use super::*;
+
+    #[test]
+    fn non_ascii_key_is_a_decode_error() {
+        for key in [NFC_E_ACUTE, NFD_E_ACUTE] {
+            assert_eq!(
+                decode(&object_with_raw_keys(&[key.as_bytes()])),
+                Err(DecodeError::NonAsciiKeyWithoutNormalization)
+            );
+        }
+    }
+
+    #[test]
+    fn non_ascii_key_is_an_encode_error() {
+        for key in [NFC_E_ACUTE, NFD_E_ACUTE] {
+            assert_eq!(encode(&object_of(&[key])), Err(EncodeError::NonAsciiKeyWithoutNormalization));
+        }
+    }
+
+    #[test]
+    fn non_ascii_string_values_are_fine() {
+        let value = SnowedValue::String(NFD_E_ACUTE.to_string());
+        assert_eq!(round_trip(&value), value);
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Decimal encoding (§5.9)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn error_encode_non_finite_or_invalid_decimal() {
+    for text in ["NaN", "nan", "sNaN", "Infinity", "-Infinity", "inf", "abc", "1e5", "", "-", ".5", "1.", "+1", " 1"] {
+        assert_eq!(
+            encode(&SnowedValue::Decimal(text.to_string())),
+            Err(EncodeError::InvalidDecimal(text.to_string())),
+            "text {text:?}"
+        );
+    }
+}
+
+#[test]
+fn encode_writes_canonical_decimal() {
+    for (text, canonical) in [
+        ("1.50", "1.5"),
+        ("1.000", "1"),
+        ("007", "7"),
+        ("-0", "0"),
+        ("-0.000", "0"),
+        ("00.010", "0.01"),
+        ("-3.14159", "-3.14159"),
+        ("123456789012345678901234567890123456789012345678901", "123456789012345678901234567890123456789012345678901"),
+    ] {
+        let bytes = encode(&SnowedValue::Decimal(text.to_string())).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), SnowedValue::Decimal(canonical.to_string()), "text {text:?}");
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Key-Value Array (0x41, §5.11.1)
+// ────────────────────────────────────────────────────────────────────────────
+
+fn hex(s: &str) -> Vec<u8> {
+    s.split_whitespace().map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
+}
+
+/// A pair Object `{k: <key bytes>, v: <value bytes>}`.
+fn pair(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x80, 0x01, b'k'];
+    out.extend_from_slice(key);
+    out.extend_from_slice(&[0x01, b'v']);
+    out.extend_from_slice(value);
+    out.push(0x00);
+    out
+}
+
+fn kvarray(pairs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![0x41];
+    for p in pairs {
+        out.extend_from_slice(p);
+    }
+    out.push(0xFF);
+    out
+}
+
+const INT1: [u8; 9] = [0x04, 1, 0, 0, 0, 0, 0, 0, 0];
+const INT2: [u8; 9] = [0x04, 2, 0, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn kvarray_empty() {
+    let v = SnowedValue::KeyValueArray(vec![]);
+    assert_bytes(&v, "41 FF");
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_spec_example_wire() {
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::Int64(1), SnowedValue::String("one".into())),
+        (SnowedValue::Int64(2), SnowedValue::String("two".into())),
+    ]);
+    assert_bytes(
+        &v,
+        "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 \
+         80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 FF",
+    );
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_round_trip_keeps_order_and_key_types() {
+    let mut obj_key = BTreeMap::new();
+    obj_key.insert("id".to_string(), SnowedValue::Int64(7));
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::String("z".into()), SnowedValue::Null),
+        (SnowedValue::Int64(1), SnowedValue::Bool(true)),
+        (SnowedValue::String("1".into()), SnowedValue::Bool(false)),
+        (SnowedValue::Object(obj_key), SnowedValue::Float64(1.5)),
+        (SnowedValue::Array(vec![SnowedValue::Int64(1)]), SnowedValue::Null),
+        (SnowedValue::Float64(0.0), SnowedValue::Int64(1)),
+        (SnowedValue::Float64(-0.0), SnowedValue::Int64(2)),
+        (SnowedValue::KeyValueArray(vec![]), SnowedValue::KeyValueArray(vec![
+            (SnowedValue::Null, SnowedValue::Null),
+        ])),
+    ]);
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_string_key_not_normalized_and_unlimited() {
+    let long = "x".repeat(300);
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::String("cafe\u{301}".into()), SnowedValue::Int64(1)),
+        (SnowedValue::String(long), SnowedValue::Int64(2)),
+    ]);
+    assert_eq!(round_trip(&v), v);
+}
+
+#[test]
+fn kvarray_is_distinct_from_array() {
+    let array = SnowedValue::Array(vec![]);
+    let kv = SnowedValue::KeyValueArray(vec![]);
+    assert_ne!(array, kv);
+    assert_eq!(encode(&array).unwrap(), [0x40, 0xFF]);
+    assert_eq!(encode(&kv).unwrap(), [0x41, 0xFF]);
+}
+
+#[test]
+fn kvarray_accepts_v_before_k() {
+    let mut p = vec![0x80, 0x01, b'v'];
+    p.extend_from_slice(&INT2);
+    p.extend_from_slice(&[0x01, b'k']);
+    p.extend_from_slice(&INT1);
+    p.push(0x00);
+    assert_eq!(
+        decode(&kvarray(&[p])).unwrap(),
+        SnowedValue::KeyValueArray(vec![(SnowedValue::Int64(1), SnowedValue::Int64(2))])
+    );
+}
+
+#[test]
+fn kvarray_invalid_pairs() {
+    // Element not an Object.
+    assert_eq!(decode(&kvarray(&[INT1.to_vec()])), Err(DecodeError::InvalidKeyValuePair));
+    // Missing v / missing k.
+    let mut no_v = vec![0x80, 0x01, b'k'];
+    no_v.extend_from_slice(&INT1);
+    no_v.push(0x00);
+    assert_eq!(decode(&kvarray(&[no_v])), Err(DecodeError::InvalidKeyValuePair));
+    let mut no_k = vec![0x80, 0x01, b'v'];
+    no_k.extend_from_slice(&INT1);
+    no_k.push(0x00);
+    assert_eq!(decode(&kvarray(&[no_k])), Err(DecodeError::InvalidKeyValuePair));
+    // Extra key.
+    let mut extra = pair(&INT1, &INT2);
+    extra.pop();
+    extra.extend_from_slice(&[0x01, b'x', 0x00, 0x00]);
+    assert_eq!(decode(&kvarray(&[extra])), Err(DecodeError::InvalidKeyValuePair));
+    // k twice.
+    let mut twice = pair(&INT1, &INT2);
+    twice.pop();
+    twice.extend_from_slice(&[0x01, b'k', 0x00, 0x00]);
+    assert_eq!(decode(&kvarray(&[twice])), Err(DecodeError::InvalidKeyValuePair));
+    // Sentinel in the value position of k: no key value.
+    assert_eq!(decode(&kvarray(&[vec![0x80, 0x01, b'k', 0xFF]])), Err(DecodeError::InvalidKeyValuePair));
+}
+
+#[test]
+fn kvarray_duplicate_keys_rejected_on_decode() {
+    let dup = kvarray(&[pair(&INT1, &INT1), pair(&INT1, &INT2)]);
+    assert_eq!(decode(&dup), Err(DecodeError::DuplicateMapKey));
+    // Decimal keys compare by canonical string: "1.50" == "1.5".
+    let d1 = hex("12 04 00 00 00 00 00 00 00 31 2E 35 30");
+    let d2 = hex("12 03 00 00 00 00 00 00 00 31 2E 35");
+    assert_eq!(decode(&kvarray(&[pair(&d1, &INT1), pair(&d2, &INT2)])), Err(DecodeError::DuplicateMapKey));
+    // Object keys with the same entries written in a different order are equal.
+    let o1 = hex("80 01 61 04 01 00 00 00 00 00 00 00 01 62 04 02 00 00 00 00 00 00 00 00");
+    let o2 = hex("80 01 62 04 02 00 00 00 00 00 00 00 01 61 04 01 00 00 00 00 00 00 00 00");
+    assert_eq!(decode(&kvarray(&[pair(&o1, &INT1), pair(&o2, &INT2)])), Err(DecodeError::DuplicateMapKey));
+    // Int64 1 and UInt64 1 are different Snowed types: distinct keys.
+    let u1 = hex("05 01 00 00 00 00 00 00 00");
+    assert!(decode(&kvarray(&[pair(&INT1, &INT1), pair(&u1, &INT2)])).is_ok());
+}
+
+#[test]
+fn kvarray_duplicate_keys_rejected_on_encode() {
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::Int64(1), SnowedValue::Null),
+        (SnowedValue::Int64(1), SnowedValue::Null),
+    ]);
+    assert_eq!(encode(&v), Err(EncodeError::DuplicateMapKey));
+    // Decimals compare canonically.
+    let v = SnowedValue::KeyValueArray(vec![
+        (SnowedValue::Decimal("1.50".into()), SnowedValue::Null),
+        (SnowedValue::Decimal("1.5".into()), SnowedValue::Null),
+    ]);
+    assert_eq!(encode(&v), Err(EncodeError::DuplicateMapKey));
+}
+
+#[test]
+fn kvarray_pairs_count_toward_depth() {
+    // Root Key-Value Array (depth 1), pair Object (depth 2), Array value (depth 3).
+    let v = SnowedValue::KeyValueArray(vec![(SnowedValue::Null, SnowedValue::Array(vec![]))]);
+    assert!(encode_with_max_depth(&v, 3).is_ok());
+    assert_eq!(encode_with_max_depth(&v, 2), Err(EncodeError::DepthLimitExceeded));
+    let bytes = encode(&v).unwrap();
+    assert!(decode_with_max_depth(&bytes, 3).is_ok());
+    assert_eq!(decode_with_max_depth(&bytes, 2), Err(DecodeError::DepthLimitExceeded));
+    // A scalar value inside a pair needs only two levels.
+    let flat = encode(&SnowedValue::KeyValueArray(vec![(SnowedValue::Null, SnowedValue::Null)])).unwrap();
+    assert!(decode_with_max_depth(&flat, 2).is_ok());
+    assert_eq!(decode_with_max_depth(&flat, 1), Err(DecodeError::DepthLimitExceeded));
+}
+
+#[test]
+fn kvarray_debug_output() {
+    let v = SnowedValue::KeyValueArray(vec![(SnowedValue::Int64(1), SnowedValue::Null)]);
+    assert_eq!(format!("{v:?}"), "KeyValueArray([(Int64(1), Null)])");
 }

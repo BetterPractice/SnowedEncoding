@@ -20,6 +20,7 @@ conformance/
     ├── decimal.json
     ├── uuid.json
     ├── array.json
+    ├── kvarray.json
     ├── object.json
     ├── nested.json
     ├── forward_compat.json
@@ -87,6 +88,7 @@ JSON has a limited type system. The following conventions are used in the `decod
 | Decimal     | `"decimal"`     | Canonical decimal string per spec §5.9 (e.g. `"-3.14159"`) |
 | UUID        | `"uuid"`        | Lowercase hyphenated string (e.g. `"550e8400-e29b-41d4-a716-446655440000"`) |
 | Array       | `"array"`       | JSON array of decoded value objects: `[{"type": "...", "value": ...}]` |
+| Key-Value Array | `"kvarray"` | JSON array of pairs, each `{"k": <decoded value object>, "v": <decoded value object>}`, in wire order |
 | Object      | `"object"`      | JSON object mapping each key to a decoded value object: `{"key": {"type": "...", "value": ...}}` |
 
 Notes:
@@ -94,7 +96,10 @@ Notes:
 - **NaN** matches any NaN bit pattern. **`"-0"`** must decode to negative zero, distinct from `0`.
 - **Decimal** is compared as its canonical string. Implementations without a native decimal type (§5.9) compare the decoded string directly.
 - **Integers**: a runner must parse string-form values exactly (as 64-bit integers), not through a floating-point type.
-- **Duplicate keys** are implementation-defined (§5.12) and are not covered by the vectors.
+- **Duplicate Object keys** are implementation-defined (§5.12) and are not covered by the vectors. Duplicate **Key-Value Array** keys are always an error (§5.11.1) and are covered.
+- **Key-Value Array** pairs are compared in order; the pair order of re-encoded output must match the input.
+- **Nesting depth**: the vectors assume the recommended default maximum depth of 64 (§7.2), with the root container at depth 1. `nested/max_depth` must decode and `invalid/deep_nesting*` must fail, so runners must decode with the default limit.
+- **Trailing bytes**: `hex` is a complete buffer, so bytes after the root value are a decode error (§7).
 
 ## Running Conformance Tests
 
@@ -115,4 +120,4 @@ Each implementation provides a conformance test runner as part of its normal tes
 | Python | `implementations/python/tests/test_conformance.py` |
 | Kotlin | `implementations/kotlin/src/jvmTest/kotlin/io/snowed/ConformanceTest.kt` |
 | Rust | `implementations/rust/tests/conformance.rs` |
-| C# | Not yet provided |
+| C# | `implementations/csharp/Snowed.Tests/ConformanceTests.cs` |

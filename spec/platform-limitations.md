@@ -8,13 +8,61 @@ Limitations are divided into two categories:
 
 ---
 
+## Cross-platform summary
+
+### Key normalization (spec §6.1)
+
+| Platform | NFC method | Source |
+|---|---|---|
+| Swift | `String.precomposedStringWithCanonicalMapping` | Foundation |
+| Kotlin (JVM) | `java.text.Normalizer.normalize(s, Normalizer.Form.NFC)` | JDK |
+| C# | `string.Normalize(NormalizationForm.FormC)` | .NET base library |
+| Python | `unicodedata.normalize("NFC", s)` | standard library |
+| Go | `norm.NFC.String(s)` | `golang.org/x/text/unicode/norm` (Go project's extended library; sanctioned dependency) |
+| Rust | `s.nfc().collect::<String>()` | `unicode-normalization` crate, default feature `unicode-normalization` (sanctioned dependency) |
+
+Each platform normalizes with the Unicode version its library ships. NFC is stable for assigned characters, so platforms only disagree on characters assigned in a newer Unicode version than one of them supports. Such characters pass through unnormalized.
+
+**Rust without the feature.** `no_std` targets that can't afford the normalization tables can disable the `unicode-normalization` feature. Without it, every key that isn't pure ASCII is rejected with an encode or decode error. This is never a silent mismatch.
+
+### Maps and records (spec §5.11.1)
+
+Every implementation writes maps as Key-Value Arrays (0x41) and records as Objects (0x80), except Python:
+
+| Python value | Written as |
+|---|---|
+| Dataclass | Object (record) |
+| Plain `dict` whose keys are all exactly `str` (not `str` subclasses such as `StrEnum`); includes the empty `dict` | Object (record) |
+| Any other `dict` | Key-Value Array |
+| `snowed.Map(...)`, a `dict` subclass | Key-Value Array |
+| Dataclass field annotated `dict[...]` / `Mapping[...]` | Key-Value Array |
+
+Python code commonly builds records as plain dicts (`dataclasses.asdict`, Pydantic `model_dump()`), so treating a plain string-keyed dict as a record matches how Python data is produced. `loads()` returns a `dict` for an Object and a `snowed.Map` for a Key-Value Array, so decoding and re-encoding keeps the form. A Key-Value Array whose keys aren't hashable (lists, dicts) can't be a Python `dict`, so it's a decode error from `loads()`; use `loads_value()`.
+
+**Rust `#[serde(flatten)]`:** serde serializes a struct with flattened fields through `serialize_map`, so it is written as a Key-Value Array. Record decoders accept that (String keys), but other implementations' untyped values will see a map, not a record.
+
+### Decimal precision (spec §5.9)
+
+| Platform | Native type | Limit | Lossless alternative |
+|---|---|---|---|
+| Swift | `Decimal` | 38 significant digits, exponent −128 to 127 | `SnowedDecimal` (string) |
+| C# | `decimal` | 28–29 significant digits, ±7.9×10²⁸ | — |
+| Kotlin | `BigDecimal` / `SnowedDecimal` | none | — |
+| Rust | `SnowedValue::Decimal` (string); `rust_decimal::Decimal` | none; 28 digits for `rust_decimal` | `SnowedValue::Decimal` |
+| Go | `string` with `decimal` tag | none | — |
+| Python | `decimal.Decimal` | none | — |
+
+Decoding a value into a native type that can't hold it exactly is a decode error, never rounding.
+
+---
+
 ## Swift
 
 ### UInt64 values on 32-bit platforms
 **Implementation note.** Swift's `UInt` is 32-bit on 32-bit platforms. Encoding a `UInt` that exceeds `UInt32.max` is not possible on those targets. All modern Apple platforms (iOS 7+, macOS 10.7+) are 64-bit; 32-bit targets are effectively unsupported.
 
 ### `Decimal` type
-**Implementation note.** Swift's `Decimal` maps to the Snowed Decimal type (0x12), encoded as a canonical UTF-8 string per §5.9 of the spec. `Decimal.description` produces the string representation; verify that no trailing zeros appear in output. Scale is not preserved across encode/decode — `Decimal(string: "1.00")` round-trips as `Decimal(string: "1")`.
+**Hard limitation.** Swift's `Decimal` maps to the Snowed Decimal type (0x12), encoded as a canonical UTF-8 string per §5.9 of the spec. It holds 38 significant digits with an exponent of −128 to 127, so decoding a value outside that into `Decimal` is a decode error. Use `SnowedDecimal`, which keeps the canonical string, for values from platforms with arbitrary precision (Kotlin `BigDecimal`, Python `Decimal`). `Decimal.nan` can't be encoded. Scale is not preserved across encode/decode — `Decimal(string: "1.00")` round-trips as `Decimal(string: "1")`.
 
 ### `Float` (32-bit)
 **Implementation note.** Swift `Float` values are widened to `Double` on encode with no precision loss. On decode, a Snowed Float64 value may be narrowed to `Float` with precision loss if the decoded value is assigned to a `Float` property; this is a consequence of the host type, not the encoding.

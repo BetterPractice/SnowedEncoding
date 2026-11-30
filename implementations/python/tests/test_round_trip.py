@@ -343,6 +343,78 @@ class TestDecimal:
         v = SnowedValue.Decimal("99.9")
         assert rt_value(v) == v
 
+    # ── Finite values only (§5.9) ──
+
+    @pytest.mark.parametrize("text", ["NaN", "-NaN", "sNaN", "Infinity", "-Infinity", "-Inf"])
+    def test_non_finite_raises(self, text):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(decimal.Decimal(text))
+
+    def test_non_finite_raises_in_object(self):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps({"price": decimal.Decimal("NaN")})
+
+    @pytest.mark.parametrize("text", ["NaN", "Infinity", "abc", "1e5", "", ".5", "5.", "+1", " 1"])
+    def test_invalid_text_raises_snowed_decimal(self, text):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(SnowedDecimal(text))
+
+    @pytest.mark.parametrize("text", ["NaN", "abc", "1e5"])
+    def test_invalid_text_raises_snowed_value(self, text):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(SnowedValue.Decimal(text))
+
+    @pytest.mark.parametrize("text, canonical", [
+        ("001.500", "1.5"),
+        ("-0.0", "0"),
+        ("-000", "0"),
+        ("10.0", "10"),
+        ("-0.010", "-0.01"),
+        ("42", "42"),
+    ])
+    def test_string_backed_written_canonical(self, text, canonical):
+        expected = snowed.dumps(SnowedDecimal(canonical))
+        assert snowed.dumps(SnowedDecimal(text)) == expected
+        assert snowed.dumps(SnowedValue.Decimal(text)) == expected
+        assert expected[9:] == canonical.encode()
+
+    # ── Exact values only (§5.9) — no rounding to the context precision ──
+
+    @pytest.mark.parametrize("text", [
+        "123456789012345678901234567890",                       # 30 digits
+        "1234567890123456789012345678901234567890.0123456789",  # 50 digits
+        "1" + "0" * 40,
+        "-0." + "0" * 40 + "1",
+        "9" * 60 + "." + "9" * 60,
+    ])
+    def test_high_precision_exact(self, text):
+        data = snowed.dumps(decimal.Decimal(text))
+        assert data[9:] == text.encode()
+        result = snowed.loads(data)
+        assert result == decimal.Decimal(text)
+        assert format(result, "f") == text
+        assert snowed.loads_value(data) == SnowedValue.Decimal(text)
+
+    def test_high_precision_trailing_zeros_stripped_exactly(self):
+        text = "1234567890123456789012345678901234567890.5000"
+        data = snowed.dumps(decimal.Decimal(text))
+        assert data[9:] == b"1234567890123456789012345678901234567890.5"
+
+    def test_exponent_form_written_plain(self):
+        assert snowed.dumps(decimal.Decimal("1E+40"))[9:] == b"1" + b"0" * 40
+        assert snowed.dumps(decimal.Decimal("1.20E-5"))[9:] == b"0.000012"
+
+    def test_decode_high_precision_exact(self):
+        # Decoding builds decimal.Decimal from the string, which is exact
+        # regardless of the context precision.
+        text = "1" + "0" * 40 + ".000000000000000000000000000000000000000001"
+        payload = text.encode()
+        data = bytes([0x12]) + struct.pack("<Q", len(payload)) + payload
+        with decimal.localcontext() as ctx:
+            ctx.prec = 5
+            result = snowed.loads(data)
+        assert format(result, "f") == text
+
 
 # ── UUID ──────────────────────────────────────────────────────────────────────
 
@@ -414,9 +486,11 @@ class TestObject:
         v = {"a": {"b": {"c": None}}}
         assert rt(v) == v
 
-    def test_non_string_key_raises(self):
-        with pytest.raises(SnowedEncodeError):
-            snowed.dumps({1: "value"})
+    def test_non_string_key_writes_key_value_array(self):
+        # A dict with a non-str key is a map (§5.11.1), not an Object.
+        data = snowed.dumps({1: "value"})
+        assert data[0] == 0x41
+        assert snowed.loads(data) == snowed.Map({1: "value"})
 
     def test_key_too_long_raises(self):
         with pytest.raises(SnowedEncodeError):
@@ -428,6 +502,144 @@ class TestObject:
     def test_snowed_value_single(self):
         v = SnowedValue.Object({"k": SnowedValue.Int64(42)})
         assert rt_value(v) == v
+
+
+# ── Key normalization (§6.1) ──────────────────────────────────────────────────
+
+NFC_E = "\u00e9"          # é, 2 UTF-8 bytes
+NFD_E = "e\u0301"         # e + combining acute, 3 UTF-8 bytes
+
+
+def obj_wire(*pairs: tuple[bytes, bytes]) -> bytes:
+    """Build an Object from raw key bytes and encoded values."""
+    out = bytearray([0x80])
+    for key, value in pairs:
+        out.append(len(key))
+        out += key
+        out += value
+    out.append(0x00)
+    return bytes(out)
+
+
+INT_1 = snowed.dumps(1)
+INT_2 = snowed.dumps(2)
+
+
+@dataclass
+class _Cafe:
+    café: int = 0  # NFC field name
+
+
+class TestKeyNormalization:
+
+    # ── Decode ──
+
+    def test_nfd_key_decodes_as_nfc(self):
+        data = obj_wire((("caf" + NFD_E).encode(), INT_1))
+        assert snowed.loads(data) == {"caf" + NFC_E: 1}
+
+    def test_nfd_key_decodes_as_nfc_snowed_value(self):
+        data = obj_wire((("caf" + NFD_E).encode(), INT_1))
+        assert snowed.loads_value(data) == SnowedValue.Object(
+            {"caf" + NFC_E: SnowedValue.Int64(1)}
+        )
+
+    def test_nfd_key_matches_nfc_dataclass_field(self):
+        data = obj_wire((("caf" + NFD_E).encode(), INT_1))
+        assert snowed.loads_dataclass(data, _Cafe) == _Cafe(1)
+
+    @pytest.mark.parametrize("decode", [snowed.loads, snowed.loads_value,
+                                        lambda d: snowed.loads_dataclass(d, _Cafe)])
+    def test_nfc_nfd_collision_fails_decode(self, decode):
+        data = obj_wire(
+            (("caf" + NFC_E).encode(), INT_1),
+            (("caf" + NFD_E).encode(), INT_2),
+        )
+        with pytest.raises(SnowedDecodeError, match="collide"):
+            decode(data)
+
+    def test_collision_in_nested_object_fails_decode(self):
+        inner = obj_wire((NFD_E.encode(), INT_1), (NFC_E.encode(), INT_2))
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(obj_wire((b"outer", inner)))
+
+    def test_same_key_in_sibling_objects_ok(self):
+        a = obj_wire((NFC_E.encode(), INT_1))
+        b = obj_wire((NFD_E.encode(), INT_2))
+        data = bytes([0x40]) + a + b + bytes([0xFF])
+        assert snowed.loads(data) == [{NFC_E: 1}, {NFC_E: 2}]
+
+    def test_raw_identical_duplicates_keep_policy(self):
+        # Byte-identical keys are plain duplicates (§5.12): last value wins,
+        # as before.
+        data = obj_wire((NFD_E.encode(), INT_1), (NFD_E.encode(), INT_2))
+        assert snowed.loads(data) == {NFC_E: 2}
+        assert snowed.loads_value(data) == SnowedValue.Object({NFC_E: SnowedValue.Int64(2)})
+
+    # ── Encode ──
+
+    def test_nfd_key_encodes_as_nfc(self):
+        assert snowed.dumps({"caf" + NFD_E: 1}) == obj_wire((("caf" + NFC_E).encode(), INT_1))
+
+    def test_nfd_key_encodes_as_nfc_snowed_value(self):
+        v = SnowedValue.Object({"caf" + NFD_E: SnowedValue.Int64(1)})
+        assert snowed.dumps(v) == obj_wire((("caf" + NFC_E).encode(), INT_1))
+
+    def test_nfc_nfd_collision_fails_encode(self):
+        with pytest.raises(SnowedEncodeError, match="collides"):
+            snowed.dumps({"caf" + NFC_E: 1, "caf" + NFD_E: 2})
+
+    def test_nfc_nfd_collision_fails_encode_snowed_value(self):
+        v = SnowedValue.Object({NFC_E: SnowedValue.Int64(1), NFD_E: SnowedValue.Int64(2)})
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(v)
+
+    def test_streaming_normalizes(self):
+        buf = io.BytesIO()
+        snowed.dump({NFD_E: 1}, buf)
+        assert buf.getvalue() == obj_wire((NFC_E.encode(), INT_1))
+        buf.seek(0)
+        assert snowed.load(buf) == {NFC_E: 1}
+
+    def test_ascii_keys_unchanged(self):
+        assert snowed.dumps({"key": 1}) == obj_wire((b"key", INT_1))
+
+    # ── Length limit judged on the NFC form ──
+
+    def test_too_long_before_nfc_ok_after(self):
+        key = NFD_E * 100            # 300 bytes raw, 200 bytes NFC
+        data = snowed.dumps({key: 1})
+        assert data[1] == 200
+        assert snowed.loads(data) == {NFC_E * 100: 1}
+
+    def test_exactly_255_after_nfc(self):
+        key = "x" * 253 + NFD_E      # 256 bytes raw, 255 bytes NFC
+        data = snowed.dumps({key: 1})
+        assert data[1] == 0xFF
+        assert snowed.loads(data) == {"x" * 253 + NFC_E: 1}
+
+    def test_ok_before_nfc_too_long_after(self):
+        # U+0344 (2 bytes) is a composition exclusion: NFC decomposes it to
+        # U+0308 U+0301 (4 bytes).
+        key = "\u0344" * 100         # 200 bytes raw, 400 bytes NFC
+        assert len(key.encode()) <= 255
+        with pytest.raises(SnowedEncodeError, match="255"):
+            snowed.dumps({key: 1})
+
+    @pytest.mark.parametrize("decode", [snowed.loads, snowed.loads_value,
+                                        lambda d: snowed.loads_dataclass(d, _Cafe)])
+    def test_decode_key_too_long_after_nfc_fails(self, decode):
+        # U+0958 (3 bytes) is a composition exclusion: NFC is U+0915 U+093C
+        # (6 bytes). 85 of them are 255 bytes on the wire, 510 after NFC.
+        key = "\u0958" * 85
+        assert len(key.encode()) == 255
+        with pytest.raises(SnowedDecodeError, match="255"):
+            decode(obj_wire((key.encode(), INT_1)))
+
+    def test_decode_key_shrinking_under_nfc_ok(self):
+        key = NFD_E * 85             # 255 bytes on the wire, 170 after NFC
+        assert len(key.encode()) == 255
+        assert snowed.loads(obj_wire((key.encode(), INT_1))) == {NFC_E * 85: 1}
 
 
 # ── Dataclass ─────────────────────────────────────────────────────────────────
@@ -642,13 +854,53 @@ class TestErrors:
         with pytest.raises(SnowedDecodeError):
             snowed.loads(data, max_depth=64)
 
+    def test_length_near_int32_max_raises(self):
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(wire("10 FF FF FF 7F 00 00 00 00"))
+
+    @pytest.mark.parametrize(
+        "payload", ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3", "NaN", " 1", "1\n", "\u0661"]
+    )
+    def test_invalid_decimal_raises(self, payload):
+        raw = payload.encode("utf-8")
+        data = wire("12") + struct.pack("<Q", len(raw)) + raw
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(data)
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads_value(data)
+
+    def test_non_canonical_decimal_accepted(self):
+        data = wire("12") + struct.pack("<Q", 4) + b"1.50"
+        assert snowed.loads(data) == decimal.Decimal("1.50")
+
+    def test_scalars_at_max_depth_ok(self):
+        data = b"\x40" * 64 + b"\x03" + b"\xff" * 64
+        value = snowed.loads(data)
+        for _ in range(64):
+            value = value[0]
+        assert value is True
+        assert snowed.loads_value(data) is not None
+
+    def test_65_nested_arrays_raises(self):
+        data = b"\x40" * 65 + b"\xff" * 65
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads(data)
+        with pytest.raises(SnowedDecodeError):
+            snowed.loads_value(data)
+
+    def test_encode_empty_key_raises(self):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps({"": 1})
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(SnowedValue.Object({"": SnowedValue.Null()}))
+
     def test_encode_unencodable_type_raises(self):
         with pytest.raises(SnowedEncodeError):
             snowed.dumps(object())
 
-    def test_encode_non_str_dict_key_raises(self):
+    def test_encode_unencodable_dict_key_raises(self):
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps({42: "value"})
+            snowed.dumps({object(): "value"})
 
     def test_int64_overflow_raises(self):
         with pytest.raises(SnowedEncodeError):
@@ -657,3 +909,101 @@ class TestErrors:
     def test_naive_datetime_raises(self):
         with pytest.raises(SnowedEncodeError):
             snowed.dumps(datetime.datetime(2024, 1, 1))
+
+
+# ── Encode depth limit (spec §7.2) ────────────────────────────────────────────
+
+@dataclass
+class _DepthNode:
+    child: "_DepthNode | None" = None
+
+
+def _nested_lists(depth: int):
+    value: object = True
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _nested_dicts(depth: int):
+    value: object = 1
+    for _ in range(depth):
+        value = {"x": value}
+    return value
+
+
+def _nested_dataclasses(depth: int) -> _DepthNode:
+    node = _DepthNode()
+    for _ in range(depth - 1):
+        node = _DepthNode(child=node)
+    return node
+
+
+def _nested_values(depth: int) -> SnowedValue:
+    value: SnowedValue = SnowedValue.Bool(True)
+    for i in range(depth):
+        value = SnowedValue.Array([value]) if i % 2 else SnowedValue.Object({"x": value})
+    return value
+
+
+_DEPTH_BUILDERS = [
+    pytest.param(_nested_lists, id="list"),
+    pytest.param(_nested_dicts, id="dict"),
+    pytest.param(_nested_dataclasses, id="dataclass"),
+    pytest.param(_nested_values, id="snowed_value"),
+]
+
+
+class TestEncodeDepth:
+
+    @pytest.mark.parametrize("build", _DEPTH_BUILDERS)
+    def test_64_containers_encode_and_decode(self, build):
+        data = snowed.dumps(build(64))
+        snowed.loads(data)
+        snowed.loads_value(data)
+
+    @pytest.mark.parametrize("build", _DEPTH_BUILDERS)
+    def test_65_containers_raise_on_encode(self, build):
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(build(65))
+        with pytest.raises(SnowedEncodeError):
+            snowed.dump(build(65), io.BytesIO())
+
+    @pytest.mark.parametrize("build", _DEPTH_BUILDERS)
+    def test_custom_max_depth(self, build):
+        snowed.dumps(build(3), max_depth=3)
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(build(4), max_depth=3)
+        data = snowed.dumps(build(100), max_depth=100)
+        snowed.loads(data, max_depth=100)
+
+    def test_scalars_do_not_count(self):
+        # One container holding scalars is depth 1.
+        snowed.dumps([1, "a", None], max_depth=1)
+        snowed.dumps(SnowedValue.Array([SnowedValue.Null()]), max_depth=1)
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps([[1]], max_depth=1)
+
+    def test_scalar_root_with_zero_limit(self):
+        assert snowed.dumps(5, max_depth=0) == wire("04 05 00 00 00 00 00 00 00")
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps([], max_depth=0)
+
+    def test_snowed_value_inside_python_containers_counts(self):
+        # Depth carries across the boundary from Python lists into a SnowedValue tree.
+        inner = _nested_values(32)
+        snowed.loads(snowed.dumps(_wrap(inner, 32)))
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(_wrap(inner, 33))
+
+    def test_self_referential_list_raises_encode_error(self):
+        loop: list = []
+        loop.append(loop)
+        with pytest.raises(SnowedEncodeError):
+            snowed.dumps(loop)
+
+
+def _wrap(value: object, depth: int) -> object:
+    for _ in range(depth):
+        value = [value]
+    return value

@@ -1,4 +1,5 @@
 using System.Text;
+using Snowed.Internal;
 
 namespace Snowed;
 
@@ -33,6 +34,8 @@ public abstract class SnowedValue
     public static SnowedArray    Create(IEnumerable<SnowedValue> items) => new(items);
     public static SnowedObject   CreateObject()               => new();
     public static SnowedObject   CreateObject(IEnumerable<KeyValuePair<string, SnowedValue>> pairs) => new(pairs);
+    public static SnowedKeyValueArray CreateKeyValueArray()   => new();
+    public static SnowedKeyValueArray CreateKeyValueArray(IEnumerable<KeyValuePair<SnowedValue, SnowedValue>> pairs) => new(pairs);
 
     // Nested class trick — all subclasses are sealed and defined below.
     // They are part of the same namespace, not nested, to keep usage clean.
@@ -115,11 +118,78 @@ public sealed class SnowedString : SnowedValue
 
 // ── Decimal ──────────────────────────────────────────────────────────────────
 
+/// <summary>
+/// A Decimal value (0x12), held as its canonical string (§5.9): plain notation, no exponent,
+/// no trailing zeros, no leading zeros, negative zero normalised to <c>"0"</c>.
+/// </summary>
+/// <remarks>
+/// The string holds any valid value, including those from platforms with arbitrary precision
+/// (Kotlin <c>BigDecimal</c>, Python <c>Decimal</c>) that <see cref="decimal"/> can't represent.
+/// <see cref="ToDecimal"/> converts to <see cref="decimal"/> and throws rather than round when the
+/// value doesn't fit exactly (§5.9 "Exact values only"). Use this type for a property that must
+/// accept any decimal; a <see cref="decimal"/> property fails to deserialize such values.
+/// </remarks>
 public sealed class SnowedDecimal : SnowedValue
 {
-    public decimal Value { get; }
-    internal SnowedDecimal(decimal value) { Value = value; }
-    public override string ToString() => CanonicalDecimalString(Value);
+    private const System.Globalization.NumberStyles PlainStyles =
+        System.Globalization.NumberStyles.AllowLeadingSign | System.Globalization.NumberStyles.AllowDecimalPoint;
+
+    /// <summary>The canonical decimal string, e.g. <c>"1.5"</c> or <c>"-0.001"</c>.</summary>
+    public string Value { get; }
+
+    internal SnowedDecimal(decimal value) { Value = CanonicalDecimalString(value); }
+
+    // Caller guarantees canonical form.
+    private SnowedDecimal(string canonical) { Value = canonical; }
+
+    public override string ToString() => Value;
+
+    /// <summary>
+    /// Parses plain decimal text (optional <c>-</c>, one or more digits, optionally <c>.</c> and one
+    /// or more digits) into canonical form: <c>"001.50"</c> becomes <c>"1.5"</c>, <c>"-0.0"</c> becomes <c>"0"</c>.
+    /// </summary>
+    /// <exception cref="FormatException">
+    /// <paramref name="text"/> is not plain decimal syntax, including <c>"NaN"</c>, <c>"Infinity"</c>
+    /// and exponent notation: a Decimal is always a finite number (§5.9).
+    /// </exception>
+    public static SnowedDecimal Parse(string text)
+        => TryParse(text, out var result)
+            ? result
+            : throw new FormatException($"Not a plain decimal number: '{Truncate(text)}'");
+
+    /// <summary>Like <see cref="Parse"/>, but returns <c>false</c> instead of throwing.</summary>
+    public static bool TryParse(string? text, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SnowedDecimal? result)
+    {
+        string? canonical = text is null ? null : Canonicalize(text);
+        result = canonical is null ? null : new SnowedDecimal(canonical);
+        return result is not null;
+    }
+
+    /// <summary>Converts to <see cref="decimal"/>.</summary>
+    /// <exception cref="SnowedException">
+    /// The value can't be held exactly by <see cref="decimal"/> (more than 28–29 significant digits,
+    /// more than 28 fractional digits, or magnitude above ±7.9×10²⁸). It is never rounded (§5.9).
+    /// </exception>
+    public decimal ToDecimal()
+        => TryGetDecimal(out decimal d)
+            ? d
+            : throw new SnowedException($"Decimal {Truncate(Value)} can't be represented exactly by System.Decimal; " +
+                                        "use SnowedDecimal to read it (§5.9)");
+
+    /// <summary>
+    /// Converts to <see cref="decimal"/> when the value fits exactly; returns <c>false</c> if it
+    /// would have to be rounded or is out of range.
+    /// </summary>
+    public bool TryGetDecimal(out decimal value)
+    {
+        // decimal.TryParse rounds excess digits silently; a round trip back to the canonical
+        // string detects that. It fails outright on overflow.
+        if (decimal.TryParse(Value, PlainStyles, System.Globalization.CultureInfo.InvariantCulture, out value) &&
+            CanonicalDecimalString(value) == Value)
+            return true;
+        value = default;
+        return false;
+    }
 
     /// <summary>
     /// Converts a decimal to the canonical Snowed string form:
@@ -132,6 +202,41 @@ public sealed class SnowedDecimal : SnowedValue
         // The # specifier suppresses trailing zeros; the leading 0 ensures "0.5" not ".5".
         return value.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture);
     }
+
+    /// <summary>
+    /// Canonical form of plain decimal text (§5.9), or <c>null</c> if <paramref name="s"/> isn't an
+    /// optional <c>-</c>, one or more ASCII digits, and optionally <c>.</c> and one or more digits.
+    /// </summary>
+    internal static string? Canonicalize(string s)
+    {
+        bool negative = s.StartsWith('-');
+        int i = negative ? 1 : 0;
+        int intStart = i;
+        while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+        int intEnd = i;
+        if (intEnd == intStart) return null;
+        int fracStart = intEnd, fracEnd = intEnd;
+        if (i < s.Length)
+        {
+            if (s[i++] != '.') return null;
+            fracStart = i;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+            fracEnd = i;
+            if (fracEnd == fracStart || i != s.Length) return null;
+        }
+
+        while (intStart < intEnd - 1 && s[intStart] == '0') intStart++;      // leading zeros, keep one
+        while (fracEnd > fracStart && s[fracEnd - 1] == '0') fracEnd--;      // trailing zeros
+
+        bool isZero = intEnd - intStart == 1 && s[intStart] == '0' && fracEnd == fracStart;
+        var sb = new StringBuilder(s.Length);
+        if (negative && !isZero) sb.Append('-');                             // -0 → 0
+        sb.Append(s, intStart, intEnd - intStart);
+        if (fracEnd > fracStart) sb.Append('.').Append(s, fracStart, fracEnd - fracStart);
+        return sb.ToString();
+    }
+
+    private static string Truncate(string s) => s.Length <= 40 ? s : s[..40] + "…";
 }
 
 // ── UUID ─────────────────────────────────────────────────────────────────────
@@ -183,30 +288,125 @@ public sealed class SnowedArray : SnowedValue
     public override string ToString() => $"[{string.Join(", ", Items)}]";
 }
 
+// ── Key-Value Array ──────────────────────────────────────────────────────────
+
+/// <summary>
+/// A Key-Value Array (0x41, §5.11.1): a map, held as an ordered list of key/value pairs. Keys are
+/// any Snowed values, kept exactly as given: a String key is not NFC-normalized and has no length
+/// limit, and an Int64 key stays an Int64.
+/// </summary>
+/// <remarks>
+/// Pairs keep their order, so re-encoding writes them as they were read. Keys must be distinct,
+/// compared by Snowed type and value (Float64 and DateTime by bit pattern, Decimal by canonical
+/// string, Arrays and Objects element by element). <see cref="Add"/> doesn't check this; encoding a
+/// Key-Value Array with two equal keys throws a <see cref="SnowedException"/>, as decoding one does.
+/// </remarks>
+public sealed class SnowedKeyValueArray : SnowedValue
+{
+    public IList<KeyValuePair<SnowedValue, SnowedValue>> Pairs { get; }
+
+    internal SnowedKeyValueArray() { Pairs = new List<KeyValuePair<SnowedValue, SnowedValue>>(); }
+    internal SnowedKeyValueArray(IEnumerable<KeyValuePair<SnowedValue, SnowedValue>> pairs)
+    {
+        Pairs = new List<KeyValuePair<SnowedValue, SnowedValue>>(pairs);
+    }
+
+    public void Add(SnowedValue key, SnowedValue value) => Pairs.Add(new(key, value));
+    public KeyValuePair<SnowedValue, SnowedValue> this[int index] => Pairs[index];
+    public int Count => Pairs.Count;
+
+    /// <summary>Finds the value for <paramref name="key"/>, compared by Snowed type and value. Linear time.</summary>
+    public bool TryGetValue(SnowedValue key, out SnowedValue value)
+    {
+        foreach (var pair in Pairs)
+        {
+            if (SnowedValueEqualityComparer.Instance.Equals(pair.Key, key))
+            {
+                value = pair.Value;
+                return true;
+            }
+        }
+        value = null!;
+        return false;
+    }
+
+    public override string ToString()
+        => $"{{{string.Join(", ", Pairs.Select(p => $"{p.Key} => {p.Value}"))}}}";
+}
+
 // ── Object ───────────────────────────────────────────────────────────────────
 
+/// <summary>
+/// An Object. Keys are stored in NFC (§6.1) and lookups normalize the key they are given, so
+/// <c>"é"</c> written precomposed or as <c>e</c> + U+0301 finds the same entry. Storing a key that
+/// equals an existing, differently spelled key after NFC throws a <see cref="SnowedException"/>,
+/// so neither value is silently lost. <see cref="Keys"/> and <see cref="Pairs"/> return NFC keys.
+/// </summary>
 public sealed class SnowedObject : SnowedValue
 {
-    private readonly Dictionary<string, SnowedValue> _props;
+    private readonly Dictionary<string, SnowedValue> _props;   // by NFC key
+    // Spelling of each stored key that NFC changed, by its NFC form; null while there are none.
+    private Dictionary<string, string>? _rawByNfc;
 
     internal SnowedObject() { _props = new Dictionary<string, SnowedValue>(); }
-    internal SnowedObject(IEnumerable<KeyValuePair<string, SnowedValue>> pairs)
+    internal SnowedObject(IEnumerable<KeyValuePair<string, SnowedValue>> pairs) : this()
     {
-        _props = new Dictionary<string, SnowedValue>(pairs);
+        foreach (var kv in pairs)
+        {
+            if (ContainsKey(kv.Key) && Raw(KeyNormalization.Normalize(kv.Key)) == kv.Key)
+                throw new SnowedException($"Duplicate object key '{kv.Key}'");
+            this[kv.Key] = kv.Value;
+        }
     }
 
+    /// <exception cref="SnowedException">
+    /// On set: the key is not valid Unicode, or it equals a differently spelled key already in
+    /// the object after NFC normalization. Setting the same spelling again replaces the value.
+    /// </exception>
     public SnowedValue this[string key]
     {
-        get => _props[key];
-        set => _props[key] = value;
+        get => TryGetValue(key, out var value) ? value : throw new KeyNotFoundException($"Object key '{key}' not found");
+        set
+        {
+            string nfc = KeyNormalization.Normalize(key);
+            if (_props.ContainsKey(nfc))
+            {
+                string previous = Raw(nfc);
+                if (previous != key) throw KeyNormalization.Collision(previous, key, nfc);
+            }
+            else if (nfc != key)
+            {
+                (_rawByNfc ??= new Dictionary<string, string>())[nfc] = key;
+            }
+            _props[nfc] = value;
+        }
     }
 
-    public bool TryGetValue(string key, out SnowedValue value)  => _props.TryGetValue(key, out value!);
-    public bool ContainsKey(string key)                         => _props.ContainsKey(key);
+    public bool TryGetValue(string key, out SnowedValue value)
+    {
+        if (LookupKey(key) is { } nfc) return _props.TryGetValue(nfc, out value!);
+        value = null!;
+        return false;
+    }
+
+    public bool ContainsKey(string key)                         => LookupKey(key) is { } nfc && _props.ContainsKey(nfc);
     public ICollection<string> Keys                             => _props.Keys;
     public ICollection<SnowedValue> Values                      => _props.Values;
     public int Count                                            => _props.Count;
     public IEnumerable<KeyValuePair<string, SnowedValue>> Pairs => _props;
+
+    // For the reader, which has already normalized the key and checked it for collisions.
+    internal bool ContainsNfcKey(string nfc) => _props.ContainsKey(nfc);
+    internal void SetNfcKey(string nfc, SnowedValue value) => _props[nfc] = value;
+
+    private string Raw(string nfc) => _rawByNfc is not null && _rawByNfc.TryGetValue(nfc, out var raw) ? raw : nfc;
+
+    // A key that isn't valid Unicode can't have been stored, so it simply isn't found.
+    private static string? LookupKey(string key)
+    {
+        try { return KeyNormalization.Normalize(key); }
+        catch (SnowedException) { return null; }
+    }
 
     public override string ToString()
     {

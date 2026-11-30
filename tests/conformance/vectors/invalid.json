@@ -102,6 +102,126 @@
       "description": "Array ending inside a nested object",
       "hex": "40 80 01 78",
       "error": true
+    },
+    {
+      "name": "length_near_int32_max",
+      "description": "Binary claiming 2^31-1 bytes with none present (guards against `pos + len` overflow)",
+      "hex": "10 FF FF FF 7F 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "trailing_bytes",
+      "description": "A complete Null root followed by an extra byte (§7)",
+      "hex": "00 00",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal",
+      "description": "Decimal payload that is not a number (§5.9)",
+      "hex": "12 03 00 00 00 00 00 00 00 61 62 63",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal_exponent",
+      "description": "Decimal payload in exponent notation (§5.9)",
+      "hex": "12 03 00 00 00 00 00 00 00 31 65 35",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal_empty",
+      "description": "Decimal with an empty payload (§5.9)",
+      "hex": "12 00 00 00 00 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "invalid_decimal_no_fraction_digits",
+      "description": "Decimal with a '.' and no digits after it (§5.9)",
+      "hex": "12 02 00 00 00 00 00 00 00 31 2E",
+      "error": true
+    },
+    {
+      "name": "deep_nesting",
+      "description": "65 nested Arrays: exceeds the default maximum depth of 64 (§7.2)",
+      "hex": "40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
+      "error": true
+    },
+    {
+      "name": "deep_nesting_object",
+      "description": "64 nested Arrays around an Object: the Object is at depth 65 (§7.2)",
+      "hex": "40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 80 00 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_element_not_object",
+      "description": "Key-Value Array element that isn't an Object (§5.11.1)",
+      "hex": "41 04 01 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_missing_v",
+      "description": "Pair Object without v",
+      "hex": "41 80 01 6B 04 01 00 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_missing_k",
+      "description": "Pair Object without k",
+      "hex": "41 80 01 76 04 01 00 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_extra_key",
+      "description": "Pair Object with a key other than k and v",
+      "hex": "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 04 02 00 00 00 00 00 00 00 01 78 04 03 00 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_duplicate_int_keys",
+      "description": "Two pairs with Int64 key 1",
+      "hex": "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 04 01 00 00 00 00 00 00 00 00 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 04 02 00 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_duplicate_string_keys",
+      "description": "Two pairs with String key \"a\"",
+      "hex": "41 80 01 6B 11 01 00 00 00 00 00 00 00 61 01 76 04 01 00 00 00 00 00 00 00 00 80 01 6B 11 01 00 00 00 00 00 00 00 61 01 76 04 02 00 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_duplicate_object_keys",
+      "description": "Two pairs whose keys are equal Objects",
+      "hex": "41 80 01 6B 80 02 69 64 04 07 00 00 00 00 00 00 00 00 01 76 04 01 00 00 00 00 00 00 00 00 80 01 6B 80 02 69 64 04 07 00 00 00 00 00 00 00 00 01 76 04 02 00 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_duplicate_nfc_object_keys",
+      "description": "Object keys inside a key compare after NFC: {é: 1} and {e + U+0301: 1} are equal",
+      "hex": "41 80 01 6B 80 02 C3 A9 04 01 00 00 00 00 00 00 00 00 01 76 04 01 00 00 00 00 00 00 00 00 80 01 6B 80 03 65 CC 81 04 01 00 00 00 00 00 00 00 00 01 76 04 02 00 00 00 00 00 00 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "kvarray_depth",
+      "description": "63 nested Arrays around a Key-Value Array: its pair Object is at depth 65 (§7.2)",
+      "hex": "40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 04 02 00 00 00 00 00 00 00 00 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
+      "error": true
+    },
+    {
+      "name": "nfc_key_collision",
+      "description": "Keys é (NFC) and e + U+0301 (NFD) are the same key after normalization (§6.1)",
+      "hex": "80 02 C3 A9 04 01 00 00 00 00 00 00 00 03 65 CC 81 04 02 00 00 00 00 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "nfc_key_collision_reversed",
+      "description": "The NFD form first, then the NFC form (§6.1)",
+      "hex": "80 03 65 CC 81 04 01 00 00 00 00 00 00 00 02 C3 A9 04 02 00 00 00 00 00 00 00 00",
+      "error": true
+    },
+    {
+      "name": "nfc_key_collision_singleton",
+      "description": "U+212A KELVIN SIGN normalizes to ASCII K (§6.1)",
+      "hex": "80 01 4B 04 01 00 00 00 00 00 00 00 03 E2 84 AA 04 02 00 00 00 00 00 00 00 00",
+      "error": true
     }
   ]
 }

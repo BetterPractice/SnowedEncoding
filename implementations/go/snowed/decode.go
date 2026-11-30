@@ -17,11 +17,30 @@ func (e *unmarshalError) Error() string { return "snowed: " + e.msg }
 // ── Low-level reader ─────────────────────────────────────────────────────────
 
 type reader struct {
-	data []byte
-	pos  int
+	data     []byte
+	pos      int
+	depth    int
+	maxDepth int
+	// strict additionally rejects input that decodes fine but that an
+	// encoder must not write: keys not in NFC, duplicate keys, and
+	// non-canonical decimals. Used to check a Marshaler's output.
+	strict bool
 }
 
-func newReader(data []byte) *reader { return &reader{data: data} }
+// DefaultMaxDepth is the default maximum nesting depth of Arrays and Objects
+// (§7.2). The root container counts as depth 1; scalars don't count.
+const DefaultMaxDepth = 64
+
+func newReader(data []byte) *reader { return &reader{data: data, maxDepth: DefaultMaxDepth} }
+
+// enter records entry into an Array or Object, failing past maxDepth.
+func (r *reader) enter() error {
+	if r.depth >= r.maxDepth {
+		return &unmarshalError{fmt.Sprintf("nesting depth exceeds maximum of %d", r.maxDepth)}
+	}
+	r.depth++
+	return nil
+}
 
 func (r *reader) remaining() int { return len(r.data) - r.pos }
 
@@ -44,7 +63,7 @@ func (r *reader) readLE64() (uint64, error) {
 }
 
 func (r *reader) readBytes(n int) ([]byte, error) {
-	if r.pos+n > len(r.data) {
+	if n < 0 || n > len(r.data)-r.pos {
 		return nil, &unmarshalError{"unexpected end of input"}
 	}
 	b := r.data[r.pos : r.pos+n]
@@ -120,8 +139,13 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			}
 			return StringValue(string(payload)), nil
 		case 0x12:
-			if !isValidUTF8(payload) {
-				return Value{}, &unmarshalError{"decimal value contains invalid UTF-8"}
+			if !isPlainDecimal(payload) {
+				return Value{}, &unmarshalError{fmt.Sprintf("invalid decimal value %q", payload)}
+			}
+			if r.strict {
+				if canon, _ := canonicalDecimal(string(payload)); canon != string(payload) {
+					return Value{}, &unmarshalError{fmt.Sprintf("decimal value %q is not in canonical form %q", payload, canon)}
+				}
 			}
 			return DecimalValue(string(payload)), nil
 		case 0x13:
@@ -135,8 +159,16 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			return BinaryValue(append([]byte(nil), payload...)), nil
 		}
 
+	// ── Key-Value Array (0x41) ───────────────────────────────────────────────
+	case tb == 0x41:
+		return decodeKeyValueArray(r)
+
 	// ── Array family (0x40–0x7F) ─────────────────────────────────────────────
 	case tb >= 0x40 && tb <= 0x7F:
+		if err := r.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { r.depth-- }()
 		var elems []Value
 		for {
 			next, err := r.readByte()
@@ -156,7 +188,14 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 
 	// ── Object family (0x80–0xFE) ────────────────────────────────────────────
 	case tb >= 0x80 && tb <= 0xFE:
+		if err := r.enter(); err != nil {
+			return Value{}, err
+		}
+		defer func() { r.depth-- }()
 		m := make(map[string]Value)
+		// rawKeys maps each NFC key to the raw key bytes it was read as, so
+		// keys that differ only in normalization are caught (§6.1).
+		var rawKeys map[string]string
 		for {
 			keyLen, err := r.readByte()
 			if err != nil {
@@ -172,7 +211,31 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			if !isValidUTF8(keyBytes) {
 				return Value{}, &unmarshalError{"object key contains invalid UTF-8"}
 			}
-			key := string(keyBytes)
+			raw := string(keyBytes)
+			key := normalizeKey(raw)
+			if key != raw {
+				if r.strict {
+					return Value{}, &unmarshalError{fmt.Sprintf("object key %q is not in NFC", raw)}
+				}
+				if len(key) > 255 {
+					// Every decoded key must be encodable again (§6.1).
+					return Value{}, &unmarshalError{fmt.Sprintf("object key %q is %d bytes after NFC normalization, over the 255-byte limit", raw, len(key))}
+				}
+			}
+			if key != raw || rawKeys != nil {
+				if rawKeys == nil {
+					// First non-NFC key: backfill the keys seen so far,
+					// which were all already NFC.
+					rawKeys = make(map[string]string, len(m)+1)
+					for k := range m {
+						rawKeys[k] = k
+					}
+				}
+				if prev, ok := rawKeys[key]; ok && prev != raw {
+					return Value{}, &unmarshalError{fmt.Sprintf("object keys %q and %q are equal after NFC normalization", prev, raw)}
+				}
+				rawKeys[key] = raw
+			}
 			vt, err := r.readByte()
 			if err != nil {
 				return Value{}, err
@@ -184,6 +247,11 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 			if err != nil {
 				return Value{}, err
 			}
+			if r.strict {
+				if _, dup := m[key]; dup {
+					return Value{}, &unmarshalError{fmt.Sprintf("duplicate object key %q", key)}
+				}
+			}
 			m[key] = val // last value wins on duplicate keys
 		}
 		return ObjectValue(m), nil
@@ -194,6 +262,140 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 	}
 
 	return Value{}, &unmarshalError{fmt.Sprintf("unhandled type byte 0x%02X", tb)}
+}
+
+// decodeKeyValueArray reads the pairs of a Key-Value Array (§5.11.1) after
+// its 0x41 type byte. Every element must be a pair Object with exactly the
+// keys "k" and "v"; two pairs with equal keys are an error.
+func decodeKeyValueArray(r *reader) (Value, error) {
+	if err := r.enter(); err != nil {
+		return Value{}, err
+	}
+	defer func() { r.depth-- }()
+	pairs := []KeyValuePair{}
+	// seen holds each key's canonical encoding (see canonicalKey).
+	seen := make(map[string]struct{})
+	for {
+		next, err := r.readByte()
+		if err != nil {
+			return Value{}, err
+		}
+		if next == 0xFF {
+			break
+		}
+		if next < 0x80 || next > 0xFE {
+			return Value{}, &unmarshalError{fmt.Sprintf("Key-Value Array element %d is not an Object (type byte 0x%02X)", len(pairs), next)}
+		}
+		p, err := decodePair(r)
+		if err != nil {
+			return Value{}, fmt.Errorf("Key-Value Array element %d: %w", len(pairs), err)
+		}
+		ck, err := canonicalKey(p.Key)
+		if err != nil {
+			return Value{}, err
+		}
+		if _, dup := seen[ck]; dup {
+			return Value{}, &unmarshalError{fmt.Sprintf("duplicate Key-Value Array key %s", describeKey(p.Key))}
+		}
+		seen[ck] = struct{}{}
+		pairs = append(pairs, p)
+	}
+	return KeyValueArrayValue(pairs), nil
+}
+
+// decodePair reads a pair Object after its type byte.
+func decodePair(r *reader) (KeyValuePair, error) {
+	if err := r.enter(); err != nil {
+		return KeyValuePair{}, err
+	}
+	defer func() { r.depth-- }()
+	var p KeyValuePair
+	var haveK, haveV bool
+	for {
+		keyLen, err := r.readByte()
+		if err != nil {
+			return p, err
+		}
+		if keyLen == 0x00 {
+			break
+		}
+		keyBytes, err := r.readBytes(int(keyLen))
+		if err != nil {
+			return p, err
+		}
+		key := string(keyBytes)
+		if key != "k" && key != "v" {
+			return p, &unmarshalError{fmt.Sprintf("pair Object has key %q; only \"k\" and \"v\" are allowed", key)}
+		}
+		if (key == "k" && haveK) || (key == "v" && haveV) {
+			return p, &unmarshalError{fmt.Sprintf("pair Object has key %q twice", key)}
+		}
+		if r.strict && key == "k" && haveV {
+			return p, &unmarshalError{"pair Object writes \"v\" before \"k\""}
+		}
+		vt, err := r.readByte()
+		if err != nil {
+			return p, err
+		}
+		if vt == 0xFF {
+			break
+		}
+		val, err := decodeValueWithTypeByte(r, vt)
+		if err != nil {
+			return p, err
+		}
+		if key == "k" {
+			p.Key, haveK = val, true
+		} else {
+			p.Value, haveV = val, true
+		}
+	}
+	if !haveK {
+		return p, &unmarshalError{"pair Object has no \"k\""}
+	}
+	if !haveV {
+		return p, &unmarshalError{"pair Object has no \"v\""}
+	}
+	return p, nil
+}
+
+// canonicalKey returns the canonical encoding of a decoded key, used to
+// compare Key-Value Array keys by Snowed type and value (§5.11.1): Float64
+// and DateTime by bit pattern, Decimals in canonical form, Object keys
+// (already NFC from decoding) sorted, and Arrays and Objects element by
+// element.
+func canonicalKey(v Value) (string, error) {
+	buf := &bytesBuffer{}
+	if err := encodeValue(&encodeState{Writer: buf, maxDepth: math.MaxInt}, v); err != nil {
+		return "", err
+	}
+	return string(buf.b), nil
+}
+
+// isPlainDecimal reports whether b is a decimal in plain notation (§5.9):
+// an optional '-', one or more digits, optionally '.' and one or more digits.
+func isPlainDecimal(b []byte) bool {
+	i := 0
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	digits := func() int {
+		start := i
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		return i - start
+	}
+	if digits() == 0 {
+		return false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if digits() == 0 {
+			return false
+		}
+	}
+	return i == len(b)
 }
 
 // ── Reflection-based struct decoder ──────────────────────────────────────────
@@ -335,31 +537,25 @@ func assignValue(v Value, dst reflect.Value) error {
 			dst.Set(reflect.Zero(dst.Type()))
 			return nil
 		}
-		if v.Type != TypeObject {
-			return typeMismatch("map", v.Type)
-		}
-		if dst.Type().Key().Kind() != reflect.String {
-			return &unmarshalError{fmt.Sprintf("cannot decode Object into map with non-string key type %s", dst.Type().Key())}
-		}
-		m := reflect.MakeMap(dst.Type())
-		for k, val := range v.Object {
-			ev := reflect.New(dst.Type().Elem()).Elem()
-			if err := assignValue(val, ev); err != nil {
-				return err
-			}
-			m.SetMapIndex(reflect.ValueOf(k), ev)
-		}
-		dst.Set(m)
+		return assignMap(v, dst)
 
 	case reflect.Struct:
 		if v.Type == TypeNull {
 			dst.Set(reflect.Zero(dst.Type()))
 			return nil
 		}
-		if v.Type != TypeObject {
+		switch v.Type {
+		case TypeObject:
+			return assignObject(v.Object, dst)
+		case TypeKeyValueArray:
+			fields, err := recordFieldsFromPairs(v.Pairs)
+			if err != nil {
+				return err
+			}
+			return assignObject(fields, dst)
+		default:
 			return typeMismatch("struct", v.Type)
 		}
-		return assignObject(v.Object, dst)
 
 	default:
 		return &unmarshalError{fmt.Sprintf("unsupported target type %s", dst.Type())}
@@ -367,9 +563,70 @@ func assignValue(v Value, dst reflect.Value) error {
 	return nil
 }
 
+// assignMap decodes a Key-Value Array or an Object into a Go map (§5.11.1).
+// A Key-Value Array's keys are decoded as values of the map's key type. An
+// Object's keys are decoded as String values, so a non-empty Object only
+// fits maps whose key type accepts a String. A key the map already holds by
+// Go equality (for example Float64 0.0 and -0.0, distinct on the wire) is an
+// error.
+func assignMap(v Value, dst reflect.Value) error {
+	t := dst.Type()
+	var pairs []KeyValuePair
+	switch v.Type {
+	case TypeKeyValueArray:
+		pairs = v.Pairs
+	case TypeObject:
+		pairs = make([]KeyValuePair, 0, len(v.Object))
+		for k, val := range v.Object {
+			pairs = append(pairs, KeyValuePair{Key: StringValue(k), Value: val})
+		}
+	default:
+		return typeMismatch("map", v.Type)
+	}
+	m := reflect.MakeMapWithSize(t, len(pairs))
+	for _, p := range pairs {
+		kv := reflect.New(t.Key()).Elem()
+		if err := assignValue(p.Key, kv); err != nil {
+			return fmt.Errorf("map key %s: %w", describeKey(p.Key), err)
+		}
+		if m.MapIndex(kv).IsValid() {
+			return &unmarshalError{fmt.Sprintf("duplicate key %v in %s", kv, t)}
+		}
+		ev := reflect.New(t.Elem()).Elem()
+		if err := assignValue(p.Value, ev); err != nil {
+			return fmt.Errorf("map key %s: %w", describeKey(p.Key), err)
+		}
+		m.SetMapIndex(kv, ev)
+	}
+	dst.Set(m)
+	return nil
+}
+
+// recordFieldsFromPairs turns a Key-Value Array into a record's fields
+// (§5.11.1): every key must be a String, normalized to NFC; two keys equal
+// after normalization are an error.
+func recordFieldsFromPairs(pairs []KeyValuePair) (map[string]Value, error) {
+	fields := make(map[string]Value, len(pairs))
+	raws := make(map[string]string, len(pairs))
+	for _, p := range pairs {
+		if p.Key.Type != TypeString {
+			return nil, &unmarshalError{fmt.Sprintf("cannot decode Key-Value Array with %s key into struct; record keys must be Strings", valueTypeName(p.Key.Type))}
+		}
+		raw := p.Key.String
+		key := normalizeKey(raw)
+		if prev, ok := raws[key]; ok {
+			return nil, &unmarshalError{fmt.Sprintf("record keys %q and %q are equal after NFC normalization", prev, raw)}
+		}
+		raws[key] = raw
+		fields[key] = p.Value
+	}
+	return fields, nil
+}
+
 func assignObject(m map[string]Value, dst reflect.Value) error {
 	t := dst.Type()
-	// Build name→field index map.
+	// Build NFC name→field index map. Two fields with the same NFC name
+	// are an error, as they are on encode (§6.1).
 	fieldMap := make(map[string]int, t.NumField())
 	for i := range t.NumField() {
 		f := t.Field(i)
@@ -380,7 +637,15 @@ func assignObject(m map[string]Value, dst reflect.Value) error {
 		if tag.skip {
 			continue
 		}
-		fieldMap[tag.name] = i
+		key := normalizeKey(tag.name)
+		if j, ok := fieldMap[key]; ok {
+			prev := parseFieldTag(t.Field(j)).name
+			if prev == tag.name {
+				return &unmarshalError{fmt.Sprintf("%s: fields %s and %s have the same key %q", t, t.Field(j).Name, f.Name, tag.name)}
+			}
+			return &unmarshalError{fmt.Sprintf("%s: field keys %q (%s) and %q (%s) are equal after NFC normalization", t, prev, t.Field(j).Name, tag.name, f.Name)}
+		}
+		fieldMap[key] = i
 	}
 
 	for key, val := range m {
@@ -441,8 +706,10 @@ func assignFieldValue(v Value, dst reflect.Value, tag fieldTag) error {
 // unmarshalIntoUnmarshaler re-encodes a Value and calls UnmarshalSnowed.
 func unmarshalIntoUnmarshaler(v Value, u Unmarshaler) error {
 	// Use an in-memory buffer to produce the bytes.
+	// v already passed the decoder's depth check, which may be above the
+	// encoder default, so don't limit the re-encode.
 	buf := &bytesBuffer{}
-	if err := encodeValue(buf, v); err != nil {
+	if err := encodeValue(&encodeState{Writer: buf, maxDepth: math.MaxInt}, v); err != nil {
 		return err
 	}
 	return u.UnmarshalSnowed(buf.b)
@@ -467,7 +734,8 @@ func valueTypeName(t ValueType) string {
 		TypeNull: "Null", TypeBool: "Bool", TypeInt64: "Int64",
 		TypeUInt64: "UInt64", TypeFloat64: "Float64", TypeDateTime: "DateTime",
 		TypeBinary: "Binary", TypeString: "String", TypeDecimal: "Decimal",
-		TypeUUID: "UUID", TypeArray: "Array", TypeObject: "Object",
+		TypeUUID: "UUID", TypeArray: "Array", TypeKeyValueArray: "KeyValueArray",
+		TypeObject: "Object",
 	}
 	if n, ok := names[t]; ok {
 		return n

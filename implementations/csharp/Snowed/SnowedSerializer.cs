@@ -45,7 +45,7 @@ public static class SnowedSerializer
     public static T? Deserialize<T>(byte[] bytes, SnowedSerializerOptions? options = null)
     {
         var opts = options ?? SnowedSerializerOptions.Default;
-        var snowedValue = new SnowedReader(bytes, opts.MaxDepth).ReadRoot();
+        var snowedValue = new SnowedReader(bytes, opts.MaxDepth, opts.DuplicateKeyHandling).ReadRoot();
         return (T?)new ReflectionSerializer(opts).Deserialize(snowedValue, typeof(T));
     }
 
@@ -72,7 +72,7 @@ public static class SnowedSerializer
     public static SnowedValue DeserializeValue(byte[] bytes, SnowedSerializerOptions? options = null)
     {
         var opts = options ?? SnowedSerializerOptions.Default;
-        return new SnowedReader(bytes, opts.MaxDepth).ReadRoot();
+        return new SnowedReader(bytes, opts.MaxDepth, opts.DuplicateKeyHandling).ReadRoot();
     }
 
     /// <summary>Parses a Snowed stream into a <see cref="SnowedValue"/> asynchronously.</summary>
@@ -87,10 +87,14 @@ public static class SnowedSerializer
     // ── Encode / Decode SnowedValue directly ──────────────────────────────
 
     /// <summary>Encodes a <see cref="SnowedValue"/> to bytes without going through the type system.</summary>
-    public static byte[] Encode(SnowedValue value)
+    /// <exception cref="SnowedException">
+    /// Arrays and Objects are nested deeper than <see cref="SnowedSerializerOptions.MaxDepth"/>.
+    /// </exception>
+    public static byte[] Encode(SnowedValue value, SnowedSerializerOptions? options = null)
     {
+        var opts = options ?? SnowedSerializerOptions.Default;
         var ms = new MemoryStream();
-        new SnowedWriter(ms).Write(value);
+        new SnowedWriter(ms, opts.MaxDepth).Write(value);
         return ms.ToArray();
     }
 
@@ -101,6 +105,6 @@ public static class SnowedSerializer
     {
         var opts = options ?? SnowedSerializerOptions.Default;
         var snowedValue = new ReflectionSerializer(opts).Serialize(value);
-        new SnowedWriter(stream).Write(snowedValue);
+        new SnowedWriter(stream, opts.MaxDepth).Write(snowedValue);
     }
 }

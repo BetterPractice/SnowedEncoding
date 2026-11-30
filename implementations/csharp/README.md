@@ -40,7 +40,19 @@ Patient? back = SnowedSerializer.Deserialize<Patient>(bytes);
 
 Stream overloads exist for both directions, including `SerializeAsync` and `DeserializeAsync`, so large payloads never need to be buffered in full.
 
-`SnowedSerializerOptions` controls naming policy, converters, and how unknown fields and duplicate keys are handled. Custom types implement `SnowedConverter<T>`.
+`SnowedSerializerOptions` controls naming policy, converters, how unknown fields and duplicate keys are handled, and `MaxDepth` (default 64), the maximum nesting of Arrays and Objects. `MaxDepth` applies to encoding as well as decoding, so `Serialize` and `Encode` throw `SnowedException` rather than write a document that `Deserialize` with the same options would reject. Custom types implement `SnowedConverter<T>`.
+
+## Maps and records
+
+A class or struct is a **record** and is written as an Object (0x80), one key per property. A dictionary is a **map** and is written as a Key-Value Array (0x41, spec §5.11.1), whatever its key type, including `string`. Any type implementing `IDictionary<TKey, TValue>`, `IReadOnlyDictionary<TKey, TValue>` or `IDictionary` is a map. Pairs are written in the dictionary's enumeration order.
+
+Map keys are values, not field names. They keep their own type, so a `Dictionary<int, string>` key `1` is written as Int64 `1`, not the string `"1"`; keys can be any type the serializer handles (`Guid`, enums, records, ...). A `string` key is written exactly: it isn't NFC-normalized and has no 255-byte limit. Enums are written as a String holding their name and read from a name or an integer.
+
+Decoding is lenient between the two forms:
+
+- A dictionary reads a Key-Value Array, or an Object with each key read as a `string` value of the key type (so `Dictionary<string, T>` and enum-keyed dictionaries read Objects). An empty Object is an empty dictionary of any key type.
+- A record reads an Object, or a Key-Value Array whose keys are all Strings. Each key is normalized to NFC and matched to a property; two keys equal after NFC, or a key that isn't a String, throw `SnowedException`.
+- Two pairs with equal keys throw `SnowedException`, compared by Snowed type and value (Float64 by bit pattern) and then by the target dictionary's own equality: Float64 `0.0` and `-0.0` are different keys on the wire but the same `double` key, as are Int64 `1` and UInt64 `1` read as `long`. A Null key can't be stored in a `Dictionary` and throws too. Interface targets (`IDictionary<,>`, `IReadOnlyDictionary<,>`) are created as `Dictionary<,>`; a concrete target needs a parameterless constructor.
 
 ## Document model
 
@@ -55,6 +67,33 @@ if (value is SnowedObject obj && obj["patient_id"] is SnowedUuid id)
 
 byte[] encoded = SnowedSerializer.Encode(obj);
 ```
+
+`SnowedKeyValueArray` holds a Key-Value Array as an ordered list of `KeyValuePair<SnowedValue, SnowedValue>`, so re-encoding writes the pairs in the same order. `Add` doesn't check for duplicates; encoding one with two equal keys throws `SnowedException`. `TryGetValue` looks a key up by Snowed type and value. An unassigned Array subtype (such as 0x42) still decodes as `SnowedArray`.
+
+## Object keys
+
+Object keys (record field names, not map keys) are compared in Unicode Normalization Form C (spec §6.1). Keys are converted to NFC with `string.Normalize(NormalizationForm.FormC)` when encoding and decoding, and pure-ASCII keys skip the normalizer. Property names are normalized too, so a key from the wire matches a property whether either was written precomposed (`é`) or decomposed (`e` + U+0301). The 255-byte key limit applies to the NFC form, so a key that grows past 255 bytes under NFC is a decode error. Property names are matched exactly (ordinal, after NFC): `Name` and `name` are different keys.
+
+`SnowedObject` stores keys in NFC, and its indexer, `TryGetValue` and `ContainsKey` normalize the key they are given, so `obj["é"]` finds the entry either way it is spelled.
+
+Two keys in one object that are different strings but have the same NFC form throw `SnowedException`: when storing them in a `SnowedObject`, when encoding colliding property names, and when decoding, whatever the `DuplicateKeyHandling` setting. A type with two properties whose keys collide after NFC can't be encoded or decoded. Byte-identical duplicate keys on the wire follow `DuplicateKeyHandling` (default `LastWins`).
+
+## Decimals
+
+`decimal` properties map to the Decimal type, written in canonical form (`1.50m` is written as `"1.5"`). Other platforms can send values that `decimal` can't hold: more than 28–29 significant digits, or a magnitude above ±7.9×10²⁸. Deserializing such a value into `decimal` throws `SnowedException`. It is never rounded.
+
+`SnowedDecimal` keeps the canonical string, so it can hold any valid value. Use it as a property type, or read it from the document model:
+
+```csharp
+var d = (SnowedDecimal)SnowedSerializer.DeserializeValue(bytes);
+string text = d.Value;                       // "123456789012345678901234567890"
+if (d.TryGetDecimal(out decimal m)) { }      // false: it doesn't fit exactly
+decimal n = d.ToDecimal();                   // throws SnowedException
+
+SnowedDecimal parsed = SnowedDecimal.Parse("001.50");   // "1.5"
+```
+
+`SnowedDecimal.Parse` accepts plain notation only: an optional `-`, digits, and optionally `.` and digits. It throws `FormatException` for anything else, including `"NaN"`, `"Infinity"` and exponent notation. A Decimal is always finite.
 
 ## HttpClient
 

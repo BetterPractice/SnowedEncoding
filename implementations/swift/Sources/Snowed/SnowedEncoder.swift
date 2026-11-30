@@ -10,39 +10,150 @@ import Foundation
 /// let data = try encoder.encode(myValue)
 /// ```
 ///
-/// `Date`, `Data`, and `Decimal` values are intercepted and encoded as their
-/// native Snowed types (DateTime 0x09, Binary 0x10, Decimal 0x12) regardless
-/// of how the type's own `Encodable` conformance would otherwise encode them.
+/// `Date`, `Data`, `Decimal` and `UUID` values are intercepted and encoded as
+/// their native Snowed types (DateTime 0x09, Binary 0x10, Decimal 0x12,
+/// UUID 0x13) regardless of how the type's own `Encodable` conformance would
+/// otherwise encode them, at the root as well as inside containers.
 public final class SnowedEncoder {
 
     /// Contextual user info passed to encoding containers.
     public var userInfo: [CodingUserInfoKey: Any] = [:]
 
+    /// The maximum nesting depth of Arrays and Objects (spec §7.2). The root
+    /// container counts as depth 1; scalars don't count. Exceeding it is an
+    /// encode error, so the encoder never writes a document that a decoder
+    /// with the same limit rejects. Defaults to 64.
+    public var maxDepth: Int = 64
+
     public init() {}
 
     /// Encodes a `Codable` value into Snowed binary data.
     public func encode<T: Encodable>(_ value: T) throws -> Data {
-        let enc = _SnowedEncoder(codingPath: [], userInfo: userInfo)
-        try value.encode(to: enc)
-        return Data(try serializeValue(enc.storage))
+        let state = _SnowedEncodingState(maxDepth: maxDepth)
+        var info = userInfo
+        info[_SnowedEncodingState.key] = state
+        let tree = try encodeToSnowedValue(value, codingPath: [], userInfo: info)
+        if let error = state.error { throw error }
+        return Data(try serializeValue(tree, maxDepth: maxDepth))
     }
 
     /// Encodes a ``SnowedValue`` directly into Snowed binary data,
     /// bypassing the `Codable` system.
     public func encode(_ value: SnowedValue) throws -> Data {
-        Data(try serializeValue(value))
+        Data(try serializeValue(value, maxDepth: maxDepth))
+    }
+}
+
+/// Encodes one value to a ``SnowedValue`` tree through the `Codable` machinery.
+func encodeToSnowedValue<T: Encodable>(_ value: T, codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> SnowedValue {
+    if let native = try nativeSnowedValue(value, codingPath: codingPath, userInfo: userInfo) { return native }
+    let enc = _SnowedEncoder(codingPath: codingPath, userInfo: userInfo)
+    try value.encode(to: enc)
+    return enc.storage
+}
+
+/// The native Snowed value for types whose own `Encodable` conformance would write something
+/// else: Foundation types (e.g. `Date` as seconds since 2001), and dictionaries, which are maps
+/// (Key-Value Arrays, §5.11.1) rather than `Dictionary`'s keyed or `[k, v, k, v]` forms.
+private func nativeSnowedValue<T: Encodable>(_ value: T, codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> SnowedValue? {
+    if let dict = value as? _SnowedEncodableDictionary {
+        return try dict._snowedEncode(codingPath: codingPath, userInfo: userInfo)
+    }
+    switch value {
+    case let v as Data:          return .binary(v)
+    case let v as Date:          return .dateTime(v)
+    case let v as SnowedDecimal: return .decimal(v)
+    case let v as Decimal:
+        guard let d = SnowedDecimal(v) else {
+            throw EncodingError.invalidValue(v, EncodingError.Context(
+                codingPath: codingPath,
+                debugDescription: "NaN has no Snowed Decimal representation (§5.9)"
+            ))
+        }
+        return .decimal(d)
+    case let v as UUID:          return .uuid(v)
+    default:                     return nil
+    }
+}
+
+/// Dictionaries are written as Key-Value Arrays (§5.11.1), whatever the key type.
+protocol _SnowedEncodableDictionary {
+    func _snowedEncode(codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> SnowedValue
+}
+
+extension Dictionary: _SnowedEncodableDictionary where Key: Encodable, Value: Encodable {
+    func _snowedEncode(codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> SnowedValue {
+        // The Key-Value Array and each pair Object are containers (§7.2).
+        _SnowedEncodingState.enterContainer(userInfo, codingPath)
+        try _SnowedEncodingState.check(userInfo)
+        var pairs: [(identity: [UInt8], pair: SnowedKeyValuePair)] = []
+        pairs.reserveCapacity(count)
+        for (i, (k, v)) in enumerated() {
+            let at = codingPath + [_SnowedKey(intValue: i)]
+            _SnowedEncodingState.enterContainer(userInfo, at)
+            try _SnowedEncodingState.check(userInfo)
+            let key = try encodeToSnowedValue(k, codingPath: at + [_SnowedKey(stringValue: "k")], userInfo: userInfo)
+            let val = try encodeToSnowedValue(v, codingPath: at + [_SnowedKey(stringValue: "v")], userInfo: userInfo)
+            pairs.append((try keyIdentity(key), SnowedKeyValuePair(key: key, value: val)))
+        }
+        // Dictionary order varies between runs; sort by the encoded key for stable output.
+        pairs.sort { $0.identity.lexicographicallyPrecedes($1.identity) }
+        return .keyValueArray(pairs.map(\.pair))
+    }
+}
+
+/// Errors found where the encoding containers can't throw (they commit in `deinit`). Carried
+/// in `userInfo`, which every container already passes down, and thrown once encoding ends.
+final class _SnowedEncodingState {
+    static let key = CodingUserInfoKey(rawValue: "io.snowed.encodingState")!
+    let maxDepth: Int
+    private(set) var error: EncodingError?
+
+    init(maxDepth: Int) { self.maxDepth = maxDepth }
+
+    func record(_ error: EncodingError) {
+        if self.error == nil { self.error = error }
+    }
+
+    static func of(_ userInfo: [CodingUserInfoKey: Any]) -> _SnowedEncodingState? {
+        userInfo[key] as? _SnowedEncodingState
+    }
+
+    /// Called when a container is created. `codingPath.count` is the number of containers
+    /// around it, so the new one is at depth `codingPath.count + 1` (§7.2). Containers can't
+    /// throw, so the error is recorded and thrown by the next value encode, which stops a
+    /// recursive model before it can overflow the stack.
+    static func enterContainer(_ userInfo: [CodingUserInfoKey: Any], _ codingPath: [CodingKey]) {
+        guard let state = of(userInfo), codingPath.count >= state.maxDepth else { return }
+        state.record(EncodingError.invalidValue(codingPath.count + 1, EncodingError.Context(
+            codingPath: codingPath, debugDescription: "Maximum nesting depth (\(state.maxDepth)) exceeded"
+        )))
+    }
+
+    /// Throws a recorded error before encoding another value.
+    static func check(_ userInfo: [CodingUserInfoKey: Any]) throws {
+        if let error = of(userInfo)?.error { throw error }
     }
 }
 
 // MARK: - Serialization
 
-private func serializeValue(_ value: SnowedValue) throws -> [UInt8] {
+private func serializeValue(_ value: SnowedValue, maxDepth: Int) throws -> [UInt8] {
     var out: [UInt8] = []
-    try appendValue(value, to: &out, codingPath: [])
+    try appendValue(value, to: &out, codingPath: [], depth: 0, maxDepth: maxDepth)
     return out
 }
 
-private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath: [CodingKey]) throws {
+private func depthExceeded(_ value: SnowedValue, _ maxDepth: Int, _ codingPath: [CodingKey]) -> EncodingError {
+    EncodingError.invalidValue(value, EncodingError.Context(
+        codingPath: codingPath,
+        debugDescription: "Maximum nesting depth (\(maxDepth)) exceeded"
+    ))
+}
+
+private func appendValue(
+    _ value: SnowedValue, to out: inout [UInt8], codingPath: [CodingKey], depth: Int, maxDepth: Int
+) throws {
     switch value {
     case .null:
         out.append(0x00)
@@ -78,7 +189,7 @@ private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath
         out.append(contentsOf: utf8)
 
     case .decimal(let d):
-        let utf8 = Array(canonicalDecimalString(d).utf8)
+        let utf8 = Array(d.value.utf8)
         out.append(0x12)
         appendLE64(UInt64(utf8.count), to: &out)
         out.append(contentsOf: utf8)
@@ -89,16 +200,46 @@ private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath
         withUnsafeBytes(of: u.uuid) { out.append(contentsOf: $0) }
 
     case .array(let elements):
+        guard depth < maxDepth else { throw depthExceeded(value, maxDepth, codingPath) }
         out.append(0x40)
         for element in elements {
-            try appendValue(element, to: &out, codingPath: codingPath)
+            try appendValue(element, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth)
+        }
+        out.append(0xFF)
+
+    case .keyValueArray(let pairs):
+        // The Key-Value Array and each pair Object count toward the depth (§7.2).
+        guard depth + 1 < maxDepth || (depth < maxDepth && pairs.isEmpty) else {
+            throw depthExceeded(value, maxDepth, codingPath)
+        }
+        out.append(0x41)
+        for pair in pairs {
+            out.append(0x80)
+            out.append(contentsOf: [0x01, UInt8(ascii: "k")])
+            try appendValue(pair.key, to: &out, codingPath: codingPath, depth: depth + 2, maxDepth: maxDepth)
+            out.append(contentsOf: [0x01, UInt8(ascii: "v")])
+            try appendValue(pair.value, to: &out, codingPath: codingPath, depth: depth + 2, maxDepth: maxDepth)
+            out.append(0x00)
         }
         out.append(0xFF)
 
     case .object(let dict):
+        guard depth < maxDepth else { throw depthExceeded(value, maxDepth, codingPath) }
         out.append(0x80)
         for key in dict.keys.sorted() {         // sorted for deterministic output
-            let keyUTF8 = Array(key.utf8)
+            // Written in NFC (§6.1). A Swift dictionary can't hold two keys that differ
+            // only in normalization (String equality is canonical), so no collision here.
+            let keyUTF8 = Array(normalizedKey(key).utf8)
+            guard !keyUTF8.isEmpty else {
+                // A 0x00 length byte is the object terminator (spec §6).
+                throw EncodingError.invalidValue(
+                    key,
+                    EncodingError.Context(
+                        codingPath: codingPath,
+                        debugDescription: "Object key must not be empty"
+                    )
+                )
+            }
             guard keyUTF8.count <= 255 else {
                 throw EncodingError.invalidValue(
                     key,
@@ -110,7 +251,7 @@ private func appendValue(_ value: SnowedValue, to out: inout [UInt8], codingPath
             }
             out.append(UInt8(keyUTF8.count))
             out.append(contentsOf: keyUTF8)
-            try appendValue(dict[key]!, to: &out, codingPath: codingPath)
+            try appendValue(dict[key]!, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth)
         }
         out.append(0x00)                        // zero-length key terminator
     }
@@ -134,12 +275,24 @@ final class _SnowedEncoder: Encoder {
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
+        // Several keyed containers from one encoder share one object, as with JSONEncoder:
+        // e.g. a subclass calling `super.encode(to: encoder)` then adding its own keys.
         let container = _SnowedKeyedEncodingContainer<Key>(
             codingPath: codingPath,
             userInfo: userInfo,
-            commit: { [weak self] in self?.storage = $0 }
+            commit: { [weak self] in self?.mergeObject($0) }
         )
         return KeyedEncodingContainer(container)
+    }
+
+    /// Adds a keyed container's entries to the object already stored (later keys win).
+    private func mergeObject(_ value: SnowedValue) {
+        guard case .object(let new) = value, case .object(var existing) = storage else {
+            storage = value
+            return
+        }
+        for (k, v) in new { existing[k] = v }
+        storage = .object(existing)
     }
 
     func unkeyedContainer() -> UnkeyedEncodingContainer {
@@ -172,6 +325,7 @@ private final class _SnowedKeyedEncodingContainer<Key: CodingKey>: KeyedEncoding
         self.codingPath = codingPath
         self.userInfo = userInfo
         self.commit = commit
+        _SnowedEncodingState.enterContainer(userInfo, codingPath)
     }
 
     deinit {
@@ -182,7 +336,17 @@ private final class _SnowedKeyedEncodingContainer<Key: CodingKey>: KeyedEncoding
     }
 
     private func set(_ value: SnowedValue, keyStr: String) {
+        // `==` on String is canonical equivalence, so this also finds a key that differs only
+        // in Unicode normalization. That's a collision (§6.1), not a re-encode of the same key.
         if let idx = pairs.lastIndex(where: { $0.0 == keyStr }) {
+            if !pairs[idx].0.utf8.elementsEqual(keyStr.utf8) {
+                (userInfo[_SnowedEncodingState.key] as? _SnowedEncodingState)?.record(
+                    EncodingError.invalidValue(keyStr, EncodingError.Context(
+                        codingPath: codingPath,
+                        debugDescription: "Two keys are both \"\(normalizedKey(keyStr))\" after NFC normalization (§6.1)"
+                    ))
+                )
+            }
             pairs[idx].1 = value
         } else {
             pairs.append((keyStr, value))
@@ -208,14 +372,9 @@ private final class _SnowedKeyedEncodingContainer<Key: CodingKey>: KeyedEncoding
     func encode(_ v: String, forKey key: Key)   throws { set(.string(v),     key: key) }
 
     func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
-        switch value {
-        case let v as Data:    set(.binary(v),   key: key); return
-        case let v as Date:    set(.dateTime(v), key: key); return
-        case let v as Decimal: set(.decimal(v),  key: key); return
-        case let v as UUID:    set(.uuid(v),     key: key); return
-        default: break
-        }
+        if let native = try nativeSnowedValue(value, codingPath: codingPath, userInfo: userInfo) { set(native, key: key); return }
         let sub = _SnowedEncoder(codingPath: codingPath + [key], userInfo: userInfo)
+        try _SnowedEncodingState.check(userInfo)
         try value.encode(to: sub)
         set(sub.storage, keyStr: key.stringValue)
     }
@@ -263,6 +422,7 @@ private final class _SnowedUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         self.codingPath = codingPath
         self.userInfo = userInfo
         self.commit = commit
+        _SnowedEncodingState.enterContainer(userInfo, codingPath)
     }
 
     deinit {
@@ -289,16 +449,11 @@ private final class _SnowedUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     func encode(_ v: String)     throws { push(.string(v)) }
 
     func encode<T: Encodable>(_ value: T) throws {
-        switch value {
-        case let v as Data:    push(.binary(v));   return
-        case let v as Date:    push(.dateTime(v)); return
-        case let v as Decimal: push(.decimal(v));  return
-        case let v as UUID:    push(.uuid(v));     return
-        default: break
-        }
+        if let native = try nativeSnowedValue(value, codingPath: codingPath, userInfo: userInfo) { push(native); return }
         let idx = elements.count
         elements.append(.null)                      // reserve slot
         let sub = _SnowedEncoder(codingPath: codingPath + [_SnowedKey(intValue: idx)], userInfo: userInfo)
+        try _SnowedEncodingState.check(userInfo)
         try value.encode(to: sub)
         elements[idx] = sub.storage
     }
@@ -363,14 +518,9 @@ private final class _SnowedSingleValueEncodingContainer: SingleValueEncodingCont
     func encode(_ v: String) throws { commit(.string(v)) }
 
     func encode<T: Encodable>(_ value: T) throws {
-        switch value {
-        case let v as Data:    commit(.binary(v));   return
-        case let v as Date:    commit(.dateTime(v)); return
-        case let v as Decimal: commit(.decimal(v));  return
-        case let v as UUID:    commit(.uuid(v));     return
-        default: break
-        }
+        if let native = try nativeSnowedValue(value, codingPath: codingPath, userInfo: userInfo) { commit(native); return }
         let sub = _SnowedEncoder(codingPath: codingPath, userInfo: userInfo)
+        try _SnowedEncodingState.check(userInfo)
         try value.encode(to: sub)
         commit(sub.storage)
     }

@@ -1,6 +1,6 @@
 # Snowed Binary Encoding Specification
 
-**Version:** 0.1.0-draft
+**Version:** 0.3.0-draft
 
 ---
 
@@ -59,6 +59,7 @@ Every Snowed value begins with a single **type indicator byte** that identifies 
 | 18      | 0x12 | Decimal       | Subtype of Binary  |
 | 19      | 0x13 | UUID          | Subtype of Binary  |
 | 64      | 0x40 | Array         | Base type          |
+| 65      | 0x41 | Key-Value Array | Subtype of Array |
 | 128     | 0x80 | Object        | Base type          |
 | 255     | 0xFF | Sentinel      | Base type          |
 
@@ -92,7 +93,7 @@ When a parser encounters a type indicator byte that is **not** in the defined ty
 | 0x06 | Int64 (0x04) | Read 8 bytes; return as Int64 |
 | 0x0A | Float64 (0x08) | Read 8 bytes; return as Float64 |
 | 0x14 | Binary (0x10) | Read 8-byte length, then that many bytes; return as Binary |
-| 0x41 | Array (0x40) | Read elements until Sentinel; return as Array |
+| 0x42 | Array (0x40) | Read elements until Sentinel; return as Array |
 | 0xC0 | Object (0x80) | Read key-value pairs until terminator; return as Object |
 
 **Defined subtypes and older parsers:** A parser that does not implement UInt64 (0x05) will parse it as Int64 — values ≤ Int64 max are preserved correctly; larger values will appear as negative numbers. A parser that does not implement DateTime (0x09) will parse it as Float64 — the raw millisecond value is preserved. A parser that does not implement String (0x11), Decimal (0x12), or UUID (0x13) will parse them as Binary — the raw bytes are preserved and remain decodeable.
@@ -281,6 +282,12 @@ Encodes an arbitrary-precision decimal number as a UTF-8 string in canonical for
 | Kotlin (JVM) | `value.stripTrailingZeros().toPlainString()` |
 | Swift | `value.description` — verify no trailing zeros in output |
 
+**Finite values only.** A Decimal is always a finite number. NaN, signalling NaN and the infinities have no Snowed representation. Encoders must reject them with an encode error rather than write a substitute such as `"0"`.
+
+**Exact values only.** Some platforms' native decimal types have limited precision or range: C# `decimal` holds 28–29 significant digits, and Swift `Decimal` holds 38 digits with a base-10 exponent of −128 to 127. When decoding into such a type, a value that it can't hold exactly is a decode error. It must not be rounded. Implementations whose native decimal type is limited should also provide a decimal type that holds the canonical string, so that any valid value can be read.
+
+**Decoding.** A decoder that exposes Decimal values must reject a payload that is not a decimal number in plain notation: an optional `-`, one or more digits, and optionally a `.` followed by one or more digits. A decoder may accept a payload that is syntactically valid but not canonical (for example `"1.50"`). Encoders must always write the canonical form.
+
 A parser without Decimal support parses `0x12` as Binary — the raw UTF-8 bytes are preserved and remain decodeable as a decimal string. Implementations without a native decimal type should decode `0x12` as `String`.
 
 ### 5.10 UUID
@@ -336,6 +343,59 @@ An ordered sequence of zero or more values. Each element is a complete Snowed va
 0xFF
 ```
 
+### 5.11.1 Key-Value Array
+
+**Type byte:** `0x41` — subtype of Array
+
+A map: a dictionary, hash map or similar collection of key/value entries. The layout is an Array (§5.11) whose elements are **pair Objects**. Each pair has exactly two keys: `k` holds the map key and `v` holds the map value.
+
+```
+0x41  [pair₁] [pair₂] ... [pairₙ]  0xFF
+
+pair = 0x80  0x01 'k' [key value]  0x01 'v' [value]  0x00
+```
+
+**Maps and records.** An Object (§5.12) is a **record**: a struct, class or data class whose fields are known by name. A Key-Value Array is a **map**, whose keys are data. Encoders write every map as a Key-Value Array, whatever its key type, including String keys. Encoders write records as Objects.
+
+Map keys are data, not field names, so they keep their own type and exact value:
+- Int64 key `1` stays Int64 rather than becoming the string `"1"`.
+- A String key is a value, so it is not normalized (§6.1 doesn't apply) and has no 255-byte limit.
+
+*Exception:* a language whose native map type is also its usual record type, such as a Python `dict`, may write a map whose keys are all exactly of the platform's string type as an Object. See [platform-limitations.md](platform-limitations.md).
+
+**Pair Objects.**
+- Every element must be an Object with exactly the two keys `k` and `v`. A non-Object element, a missing `k` or `v`, or any other key is a decode error.
+- Encoders write `k` before `v`. Decoders accept either order.
+- A key may be any Snowed value, including an Array or Object. Keys in one Key-Value Array may have different types.
+
+**Duplicate keys are an error.** An encoder writes from a map, so its keys are distinct. A decoder that finds two pairs with equal keys must fail; unlike Object keys (§5.12), this is not implementation-defined.
+- **Dynamic decoders** compare keys by Snowed type and value: Arrays and Objects compare element by element. Float64 and DateTime compare by bit pattern. Decimal compares by canonical string. Object keys inside a key compare after NFC normalization.
+- **Typed decoders** must also fail when the target map already contains a decoded key by the platform's own equality. For example, Float64 `0.0` and `-0.0` are different keys on the wire but the same key in a Swift `Dictionary`.
+
+**Reading the other form.** Decoders are lenient between the two forms, so data written as either can be read:
+- A **map** decoder also accepts an Object. Each object key is read as a String key value, so this works for maps whose key type can be decoded from a String. An empty Object is an empty map of any key type.
+- A **record** decoder also accepts a Key-Value Array whose keys are all Strings. Each key is normalized to NFC (§6.1) and matched to field names. Two keys equal after normalization are a decode error. A key that isn't a String is a decode error.
+
+**Empty map:** `0x41 0xFF`.
+
+**Nesting depth.** Pair Objects count toward the nesting depth (§7.2): a value inside a Key-Value Array at depth *d* is at depth *d* + 2.
+
+**Dynamic values.** Dynamic value types keep a Key-Value Array distinct from an Array, as an ordered list of key/value pairs, so that re-encoding writes `0x41` again.
+
+**Forward compatibility.** A parser without Key-Value Array support reads `0x41` as an Array of two-key Objects. Nothing is lost.
+
+**Example** — the map `{1: "one", 2: "two"}` with Int64 keys:
+```
+0x41
+  0x80  0x01 'k'  0x04 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 1)
+        0x01 'v'  0x11 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00 'o' 'n' 'e'
+  0x00
+  0x80  0x01 'k'  0x04 0x02 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 2)
+        0x01 'v'  0x11 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00 't' 'w' 'o'
+  0x00
+0xFF
+```
+
 ### 5.12 Object
 
 **Type byte:** `0x80`
@@ -353,6 +413,7 @@ An associative collection of key-value pairs. Keys use a compact string encoding
 - Mixed value types are permitted.
 - Key ordering is not significant. Implementations may return keys in any order.
 - **Duplicate keys:** behavior is implementation-defined. Implementations must document whether they use first or last occurrence. Encoders should not produce duplicate keys.
+- **Keys that collide only after Unicode normalization** are an error, not duplicates (§6.1).
 
 **Empty object:**
 ```
@@ -387,7 +448,19 @@ Object keys use a compact encoding distinct from the general Binary/String encod
 - A `length` of `0x00` terminates the object (see §5.12). No key bytes follow.
 - A `length` of `0xFF` (255) is valid and indicates a 255-byte key. The Sentinel (also `0xFF`) can only appear where a **value type byte** is expected, not where a key length byte is expected; there is no ambiguity.
 - Keys must be valid UTF-8.
-- **Maximum key length:** 255 bytes (UTF-8 encoded).
+- **Key length:** 1 to 255 bytes (UTF-8 encoded).
+- **The empty key cannot be represented.** Its length byte (`0x00`) is the object terminator. Encoders must reject an empty key with an encode error rather than write it, because the output would end the object early and the remaining bytes would be misparsed.
+
+### 6.1 Key Normalization
+
+Object keys are compared in Unicode **Normalization Form C** (NFC). Without this, a key typed as `é` (U+00E9) and one typed as `e` + U+0301 would be different keys on one platform and the same key on another, and a value could be silently lost.
+
+- **Encoders** must convert each key to NFC before writing it. The 1–255 byte limit applies to the normalized UTF-8 bytes. Normalization can change the length.
+- **Decoders** must convert each key to NFC before exposing it to application code or matching it against field names. A key whose NFC form is longer than 255 bytes is a decode error, so that every decoded key can be encoded again.
+- **Collisions are errors.** If two keys in the same object are different byte sequences but equal after normalization, the encoder or decoder must fail with an encode or decode error. Neither key may be discarded. Keys that are identical before normalization are duplicates and follow §5.12 instead.
+- **String values are not normalized.** Only object keys are.
+
+A key that is entirely ASCII is already in NFC, so implementations can skip normalization for it.
 
 > **Rationale:** Object keys are always strings. The compact single-byte length prefix avoids the 8-byte overhead of the general Binary encoding for what are typically short keys.
 
@@ -399,9 +472,17 @@ A Snowed document is a **single encoded value** of any type. There is no file he
 
 **Any type** may be the root value, including Null, scalars, Arrays, and Objects.
 
+When decoding a complete buffer (as opposed to reading from a stream, §7.1), a decoder must fail if any bytes remain after the root value.
+
 ### 7.1 Streaming
 
 When reading from a stream, a parser reads and returns exactly one complete root value. The parser must not consume any bytes beyond the end of that root value. The caller is responsible for reading subsequent values from the stream when the stream carries more than one.
+
+### 7.2 Nesting Depth
+
+Decoders should enforce a maximum nesting depth for Arrays and Objects, so that a hostile document cannot exhaust the stack. The recommended default is **64**, counting the root value as depth 1. Scalars don't count. Exceeding the limit is a decode error. Implementations should let callers change the limit.
+
+Encoders must enforce the same limit, with the same default. Exceeding it is an encode error. An encoder therefore never writes a document that a decoder using the default limit would reject.
 
 ---
 
@@ -409,13 +490,14 @@ When reading from a stream, a parser reads and returns exactly one complete root
 
 A conformant Snowed implementation must:
 
-1. Correctly encode and decode all types defined in §4.2.
+1. Correctly encode and decode all types defined in §4.2, including writing maps as Key-Value Arrays and records as Objects (§5.11.1).
 2. Use **little-endian** byte order for all multi-byte values: Int64, UInt64, Float64, DateTime, and the length fields of Binary and String.
 3. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout.
 4. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
 5. Validate that **String values** (0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
-6. **Not** require a document envelope; the first byte of any input is the root type indicator.
-7. Have **no runtime dependencies** beyond the host language's standard library.
+6. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
+7. **Not** require a document envelope; the first byte of any input is the root type indicator.
+8. Have **no runtime dependencies** beyond the host language's standard library, with one exception: where the standard library has no Unicode normalization (§6.1), an implementation may depend on its platform's established normalization package. See [platform-limitations.md](platform-limitations.md).
 
 ---
 
@@ -438,7 +520,8 @@ A conformant Snowed implementation must:
 0x13        UUID
 0x14–0x3F   (unknown — Binary range, parse as Binary)
 0x40        Array
-0x41–0x7F   (unknown — Array range, parse as Array)
+0x41        Key-Value Array
+0x42–0x7F   (unknown — Array range, parse as Array)
 0x80        Object
 0x81–0xFE   (unknown — Object range, parse as Object)
 0xFF        Sentinel
@@ -461,6 +544,7 @@ A conformant Snowed implementation must:
 | Decimal  | 9 + N               | `[TY][l0..l7][utf-8 bytes]` |
 | UUID     | 25                  | `[TY][0x10 0x00 * 7][16 bytes RFC 4122]` |
 | Array    | 2 + Σ(elements)     | `[TY][elem]...[0xFF]` |
+| Key-Value Array | 2 + Σ(pairs) | `[0x41][0x80 0x01 'k' key 0x01 'v' value 0x00]...[0xFF]` |
 | Object   | 2 + Σ(key+value)    | `[TY][klen][kbytes][value]...[0x00]` |
 | Sentinel | 1                   | `[0xFF]` |
 

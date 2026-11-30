@@ -41,8 +41,59 @@
 //	snowed.UUID      → UUID (0x13)
 //	string + uuid    → UUID (0x13)
 //	slice/array      → Array (0x40)
-//	struct/map       → Object (0x80)
-//	nil pointer      → Null (0x00)
+//	map[K]V          → Key-Value Array (0x41)
+//	struct           → Object (0x80)
+//	nil pointer/map  → Null (0x00)
+//
+// # Maps and records
+//
+// A struct is a record: it is written as an Object (0x80) whose keys are its
+// field names. A map is written as a Key-Value Array (0x41, §5.11.1), with any
+// key type the encoder supports, string keys included. Map keys are ordinary
+// values: an int key stays Int64, and a string key is a String value that is
+// not normalized and has no length limit. Pairs are sorted by their encoded
+// key bytes, so output is deterministic. Two keys that encode to the same
+// value (int(1) and int64(1) in a map[any]V) are an encode error.
+//
+// Decoding is lenient between the forms. A map accepts a Key-Value Array,
+// decoding each key as the map's key type, or an Object, whose keys decode as
+// String values (an empty Object is an empty map of any key type). A key the
+// map already holds by Go equality, such as Float64 0.0 after -0.0, is a
+// decode error. A struct accepts an Object, or a Key-Value Array whose keys
+// are all Strings; those keys are normalized to NFC and matched to field
+// names, and two keys equal after normalization, or a non-String key, are a
+// decode error.
+//
+// A [Value] keeps a Key-Value Array as [TypeKeyValueArray] with its pairs in
+// wire order ([Value].Pairs), so re-encoding writes the same pairs again.
+// Two pairs with equal keys, compared by Snowed type and value, are an error
+// on both decode and encode.
+//
+// # Object keys
+//
+// Struct field names and [Value] object keys are converted to Unicode Normalization
+// Form C (NFC) before they're written, and decoded keys are converted to NFC
+// before they're stored or matched against field names (§6.1). The 1–255 byte
+// key limit applies to the normalized form. Two keys in one object that are
+// equal after normalization but differ in their bytes (for example "é" as
+// U+00E9 and as "e" + U+0301) are an encode or decode error. Keys whose bytes
+// are identical are duplicates: on decode the last occurrence wins.
+// Pure-ASCII keys skip normalization.
+//
+// # Decimals
+//
+// Decimals are carried as strings (a `decimal`-tagged string field, or
+// [Value].Decimal). On encode the text must be a finite number in plain
+// notation (an optional '-', digits, and optionally '.' and digits); text
+// such as "NaN", "Infinity", "1e5" or "abc" is an encode error. The value is
+// written in canonical form, so "01.50" is written as "1.5" and "-0" as "0".
+// Strings hold any precision, so decoding never rounds.
+//
+// # Dependencies
+//
+// The package depends only on the standard library and
+// golang.org/x/text/unicode/norm, the Go project's Unicode normalization
+// package, which the spec sanctions for NFC key normalization (§8).
 package snowed
 
 import (
@@ -52,8 +103,11 @@ import (
 )
 
 // Marshaler is the interface implemented by types that can encode themselves
-// into Snowed binary format. The returned bytes must be a complete, valid
-// Snowed value.
+// into Snowed binary format. The returned bytes must be exactly one complete,
+// valid Snowed value, written as this package would write it: keys in NFC
+// with no duplicates, and canonical decimals. The encoder checks this, and
+// that the value fits in the remaining nesting depth, and returns an error
+// otherwise. The bytes are written as returned, never rewritten.
 type Marshaler interface {
 	MarshalSnowed() ([]byte, error)
 }
@@ -65,6 +119,8 @@ type Unmarshaler interface {
 }
 
 // Marshal encodes v into Snowed binary format and returns the bytes.
+// Arrays and Objects nested deeper than [DefaultMaxDepth] are an error; use an
+// [Encoder] with [Encoder.SetMaxDepth] to change the limit.
 func Marshal(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := NewEncoder(&buf)
@@ -91,28 +147,43 @@ func Unmarshal(data []byte, v any) error {
 
 // Encoder writes Snowed-encoded values to an output stream.
 type Encoder struct {
-	w io.Writer
+	w        io.Writer
+	maxDepth int
 }
 
 // NewEncoder returns a new Encoder that writes to w.
-func NewEncoder(w io.Writer) *Encoder { return &Encoder{w: w} }
+func NewEncoder(w io.Writer) *Encoder { return &Encoder{w: w, maxDepth: DefaultMaxDepth} }
+
+// SetMaxDepth sets the maximum nesting depth of Arrays and Objects (§7.2).
+// The root container counts as depth 1; scalars don't count. The default is
+// DefaultMaxDepth (64), the same as [Decoder], so an Encoder never writes a
+// document that a default Decoder rejects. Encoding a value nested deeper
+// returns an error.
+func (e *Encoder) SetMaxDepth(n int) { e.maxDepth = n }
 
 // Encode encodes v and writes the Snowed encoding to the stream.
 func (e *Encoder) Encode(v any) error {
+	st := &encodeState{Writer: e.w, maxDepth: e.maxDepth}
 	// snowed.Value goes through the value path directly.
 	if sv, ok := v.(Value); ok {
-		return encodeValue(e.w, sv)
+		return encodeValue(st, sv)
 	}
-	return encodeReflect(e.w, reflect.ValueOf(v))
+	return encodeReflect(st, reflect.ValueOf(v))
 }
 
 // Decoder reads and decodes Snowed-encoded values from an input stream.
 type Decoder struct {
-	r io.Reader
+	r        io.Reader
+	maxDepth int
 }
 
 // NewDecoder returns a new Decoder that reads from r.
-func NewDecoder(r io.Reader) *Decoder { return &Decoder{r: r} }
+func NewDecoder(r io.Reader) *Decoder { return &Decoder{r: r, maxDepth: DefaultMaxDepth} }
+
+// SetMaxDepth sets the maximum nesting depth of Arrays and Objects (§7.2).
+// The root container counts as depth 1; scalars don't count. The default is
+// DefaultMaxDepth (64).
+func (d *Decoder) SetMaxDepth(n int) { d.maxDepth = n }
 
 // Decode reads one Snowed-encoded value from the stream and stores the result
 // in v, which must be a non-nil pointer.
@@ -125,6 +196,7 @@ func (d *Decoder) Decode(v any) error {
 	}
 	// Wrap unread bytes back so the caller can detect trailing data.
 	r := newReader(data)
+	r.maxDepth = d.maxDepth
 
 	if sv, ok := v.(*Value); ok {
 		val, err := decodeValue(r)

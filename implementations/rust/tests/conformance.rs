@@ -44,7 +44,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     let bytes = s.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(format!("base64 length {} is not a multiple of 4", bytes.len()));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
@@ -90,6 +90,7 @@ fn type_name(v: &SnowedValue) -> &'static str {
         SnowedValue::Decimal(_) => "decimal",
         SnowedValue::Uuid(_) => "uuid",
         SnowedValue::Array(_) => "array",
+        SnowedValue::KeyValueArray(_) => "kvarray",
         SnowedValue::Object(_) => "object",
     }
 }
@@ -229,6 +230,23 @@ fn check(expected: &Json, actual: &SnowedValue, path: &str) -> Result<(), String
             }
             Ok(())
         }
+        ("kvarray", SnowedValue::KeyValueArray(pairs)) => {
+            let e = ev.as_array().ok_or_else(|| format!("{path}: kvarray value not an array"))?;
+            if e.len() != pairs.len() {
+                return Err(format!(
+                    "{path}: expected {} pairs, got {}",
+                    e.len(),
+                    pairs.len()
+                ));
+            }
+            for (i, (ep, (ak, av))) in e.iter().zip(pairs).enumerate() {
+                let ek = ep.get("k").ok_or_else(|| format!("{path}[{i}]: pair missing \"k\""))?;
+                let evv = ep.get("v").ok_or_else(|| format!("{path}[{i}]: pair missing \"v\""))?;
+                check(ek, ak, &format!("{path}[{i}].k"))?;
+                check(evv, av, &format!("{path}[{i}].v"))?;
+            }
+            Ok(())
+        }
         ("object", SnowedValue::Object(map)) => {
             let e = ev.as_object().ok_or_else(|| format!("{path}: object value not an object"))?;
             if e.len() != map.len() {
@@ -246,7 +264,7 @@ fn check(expected: &Json, actual: &SnowedValue, path: &str) -> Result<(), String
         }
         (
             "null" | "bool" | "int64" | "uint64" | "float64" | "datetime" | "binary" | "string"
-            | "decimal" | "uuid" | "array" | "object",
+            | "decimal" | "uuid" | "array" | "kvarray" | "object",
             _,
         ) => mismatch(),
         _ => Err(format!("{path}: unknown expected type {ty:?}")),
@@ -272,12 +290,18 @@ fn run_case(case: &Json) -> Result<(), String> {
         .ok_or("case has neither \"decoded\" nor \"error\": true")?;
     let canonical = case.get("canonical").and_then(Json::as_bool).unwrap_or(true);
 
-    // 1. Decode and compare.
+    // 1. Decode and compare. Without the `unicode-normalization` feature a
+    //    non-ASCII key can't be normalized, so it must be a decode error
+    //    rather than a silent mismatch (§6.1).
+    #[cfg(not(feature = "unicode-normalization"))]
+    if let Err(snowed::DecodeError::NonAsciiKeyWithoutNormalization) = decode(&bytes) {
+        return Ok(());
+    }
     let value = decode(&bytes).map_err(|e| format!("decode failed: {e:?}"))?;
     check(expected, &value, "decoded")?;
 
     // 2. Semantic round-trip.
-    let reencoded = encode(&value);
+    let reencoded = encode(&value).map_err(|e| format!("re-encode failed: {e:?}"))?;
     let value2 = decode(&reencoded).map_err(|e| {
         format!("re-decode failed: {e:?} (re-encoded bytes: {})", to_hex(&reencoded))
     })?;
@@ -306,7 +330,7 @@ fn conformance_vectors() {
 
     let mut files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().map_or(false, |x| x == "json"))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     files.sort();
     assert!(
@@ -327,7 +351,11 @@ fn conformance_vectors() {
                 continue;
             }
         };
-        let doc: Json = match serde_json::from_str(&text) {
+        // The expected-value JSON nests two levels per Snowed container, so
+        // `nested/max_depth` (64 arrays) exceeds serde_json's default limit of 128.
+        let mut de = serde_json::Deserializer::from_str(&text);
+        de.disable_recursion_limit();
+        let doc: Json = match serde::Deserialize::deserialize(&mut de) {
             Ok(d) => d,
             Err(e) => {
                 failures.push(format!("{fname}: invalid JSON: {e}"));

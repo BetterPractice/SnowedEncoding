@@ -1,8 +1,9 @@
-use alloc::{format, string::String, string::ToString, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, string::ToString, vec::Vec};
 use core::fmt;
 
 use serde::ser::{self, Serialize};
 
+use crate::keys::{canonical_decimal, normalize_key, NormalizeError};
 use crate::serde::{DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
 
 // ── Error ─────────────────────────────────────────────────────────────────────
@@ -28,6 +29,23 @@ impl ser::Error for SerError {
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Encodes a `Serialize` value into Snowed binary bytes.
+///
+/// Structs are written as Objects (records) and every map (`serialize_map`:
+/// `HashMap`, `BTreeMap`, and structs with `#[serde(flatten)]` fields) as a
+/// Key-Value Array (0x41, §5.11.1), whatever its key type. Map keys are
+/// written as ordinary values: a `String` key isn't normalized and has no
+/// length limit, an integer key stays an integer. Two map keys equal by
+/// Snowed type and value are an error.
+///
+/// Object keys (struct field names and enum variant keys) are
+/// normalized to NFC, and two keys in one object that are equal after
+/// normalization are an error (§6.1), as is writing the same key twice
+/// (§5.12), for example from a custom `Serialize` impl. Decimal text written through
+/// [`DECIMAL_TOKEN`] must be a finite decimal in plain notation and is
+/// written in canonical form (§5.9). Arrays and Objects nested deeper than
+/// [`crate::DEFAULT_MAX_DEPTH`] are an error (§7.2), so the output is always accepted by
+/// [`from_bytes`](crate::serde::from_bytes); use [`Serializer::with_max_depth`]
+/// to change the limit.
 pub fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
     let mut s = Serializer::new();
     value.serialize(&mut s)?;
@@ -39,9 +57,68 @@ pub fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
 /// A serde `Serializer` that writes Snowed binary data.
 pub struct Serializer {
     out: Vec<u8>,
-    // For tuple-variant: we need to close an outer object after the inner array.
-    // We use a stack of pending closers.
-    closers: Vec<u8>,
+    depth: usize,
+    max_depth: usize,
+    /// One entry per open Object, innermost last, recording its keys for
+    /// duplicate and collision detection (§5.12, §6.1).
+    objects: Vec<ObjectKeys>,
+}
+
+/// How many keys an Object tracks inline, compared by linear scan, before
+/// switching to an index. Objects with this many keys or fewer, all left
+/// unchanged by normalization, need no allocation.
+const INLINE_KEYS: usize = 16;
+
+/// The keys written so far in one Object.
+#[derive(Default)]
+struct ObjectKeys {
+    /// Each key's normalized bytes as `(start, len)` in `out`, for the first
+    /// `INLINE_KEYS` keys.
+    inline: [(usize, usize); INLINE_KEYS],
+    inline_len: usize,
+    /// Every key's normalized bytes → its start in `out`, once there are
+    /// more than `INLINE_KEYS` keys.
+    index: Option<BTreeMap<Vec<u8>, usize>>,
+    /// The raw text of each key that normalization changed, by its start in
+    /// `out`. Any other key's raw text is its normalized bytes.
+    raw_of_changed: Vec<(usize, String)>,
+}
+
+impl ObjectKeys {
+    /// The start in `out` of an earlier key whose normalized bytes are `kb`.
+    fn find(&self, out: &[u8], kb: &[u8]) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(kb).copied(),
+            None => self.inline[..self.inline_len]
+                .iter()
+                .find(|&&(start, len)| &out[start..start + len] == kb)
+                .map(|&(start, _)| start),
+        }
+    }
+
+    /// The raw text of the key written at `start`, whose normalized bytes are `normalized`.
+    fn raw<'a>(&'a self, start: usize, normalized: &'a [u8]) -> &'a [u8] {
+        self.raw_of_changed
+            .iter()
+            .find(|(s, _)| *s == start)
+            .map_or(normalized, |(_, raw)| raw.as_bytes())
+    }
+
+    fn insert(&mut self, out: &[u8], start: usize, len: usize) {
+        if let Some(index) = &mut self.index {
+            index.insert(out[start..start + len].to_vec(), start);
+        } else if self.inline_len < INLINE_KEYS {
+            self.inline[self.inline_len] = (start, len);
+            self.inline_len += 1;
+        } else {
+            let mut index: BTreeMap<Vec<u8>, usize> = self.inline
+                .iter()
+                .map(|&(s, l)| (out[s..s + l].to_vec(), s))
+                .collect();
+            index.insert(out[start..start + len].to_vec(), start);
+            self.index = Some(index);
+        }
+    }
 }
 
 impl Default for Serializer {
@@ -50,7 +127,13 @@ impl Default for Serializer {
 
 impl Serializer {
     pub fn new() -> Self {
-        Self { out: Vec::new(), closers: Vec::new() }
+        Self::with_max_depth(crate::DEFAULT_MAX_DEPTH)
+    }
+
+    /// Creates a serializer that rejects Arrays and Objects nested deeper
+    /// than `max_depth` (the root container is depth 1; §7.2).
+    pub fn with_max_depth(max_depth: usize) -> Self {
+        Self { out: Vec::new(), depth: 0, max_depth, objects: Vec::new() }
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
@@ -59,6 +142,29 @@ impl Serializer {
 
     fn push(&mut self, b: u8) { self.out.push(b); }
 
+    /// Writes a container's type byte one level deeper, failing past
+    /// `max_depth`. Every call is paired with a `close`.
+    fn open(&mut self, type_byte: u8) -> Result<(), SerError> {
+        if self.depth >= self.max_depth {
+            return Err(SerError(format!("nesting depth exceeds maximum of {}", self.max_depth)));
+        }
+        self.depth += 1;
+        self.push(type_byte);
+        if type_byte == 0x80 {
+            self.objects.push(ObjectKeys::default());
+        }
+        Ok(())
+    }
+
+    /// Writes a container's terminator and leaves its level.
+    fn close(&mut self, terminator: u8) {
+        self.depth -= 1;
+        self.push(terminator);
+        if terminator == 0x00 {
+            self.objects.pop();
+        }
+    }
+
     fn push_le64(&mut self, v: u64) { self.out.extend_from_slice(&v.to_le_bytes()); }
 
     fn write_binary_payload(&mut self, bytes: &[u8]) {
@@ -66,13 +172,46 @@ impl Serializer {
         self.out.extend_from_slice(bytes);
     }
 
+    /// Writes an Object key: normalized to NFC, then checked for length
+    /// (1–255 bytes), for repeating an earlier key in the same Object
+    /// (§5.12: encoders should not write duplicate keys), and for colliding
+    /// with one after normalization (§6.1).
     fn write_key(&mut self, key: &str) -> Result<(), SerError> {
-        let kb = key.as_bytes();
+        let normalized = normalize_key(key).map_err(|e| match e {
+            NormalizeError::NonAsciiWithoutNormalization => SerError(format!(
+                "key {:?} is not ASCII and the unicode-normalization feature is disabled",
+                key
+            )),
+        })?;
+        let changed = normalized.is_some();
+        let kb = normalized.as_deref().unwrap_or(key).as_bytes();
+        if kb.is_empty() {
+            // A 0x00 length byte is the object terminator (§6).
+            return Err(SerError("object key must not be empty".to_string()));
+        }
         if kb.len() > 255 {
             return Err(SerError(format!("key {:?} exceeds 255 bytes", key)));
         }
-        self.push(kb.len() as u8);
+        if let Some(frame) = self.objects.last() {
+            if let Some(start) = frame.find(&self.out, kb) {
+                let shown = core::str::from_utf8(kb).unwrap_or_default();
+                return Err(SerError(if frame.raw(start, kb) == key.as_bytes() {
+                    format!("duplicate object key {:?}", shown)
+                } else {
+                    format!("keys collide after NFC normalization: {:?}", shown)
+                }));
+            }
+        }
+        let len = kb.len();
+        self.push(len as u8);
+        let start = self.out.len();
         self.out.extend_from_slice(kb);
+        if let Some(frame) = self.objects.last_mut() {
+            frame.insert(&self.out, start, len);
+            if changed {
+                frame.raw_of_changed.push((start, key.to_string()));
+            }
+        }
         Ok(())
     }
 }
@@ -201,8 +340,13 @@ impl<'a> ser::Serializer for &'a mut Serializer {
                 let buf = serialize_to_buf(value)?;
                 // Expected: 0x11 <8-byte-len> <utf8>
                 if buf.len() >= 9 && buf[0] == 0x11 {
+                    let text = core::str::from_utf8(&buf[9..])
+                        .map_err(|_| SerError("DECIMAL_TOKEN: text is not valid UTF-8".to_string()))?;
+                    // Only finite decimals in plain notation (§5.9).
+                    let canonical = canonical_decimal(text)
+                        .ok_or_else(|| SerError(format!("invalid decimal {:?}", text)))?;
                     self.push(0x12);
-                    self.out.extend_from_slice(&buf[1..]);
+                    self.write_binary_payload(canonical.as_bytes());
                     return Ok(());
                 }
                 Err(SerError("DECIMAL_TOKEN: inner value must serialize as &str".to_string()))
@@ -218,15 +362,15 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         variant: &'static str,
         value: &T,
     ) -> Result<(), SerError> {
-        self.push(0x80);
+        self.open(0x80)?;
         self.write_key(variant)?;
         value.serialize(&mut *self)?;
-        self.push(0x00);
+        self.close(0x00);
         Ok(())
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self, SerError> {
-        self.push(0x40);
+        self.open(0x40)?;
         Ok(self)
     }
 
@@ -245,22 +389,20 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         variant: &'static str,
         _len: usize,
     ) -> Result<Self, SerError> {
-        // Encode as { variant: [ ... ] }
-        self.push(0x80);
+        // Encode as { variant: [ ... ] }; SerializeTupleVariant::end closes both.
+        self.open(0x80)?;
         self.write_key(variant)?;
-        self.push(0x40); // inner array
-        // After the array ends we need to close the outer object.
-        self.closers.push(0x00);
+        self.open(0x40)?;
         Ok(self)
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<MapState<'a>, SerError> {
-        self.push(0x80);
-        Ok(MapState { ser: self, pending_key: None })
+        self.open(0x41)?;
+        Ok(MapState { ser: self, seen: BTreeSet::new(), in_pair: false })
     }
 
     fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self, SerError> {
-        self.push(0x80);
+        self.open(0x80)?;
         Ok(self)
     }
 
@@ -271,11 +413,10 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         variant: &'static str,
         _len: usize,
     ) -> Result<Self, SerError> {
-        // Encode as { variant: { ... } }
-        self.push(0x80);
+        // Encode as { variant: { ... } }; SerializeStructVariant::end closes both.
+        self.open(0x80)?;
         self.write_key(variant)?;
-        self.push(0x80); // inner struct object
-        self.closers.push(0x00); // outer object closer
+        self.open(0x80)?;
         Ok(self)
     }
 
@@ -296,11 +437,7 @@ impl ser::SerializeSeq for &mut Serializer {
     }
 
     fn end(self) -> Result<(), SerError> {
-        self.push(0xFF); // sentinel
-        // Apply any pending closers (e.g. outer object for tuple_variant).
-        while let Some(closer) = self.closers.pop() {
-            self.push(closer);
-        }
+        self.close(0xFF); // sentinel
         Ok(())
     }
 }
@@ -329,7 +466,11 @@ impl ser::SerializeTupleVariant for &mut Serializer {
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
         ser::SerializeSeq::serialize_element(self, value)
     }
-    fn end(self) -> Result<(), SerError> { ser::SerializeSeq::end(self) }
+    fn end(self) -> Result<(), SerError> {
+        self.close(0xFF); // inner array
+        self.close(0x00); // outer { variant: ... } object
+        Ok(())
+    }
 }
 
 // ── SerializeStruct / StructVariant (use `Self`) ──────────────────────────────
@@ -348,11 +489,7 @@ impl ser::SerializeStruct for &mut Serializer {
     }
 
     fn end(self) -> Result<(), SerError> {
-        self.push(0x00);
-        // Apply any pending closers (outer object for struct_variant).
-        while let Some(closer) = self.closers.pop() {
-            self.push(closer);
-        }
+        self.close(0x00);
         Ok(())
     }
 }
@@ -370,16 +507,39 @@ impl ser::SerializeStructVariant for &mut Serializer {
     }
 
     fn end(self) -> Result<(), SerError> {
-        ser::SerializeStruct::end(self)
+        self.close(0x00); // inner struct object
+        self.close(0x00); // outer { variant: ... } object
+        Ok(())
     }
 }
 
 // ── Map serializer ────────────────────────────────────────────────────────────
 
-/// State for serializing maps (key-value pairs where keys come from serde).
+/// State for serializing a map as a Key-Value Array (§5.11.1): each entry
+/// is a pair Object `{k: key, v: value}`.
 pub struct MapState<'a> {
     ser: &'a mut Serializer,
-    pending_key: Option<String>,
+    /// Canonical encodings of the keys written so far, for duplicate
+    /// detection: equal keys by Snowed type and value are an error.
+    seen: BTreeSet<Vec<u8>>,
+    /// Whether a pair Object is open, awaiting its value.
+    in_pair: bool,
+}
+
+/// The canonical encoding of the map key whose serde encoding is `bytes`
+/// (§5.11.1). Scalars other than Decimal are canonical as written; any
+/// other key is decoded and re-encoded (sorting and normalizing Object keys,
+/// canonicalizing Decimals).
+fn canonical_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, SerError> {
+    match bytes.first() {
+        Some(&b) if b < 0x40 && b != 0x12 => Ok(bytes.to_vec()),
+        _ => {
+            let value = crate::decode_with_max_depth(bytes, usize::MAX)
+                .map_err(|e| SerError(format!("map key is not a valid Snowed value: {:?}", e)))?;
+            crate::encode::canonical_key(&value)
+                .map_err(|e| SerError(format!("map key can't be encoded: {:?}", e)))
+        }
+    }
 }
 
 impl ser::SerializeMap for MapState<'_> {
@@ -387,30 +547,38 @@ impl ser::SerializeMap for MapState<'_> {
     type Error = SerError;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), SerError> {
-        let buf = serialize_to_buf(key)?;
-        // Expect: 0x11 <len8> <utf8>
-        if buf.len() >= 9 && buf[0] == 0x11 {
-            let s = core::str::from_utf8(&buf[9..])
-                .map_err(|_| SerError("map key not valid UTF-8".to_string()))?;
-            if s.len() > 255 {
-                return Err(SerError(format!("map key exceeds 255 bytes: {:?}", s)));
-            }
-            self.pending_key = Some(s.to_string());
-            Ok(())
-        } else {
-            Err(SerError("map key must serialize as a string".to_string()))
+        if self.in_pair {
+            return Err(SerError("serialize_key called twice without serialize_value".to_string()));
         }
+        // The pair Object is one nesting level below the Key-Value Array (§7.2).
+        self.ser.open(0x80)?;
+        self.in_pair = true;
+        self.ser.write_key("k")?;
+        let start = self.ser.out.len();
+        key.serialize(&mut *self.ser)?;
+        let canonical = canonical_key_bytes(&self.ser.out[start..])?;
+        if !self.seen.insert(canonical) {
+            return Err(SerError("duplicate map key".to_string()));
+        }
+        Ok(())
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
-        let key = self.pending_key.take()
-            .ok_or_else(|| SerError("serialize_value called without serialize_key".to_string()))?;
-        self.ser.write_key(&key)?;
-        value.serialize(&mut *self.ser)
+        if !self.in_pair {
+            return Err(SerError("serialize_value called without serialize_key".to_string()));
+        }
+        self.ser.write_key("v")?;
+        value.serialize(&mut *self.ser)?;
+        self.ser.close(0x00);
+        self.in_pair = false;
+        Ok(())
     }
 
     fn end(self) -> Result<(), SerError> {
-        self.ser.push(0x00);
+        if self.in_pair {
+            return Err(SerError("map ended after a key without a value".to_string()));
+        }
+        self.ser.close(0xFF);
         Ok(())
     }
 }

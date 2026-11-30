@@ -114,6 +114,21 @@ private func mismatch(_ actual: SnowedValue, _ expected: ExpectedValue, path: St
         }
         return nil
 
+    case ("kvarray", .keyValueArray(let pairs)):
+        // An empty JSON array decodes as .array([]) before .pairs is tried.
+        let e: [ExpectedPair]
+        switch expected.value {
+        case .pairs(let p): e = p
+        case .array(let a) where a.isEmpty: e = []
+        default: return fail("bad vector value")
+        }
+        guard pairs.count == e.count else { return fail("\(e.count) pairs") }
+        for (i, (a, x)) in zip(pairs, e).enumerated() {
+            if let m = mismatch(a.key, x.k, path: "\(path)[\(i)].k") { return m }
+            if let m = mismatch(a.value, x.v, path: "\(path)[\(i)].v") { return m }
+        }
+        return nil
+
     case ("object", .object(let map)):
         guard case .object(let e) = expected.value else { return fail("bad vector value") }
         guard Set(map.keys) == Set(e.keys) else { return fail("keys \(e.keys.sorted())") }
@@ -187,6 +202,11 @@ struct VectorCase: Decodable, Sendable, CustomTestStringConvertible, CustomStrin
     var testDescription: String { "\(suite)/\(name)" }
 }
 
+struct ExpectedPair: Decodable, Sendable {
+    let k: ExpectedValue
+    let v: ExpectedValue
+}
+
 struct ExpectedValue: Decodable, Sendable {
     let type: String
     let value: JSONValue
@@ -200,6 +220,7 @@ indirect enum JSONValue: Decodable, Sendable {
     case double(Double)
     case string(String)
     case array([ExpectedValue])
+    case pairs([ExpectedPair])
     case object([String: ExpectedValue])
 
     init(from decoder: any Decoder) throws {
@@ -211,6 +232,7 @@ indirect enum JSONValue: Decodable, Sendable {
         if let d = try? c.decode(Double.self)                 { self = .double(d); return }
         if let s = try? c.decode(String.self)                 { self = .string(s); return }
         if let a = try? c.decode([ExpectedValue].self)        { self = .array(a); return }
+        if let p = try? c.decode([ExpectedPair].self)         { self = .pairs(p); return }
         if let o = try? c.decode([String: ExpectedValue].self) { self = .object(o); return }
         throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unrecognised JSON value")
     }

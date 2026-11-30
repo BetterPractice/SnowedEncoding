@@ -8,8 +8,11 @@ import datetime
 import decimal
 import struct
 import uuid
-from typing import Annotated, Any, TypeVar, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Callable, Iterator, TypeVar, get_args, get_origin, get_type_hints
 
+from ._decimal_text import PLAIN_DECIMAL
+from ._keys import nfc_key
+from ._kv import canonical_key
 from ._reader import SnowedReader
 from ._types import (
     SnowedDecodeError,
@@ -17,10 +20,198 @@ from ._types import (
     SnowedValue,
     _SVNull, _SVBool, _SVInt64, _SVUInt64, _SVFloat64, _SVDateTime,
     _SVBinary, _SVStr, _SVDecimal, _SVUuid, _SVArray, _SVObject,
-    _UInt64Marker,
+    _SVKeyValueArray, _UInt64Marker, Map,
 )
 
 T = TypeVar("T")
+
+
+def _decimal_string(data: bytes) -> str:
+    try:
+        s = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise SnowedDecodeError(f"Invalid UTF-8 in Decimal value: {e}") from e
+    if not PLAIN_DECIMAL.fullmatch(s):
+        raise SnowedDecodeError(f"Invalid Decimal string {s!r}")
+    return s
+
+
+# ── Object keys (spec §6.1) ───────────────────────────────────────────────────
+
+def _read_key(reader: SnowedReader) -> tuple[str, bytes] | None:
+    """Read one object key. Returns ``None`` at the object terminator,
+    otherwise the NFC-normalized key and its raw bytes."""
+    key_len = reader.read_byte()
+    if key_len == 0x00:
+        return None
+    key_bytes = reader.read_bytes(key_len)
+    try:
+        key = key_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
+    normalized = nfc_key(key)
+    if normalized is not key:
+        # Every decoded key must be encodable again (§6.1).
+        size = len(normalized.encode("utf-8"))
+        if size > 255:
+            raise SnowedDecodeError(
+                f"Object key {key!r} is {size} UTF-8 bytes after NFC "
+                f"normalization; the limit is 255"
+            )
+    return normalized, key_bytes
+
+
+def _check_key(key: str, key_bytes: bytes, raw_by_key: dict[str, bytes]) -> None:
+    """Fail if *key* matches an earlier key of the same object only after
+    normalization. Byte-identical keys are duplicates, handled by the caller
+    (the last value wins)."""
+    previous = raw_by_key.setdefault(key, key_bytes)
+    if previous != key_bytes:
+        raise SnowedDecodeError(
+            f"Object keys {previous!r} and {key_bytes!r} collide after NFC "
+            f"normalization ({key!r})"
+        )
+
+
+# ── Key-Value Arrays (spec §5.11.1) ──────────────────────────────────────────
+
+def _check_container_depth(reader: SnowedReader, depth: int) -> None:
+    if depth >= reader.max_depth:
+        raise SnowedDecodeError(
+            f"Maximum nesting depth {reader.max_depth} exceeded"
+        )
+
+
+def _iter_pairs(
+    reader: SnowedReader,
+    depth: int,
+    read_key: Callable[[int, SnowedReader, int], Any],
+    read_value: Callable[[int, SnowedReader, int], Any],
+) -> Iterator[tuple[Any, Any]]:
+    """Read the pairs of a Key-Value Array whose 0x41 type byte has been
+    consumed, yielding ``(key, value)`` for each pair Object. The callbacks
+    take ``(type_byte, reader, depth)``. The Key-Value Array is at *depth*
+    and each pair Object at *depth* + 1 (§7.2)."""
+    _check_container_depth(reader, depth)
+    while True:
+        etype = reader.read_type_byte()
+        if etype == 0xFF:
+            return
+        if SnowedReader.base_type(etype) != 0x80:
+            raise SnowedDecodeError(
+                f"Key-Value Array element must be a pair Object, got type byte "
+                f"0x{etype:02x}"
+            )
+        _check_container_depth(reader, depth + 1)
+        have_k = have_v = False
+        key: Any = None
+        value: Any = None
+        while True:
+            name_len = reader.read_byte()
+            if name_len == 0x00:
+                break
+            name = reader.read_bytes(name_len)
+            vtype = reader.read_type_byte()
+            if vtype == 0xFF:  # sentinel in value position ends the pair
+                break
+            if name == b"k" and not have_k:
+                key = read_key(vtype, reader, depth + 2)
+                have_k = True
+            elif name == b"v" and not have_v:
+                value = read_value(vtype, reader, depth + 2)
+                have_v = True
+            else:
+                raise SnowedDecodeError(
+                    f"Key-Value Array pair Object must have exactly the keys "
+                    f"'k' and 'v'; found {name!r}"
+                )
+        if not have_k:
+            raise SnowedDecodeError("Key-Value Array pair Object is missing 'k'")
+        if not have_v:
+            raise SnowedDecodeError("Key-Value Array pair Object is missing 'v'")
+        yield key, value
+
+
+def _value_reader(type_byte: int, reader: SnowedReader, depth: int) -> SnowedValue:
+    return _decode_value_with_type(type_byte, reader, depth=depth)
+
+
+def _native_reader(type_byte: int, reader: SnowedReader, depth: int) -> Any:
+    return _decode_with_type(type_byte, reader, depth=depth)
+
+
+def _duplicate_key_error(key: SnowedValue) -> SnowedDecodeError:
+    return SnowedDecodeError(f"Duplicate key {key!r} in Key-Value Array")
+
+
+def _decode_kvarray_value(reader: SnowedReader, depth: int) -> _SVKeyValueArray:
+    pairs: list[tuple[SnowedValue, SnowedValue]] = []
+    seen: set[object] = set()
+    for key, value in _iter_pairs(reader, depth, _value_reader, _value_reader):
+        ck = canonical_key(key)
+        if ck in seen:
+            raise _duplicate_key_error(key)
+        seen.add(ck)
+        pairs.append((key, value))
+    return _SVKeyValueArray(pairs)
+
+
+def _to_native(value: SnowedValue) -> Any:
+    """Convert a decoded :class:`SnowedValue` to what :func:`decode` returns
+    for the same bytes."""
+    if isinstance(value, _SVNull):
+        return None
+    if isinstance(value, (_SVBool, _SVInt64, _SVFloat64, _SVStr)):
+        return value.value
+    if isinstance(value, _SVUInt64):
+        return SnowedUInt64(value.value)
+    if isinstance(value, _SVDateTime):
+        return datetime.datetime.fromtimestamp(
+            value.millis / 1000.0, tz=datetime.timezone.utc
+        )
+    if isinstance(value, _SVBinary):
+        return value.data
+    if isinstance(value, _SVDecimal):
+        return decimal.Decimal(value.value)
+    if isinstance(value, _SVUuid):
+        return uuid.UUID(bytes=value.bytes_)
+    if isinstance(value, _SVArray):
+        return [_to_native(e) for e in value.elements]
+    if isinstance(value, _SVObject):
+        return {k: _to_native(v) for k, v in value.entries.items()}
+    if isinstance(value, _SVKeyValueArray):
+        return _to_native_map(value.pairs)
+    raise SnowedDecodeError(f"Unknown SnowedValue subtype {type(value).__name__}")
+
+
+def _to_native_map(pairs: Any) -> Map:
+    """Build a :class:`Map` from ``(SnowedValue key, native value)`` pairs.
+    Keys must be distinct on the wire (checked here) and as Python dict keys
+    (e.g. Int64 ``1``, Float64 ``1.0`` and Bool ``True`` collide)."""
+    result = Map()
+    seen: set[object] = set()
+    for key, value in pairs:
+        ck = canonical_key(key)
+        if ck in seen:
+            raise _duplicate_key_error(key)
+        seen.add(ck)
+        native_key = _to_native(key)
+        try:
+            present = native_key in result
+        except TypeError:
+            raise SnowedDecodeError(
+                f"Key-Value Array key {key!r} is not hashable as a Python "
+                f"{type(native_key).__name__}, so it can't be a dict key; "
+                f"use snowed.loads_value() to decode it"
+            ) from None
+        if present:
+            raise SnowedDecodeError(
+                f"Key-Value Array keys collide as Python dict keys: {key!r} "
+                f"equals an earlier key ({native_key!r})"
+            )
+        result[native_key] = value
+    return result
+
 
 # ── Native decode (returns Python built-in types) ─────────────────────────────
 
@@ -63,14 +254,7 @@ def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> An
             except UnicodeDecodeError as e:
                 raise SnowedDecodeError(f"Invalid UTF-8 in String value: {e}") from e
         if type_byte == 0x12:  # Decimal
-            try:
-                s = data.decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in Decimal value: {e}") from e
-            try:
-                return decimal.Decimal(s)
-            except decimal.InvalidOperation as e:
-                raise SnowedDecodeError(f"Invalid Decimal string {s!r}: {e}") from e
+            return decimal.Decimal(_decimal_string(data))
         if type_byte == 0x13:  # UUID
             if len(data) != 16:
                 raise SnowedDecodeError(
@@ -79,6 +263,11 @@ def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> An
             return uuid.UUID(bytes=data)
         # unknown Binary subtype → raw bytes
         return data
+
+    if type_byte == 0x41:  # Key-Value Array → snowed.Map
+        return _to_native_map(
+            _iter_pairs(reader, depth, _value_reader, _native_reader)
+        )
 
     if base == 0x40:  # Array family
         if depth >= reader.max_depth:
@@ -101,18 +290,16 @@ def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> An
                 f"Maximum nesting depth {reader.max_depth} exceeded"
             )
         result_dict: dict[str, Any] = {}
+        raw_by_key: dict[str, bytes] = {}
         while True:
-            key_len = reader.read_byte()
-            if key_len == 0x00:
+            entry = _read_key(reader)
+            if entry is None:
                 break
-            key_bytes = reader.read_bytes(key_len)
-            try:
-                key = key_bytes.decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
+            key, key_bytes = entry
             vtype = reader.read_type_byte()
             if vtype == 0xFF:  # sentinel in value position ends the object
                 break
+            _check_key(key, key_bytes, raw_by_key)
             value = _decode_with_type(vtype, reader, depth=depth + 1)
             result_dict[key] = value
         return result_dict
@@ -165,10 +352,7 @@ def _decode_value_with_type(
             except UnicodeDecodeError as e:
                 raise SnowedDecodeError(f"Invalid UTF-8 in String: {e}") from e
         if type_byte == 0x12:
-            try:
-                return _SVDecimal(data.decode("utf-8"))
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in Decimal: {e}") from e
+            return _SVDecimal(_decimal_string(data))
         if type_byte == 0x13:
             if len(data) != 16:
                 raise SnowedDecodeError(
@@ -176,6 +360,9 @@ def _decode_value_with_type(
                 )
             return _SVUuid(data)
         return _SVBinary(data)
+
+    if type_byte == 0x41:
+        return _decode_kvarray_value(reader, depth)
 
     if base == 0x40:
         if depth >= reader.max_depth:
@@ -197,18 +384,16 @@ def _decode_value_with_type(
                 f"Maximum nesting depth {reader.max_depth} exceeded"
             )
         entries: dict[str, SnowedValue] = {}
+        raw_by_key: dict[str, bytes] = {}
         while True:
-            key_len = reader.read_byte()
-            if key_len == 0x00:
+            entry = _read_key(reader)
+            if entry is None:
                 break
-            key_bytes = reader.read_bytes(key_len)
-            try:
-                key = key_bytes.decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
+            key, key_bytes = entry
             vtype = reader.read_type_byte()
             if vtype == 0xFF:
                 break
+            _check_key(key, key_bytes, raw_by_key)
             entries[key] = _decode_value_with_type(vtype, reader, depth=depth + 1)
         return _SVObject(entries)
 
@@ -231,31 +416,15 @@ def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T
         raise SnowedDecodeError(f"{cls.__name__} is not a dataclass")
 
     type_byte = reader.read_type_byte()
-    if SnowedReader.base_type(type_byte) != 0x80:
+    if type_byte == 0x41:
+        raw = _read_record_from_kvarray(reader, depth)
+    elif SnowedReader.base_type(type_byte) == 0x80:
+        raw = _read_record_from_object(reader, depth)
+    else:
         raise SnowedDecodeError(
-            f"Expected Object (0x80) for dataclass, got 0x{type_byte:02x}"
+            f"Expected Object (0x80) or Key-Value Array (0x41) for dataclass, "
+            f"got 0x{type_byte:02x}"
         )
-
-    if depth >= reader.max_depth:
-        raise SnowedDecodeError(
-            f"Maximum nesting depth {reader.max_depth} exceeded"
-        )
-
-    # Read all key-value pairs into a raw dict first (handles field reordering)
-    raw: dict[str, Any] = {}
-    while True:
-        key_len = reader.read_byte()
-        if key_len == 0x00:
-            break
-        key_bytes = reader.read_bytes(key_len)
-        try:
-            key = key_bytes.decode("utf-8")
-        except UnicodeDecodeError as e:
-            raise SnowedDecodeError(f"Invalid UTF-8 in object key: {e}") from e
-        vtype = reader.read_type_byte()
-        if vtype == 0xFF:
-            break
-        raw[key] = _decode_with_type(vtype, reader, depth=depth + 1)
 
     # Resolve type hints (including Annotated) to handle uint64 fields
     try:
@@ -267,8 +436,11 @@ def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T
     kwargs: dict[str, Any] = {}
 
     for f in fields:
-        if f.name in raw:
-            value = raw[f.name]
+        # Wire keys are NFC; normalize the field name so one declared in
+        # another form (e.g. via dataclasses.make_dataclass) still matches.
+        wire_name = nfc_key(f.name)
+        if wire_name in raw:
+            value = raw[wire_name]
             hint = hints.get(f.name)
             # For Annotated[int, snowed.uint64] fields, unwrap SnowedUInt64 → int
             if _is_uint64_annotated(hint) and isinstance(value, SnowedUInt64):
@@ -286,6 +458,45 @@ def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T
         raise SnowedDecodeError(
             f"Failed to construct {cls.__name__}: {e}"
         ) from e
+
+
+def _read_record_from_object(reader: SnowedReader, depth: int) -> dict[str, Any]:
+    """Read an Object's fields into a dict (handles field reordering)."""
+    _check_container_depth(reader, depth)
+    raw: dict[str, Any] = {}
+    raw_by_key: dict[str, bytes] = {}
+    while True:
+        entry = _read_key(reader)
+        if entry is None:
+            break
+        key, key_bytes = entry
+        vtype = reader.read_type_byte()
+        if vtype == 0xFF:
+            break
+        _check_key(key, key_bytes, raw_by_key)
+        raw[key] = _decode_with_type(vtype, reader, depth=depth + 1)
+    return raw
+
+
+def _read_record_from_kvarray(reader: SnowedReader, depth: int) -> dict[str, Any]:
+    """Read a record from a Key-Value Array whose keys are all Strings
+    (spec §5.11.1). Keys are normalized to NFC; two keys equal after
+    normalization, or a key that isn't a String, are decode errors."""
+    raw: dict[str, Any] = {}
+    for key, value in _iter_pairs(reader, depth, _value_reader, _native_reader):
+        if not isinstance(key, _SVStr):
+            raise SnowedDecodeError(
+                f"Record field name must be a String, got {key!r} in a "
+                f"Key-Value Array"
+            )
+        name = nfc_key(key.value)
+        if name in raw:
+            raise SnowedDecodeError(
+                f"Record field name {key.value!r} is a duplicate of another "
+                f"key after NFC normalization ({name!r})"
+            )
+        raw[name] = value
+    return raw
 
 
 def _is_uint64_annotated(hint: object) -> bool:

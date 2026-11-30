@@ -1,0 +1,239 @@
+{
+  "suite": "Key-Value Array",
+  "cases": [
+    {
+      "name": "empty",
+      "description": "Empty Key-Value Array (§5.11.1)",
+      "hex": "41 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": []
+      }
+    },
+    {
+      "name": "spec_example",
+      "description": "{1: \"one\", 2: \"two\"} with Int64 keys (spec §5.11.1 example)",
+      "hex": "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": [
+          {
+            "k": {
+              "type": "int64",
+              "value": 1
+            },
+            "v": {
+              "type": "string",
+              "value": "one"
+            }
+          },
+          {
+            "k": {
+              "type": "int64",
+              "value": 2
+            },
+            "v": {
+              "type": "string",
+              "value": "two"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "string_keys",
+      "description": "String keys are values: kept exactly, not normalized (e + U+0301 stays NFD)",
+      "hex": "41 80 01 6B 11 06 00 00 00 00 00 00 00 63 61 66 65 CC 81 01 76 04 01 00 00 00 00 00 00 00 00 80 01 6B 11 2C 01 00 00 00 00 00 00 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 01 76 04 02 00 00 00 00 00 00 00 00 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": [
+          {
+            "k": {
+              "type": "string",
+              "value": "café"
+            },
+            "v": {
+              "type": "int64",
+              "value": 1
+            }
+          },
+          {
+            "k": {
+              "type": "string",
+              "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            },
+            "v": {
+              "type": "int64",
+              "value": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "mixed_key_types",
+      "description": "Int64 1, String \"1\" and Null are three different keys",
+      "hex": "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 02 00 80 01 6B 11 01 00 00 00 00 00 00 00 31 01 76 03 00 80 01 6B 00 01 76 00 00 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": [
+          {
+            "k": {
+              "type": "int64",
+              "value": 1
+            },
+            "v": {
+              "type": "bool",
+              "value": false
+            }
+          },
+          {
+            "k": {
+              "type": "string",
+              "value": "1"
+            },
+            "v": {
+              "type": "bool",
+              "value": true
+            }
+          },
+          {
+            "k": {
+              "type": "null",
+              "value": null
+            },
+            "v": {
+              "type": "null",
+              "value": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "structured_key",
+      "description": "A key may be an Object or an Array",
+      "hex": "41 80 01 6B 80 02 69 64 04 07 00 00 00 00 00 00 00 00 01 76 03 00 80 01 6B 40 04 01 00 00 00 00 00 00 00 04 02 00 00 00 00 00 00 00 FF 01 76 02 00 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": [
+          {
+            "k": {
+              "type": "object",
+              "value": {
+                "id": {
+                  "type": "int64",
+                  "value": 7
+                }
+              }
+            },
+            "v": {
+              "type": "bool",
+              "value": true
+            }
+          },
+          {
+            "k": {
+              "type": "array",
+              "value": [
+                {
+                  "type": "int64",
+                  "value": 1
+                },
+                {
+                  "type": "int64",
+                  "value": 2
+                }
+              ]
+            },
+            "v": {
+              "type": "bool",
+              "value": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "zero_and_negative_zero",
+      "description": "Float64 0.0 and -0.0 have different bit patterns: distinct keys to a dynamic decoder",
+      "hex": "41 80 01 6B 08 00 00 00 00 00 00 00 00 01 76 04 01 00 00 00 00 00 00 00 00 80 01 6B 08 00 00 00 00 00 00 00 80 01 76 04 02 00 00 00 00 00 00 00 00 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": [
+          {
+            "k": {
+              "type": "float64",
+              "value": 0.0
+            },
+            "v": {
+              "type": "int64",
+              "value": 1
+            }
+          },
+          {
+            "k": {
+              "type": "float64",
+              "value": "-0"
+            },
+            "v": {
+              "type": "int64",
+              "value": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "v_before_k",
+      "description": "Pair with v written before k: decoders accept either order",
+      "hex": "41 80 01 76 04 09 00 00 00 00 00 00 00 01 6B 04 01 00 00 00 00 00 00 00 00 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": [
+          {
+            "k": {
+              "type": "int64",
+              "value": 1
+            },
+            "v": {
+              "type": "int64",
+              "value": 9
+            }
+          }
+        ]
+      },
+      "canonical": false
+    },
+    {
+      "name": "uuid_and_decimal_keys",
+      "description": "UUID and Decimal keys",
+      "hex": "41 80 01 6B 13 10 00 00 00 00 00 00 00 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00 01 76 04 01 00 00 00 00 00 00 00 00 80 01 6B 12 03 00 00 00 00 00 00 00 31 2E 35 01 76 04 02 00 00 00 00 00 00 00 00 FF",
+      "decoded": {
+        "type": "kvarray",
+        "value": [
+          {
+            "k": {
+              "type": "uuid",
+              "value": "550e8400-e29b-41d4-a716-446655440000"
+            },
+            "v": {
+              "type": "int64",
+              "value": 1
+            }
+          },
+          {
+            "k": {
+              "type": "decimal",
+              "value": "1.5"
+            },
+            "v": {
+              "type": "int64",
+              "value": 2
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

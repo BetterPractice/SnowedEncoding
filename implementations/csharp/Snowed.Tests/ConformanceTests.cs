@@ -124,6 +124,18 @@ public class ConformanceTests
                 return;
             }
 
+            case ("kvarray", SnowedKeyValueArray kva):
+            {
+                var pairs = value.EnumerateArray().ToList();
+                if (pairs.Count != kva.Count) Fail($"with {pairs.Count} pairs");
+                for (var i = 0; i < pairs.Count; i++)
+                {
+                    AssertMatches(kva[i].Key, pairs[i].GetProperty("k"), $"{path}[{i}].k", id, stage);
+                    AssertMatches(kva[i].Value, pairs[i].GetProperty("v"), $"{path}[{i}].v", id, stage);
+                }
+                return;
+            }
+
             case ("object", SnowedObject obj):
             {
                 var props = value.EnumerateObject().ToList();
@@ -174,12 +186,16 @@ public class ConformanceTests
         throw new DirectoryNotFoundException("Could not locate tests/conformance/vectors above " + AppContext.BaseDirectory);
     }
 
+    // The expected-value JSON nests two levels per Snowed container, so `nested/max_depth`
+    // (64 arrays) exceeds System.Text.Json's default MaxDepth of 64.
+    private static readonly JsonDocumentOptions JsonOptions = new() { MaxDepth = 256 };
+
     private static IReadOnlyDictionary<string, VectorCase> LoadAllCases()
     {
         var result = new SortedDictionary<string, VectorCase>(StringComparer.Ordinal);
         foreach (var file in Directory.GetFiles(VectorsDirectory(), "*.json").OrderBy(f => f, StringComparer.Ordinal))
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(file));
+            using var doc = JsonDocument.Parse(File.ReadAllText(file), JsonOptions);
             var suite = doc.RootElement.GetProperty("suite").GetString()!;
             foreach (var c in doc.RootElement.GetProperty("cases").EnumerateArray())
             {

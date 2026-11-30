@@ -108,6 +108,17 @@ public class RoundTripTests
     [Fact] public void String_ASCII_RoundTrips()   => AssertRoundTrip(SnowedValue.Create("hello"));
     [Fact] public void String_Unicode_RoundTrips() => AssertRoundTrip(SnowedValue.Create("Héllo wörld 🌍"));
 
+    [Fact]
+    public void String_UnpairedSurrogate_ThrowsOnEncode()
+    {
+        // Not [InlineData]: xUnit's theory-data serialization replaces lone surrogates with U+FFFD.
+        foreach (string value in new[] { "a\uD800", "\uDC00b", "\uDE00\uD83D" })
+        {
+            Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(SnowedValue.Create(value)));
+            Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new[] { value }));
+        }
+    }
+
     // ── Decimal ──────────────────────────────────────────────────────────
 
     [Fact] public void Decimal_Integer_RoundTrips()    => AssertRoundTrip(SnowedValue.Create(42m));
@@ -120,7 +131,8 @@ public class RoundTripTests
         // 1.00 and 1.0 and 1 all encode to "1"
         var bytes = SnowedSerializer.Encode(SnowedValue.Create(1.00m));
         var rt = (SnowedDecimal)SnowedSerializer.DeserializeValue(bytes);
-        Assert.Equal(1m, rt.Value);
+        Assert.Equal("1", rt.Value);
+        Assert.Equal(1m, rt.ToDecimal());
     }
 
     // ── UUID ─────────────────────────────────────────────────────────────
@@ -227,6 +239,225 @@ public class RoundTripTests
         var obj = SnowedValue.CreateObject();
         obj[new string('k', 256)] = SnowedNull.Instance;
         Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(obj));
+    }
+
+    [Fact]
+    public void Object_EmptyKey_Throws()
+    {
+        var obj = SnowedValue.CreateObject();
+        obj[string.Empty] = SnowedNull.Instance;
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(obj));
+    }
+
+    // Map keys are values (§5.11.1): the empty string and keys over 255 bytes are fine.
+    [Fact]
+    public void Dictionary_EmptyAndLongKeys_RoundTrip()
+    {
+        var original = new Dictionary<string, int> { [""] = 1, [new string('k', 300)] = 2 };
+        var rt = Cycle(original);
+        Assert.Equal(original, rt);
+    }
+
+    // ── Decoder validation ────────────────────────────────────────────────
+
+    [Fact]
+    public void TrailingBytes_Throws() =>
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(new byte[] { 0x00, 0x00 }));
+
+    [Fact]
+    public void LengthNearInt32Max_Throws() =>
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(
+            new byte[] { 0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00 }));
+
+    [Theory]
+    [InlineData("abc")]
+    [InlineData("1e5")]
+    [InlineData("")]
+    [InlineData("-")]
+    [InlineData("1.")]
+    [InlineData(".5")]
+    [InlineData("+1")]
+    [InlineData(" 1")]
+    [InlineData("1,000")]
+    [InlineData("(1)")]
+    [InlineData("1.2.3")]
+    public void Decimal_NotPlainNotation_Throws(string payload) =>
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(DecimalBytes(payload)));
+
+    [Fact]
+    public void Decimal_NonCanonical_Accepted()
+    {
+        var value = Assert.IsType<SnowedDecimal>(SnowedSerializer.DeserializeValue(DecimalBytes("1.50")));
+        Assert.Equal("1.5", value.Value);
+        Assert.Equal(1.5m, value.ToDecimal());
+    }
+
+    private static byte[] DecimalBytes(string payload)
+    {
+        byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(payload);
+        var bytes = new byte[9 + utf8.Length];
+        bytes[0] = 0x12;
+        BitConverter.TryWriteBytes(bytes.AsSpan(1, 8), (ulong)utf8.Length);
+        utf8.CopyTo(bytes, 9);
+        return bytes;
+    }
+
+    private static byte[] NestedArrays(int depth, params byte[] inner) =>
+        Enumerable.Repeat((byte)0x40, depth).Concat(inner).Concat(Enumerable.Repeat((byte)0xFF, depth)).ToArray();
+
+    [Fact]
+    public void Depth_ScalarsAtMaxDepth_Decode()
+    {
+        SnowedValue value = SnowedSerializer.DeserializeValue(NestedArrays(64, 0x03));
+        for (int i = 0; i < 64; i++) value = Assert.IsType<SnowedArray>(value)[0];
+        Assert.True(Assert.IsType<SnowedBoolean>(value).Value);
+    }
+
+    [Fact]
+    public void Depth_65NestedContainers_Throws()
+    {
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(NestedArrays(65)));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(NestedArrays(64, 0x80, 0x00)));
+    }
+
+    [Fact]
+    public void Depth_IsConfigurable()
+    {
+        var shallow = new SnowedSerializerOptions { MaxDepth = 2 };
+        Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(NestedArrays(3), shallow));
+        var deep = new SnowedSerializerOptions { MaxDepth = 100 };
+        SnowedSerializer.DeserializeValue(NestedArrays(100), deep);
+    }
+
+    // ── Encode depth limit (§7.2) ─────────────────────────────────────────
+
+    /// <summary><paramref name="depth"/> containers, alternating Object and Array, around a scalar.</summary>
+    private static SnowedValue NestedValues(int depth)
+    {
+        SnowedValue value = SnowedValue.Create(true);
+        for (int i = 0; i < depth; i++)
+        {
+            if (i % 2 == 0)
+            {
+                var obj = SnowedValue.CreateObject();
+                obj["x"] = value;
+                value = obj;
+            }
+            else
+            {
+                value = SnowedValue.Create(new[] { value });
+            }
+        }
+        return value;
+    }
+
+    public class DepthNode
+    {
+        public DepthNode? Child { get; set; }
+    }
+
+    private static DepthNode NestedNodes(int depth)
+    {
+        var node = new DepthNode();
+        for (int i = 1; i < depth; i++) node = new DepthNode { Child = node };
+        return node;
+    }
+
+    /// <summary>
+    /// <paramref name="depth"/> levels of Lists and Dictionaries around a scalar. A Dictionary is a
+    /// Key-Value Array plus its pair Object, so it takes two levels (§5.11.1).
+    /// </summary>
+    private static object NestedLists(int depth)
+    {
+        object value = 1;
+        for (int levels = 0, i = 0; levels < depth; i++)
+        {
+            bool dict = i % 2 == 1 && depth - levels >= 2;
+            value = dict ? new Dictionary<string, object> { ["x"] = value } : new List<object> { value };
+            levels += dict ? 2 : 1;
+        }
+        return value;
+    }
+
+    /// <summary>A type whose converter emits a pre-built tree, bypassing the reflection walk.</summary>
+    public record DeepThing(int Depth);
+
+    private sealed class DeepThingConverter : SnowedConverter<DeepThing>
+    {
+        public override SnowedValue Write(DeepThing? value, SnowedSerializerOptions options) => NestedValues(value!.Depth);
+        public override DeepThing? Read(SnowedValue value, SnowedSerializerOptions options) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void EncodeDepth_64Containers_RoundTrip()
+    {
+        var value = NestedValues(64);
+        Assert.Equal(value.ToString(), SnowedSerializer.DeserializeValue(SnowedSerializer.Encode(value)).ToString());
+
+        SnowedSerializer.DeserializeValue(SnowedSerializer.Serialize(NestedNodes(64)));
+        SnowedSerializer.DeserializeValue(SnowedSerializer.Serialize(NestedLists(64)));
+        var back = SnowedSerializer.Deserialize<DepthNode>(SnowedSerializer.Serialize(NestedNodes(64)))!;
+        int levels = 1;
+        for (var n = back; n.Child is not null; n = n.Child) levels++;
+        Assert.Equal(64, levels);
+    }
+
+    [Fact]
+    public async Task EncodeDepth_65Containers_Throws()
+    {
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(NestedValues(65)));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(NestedNodes(65)));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(NestedLists(65)));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new MemoryStream(), NestedNodes(65)));
+        await Assert.ThrowsAsync<SnowedException>(() => SnowedSerializer.SerializeAsync(new MemoryStream(), NestedNodes(65)));
+    }
+
+    [Fact]
+    public void EncodeDepth_ConverterOutput_IsChecked()
+    {
+        var opts = new SnowedSerializerOptions();
+        opts.Converters.Add(new DeepThingConverter());
+        SnowedSerializer.Serialize(new DeepThing(64), opts);
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new DeepThing(65), opts));
+        // The converter's tree sits inside a POCO's Object, so it gets one level less.
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new List<DeepThing> { new(64) }, opts));
+    }
+
+    [Fact]
+    public void EncodeDepth_IsConfigurable()
+    {
+        var shallow = new SnowedSerializerOptions { MaxDepth = 3 };
+        SnowedSerializer.Encode(NestedValues(3), shallow);
+        SnowedSerializer.Serialize(NestedNodes(3), shallow);
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(NestedValues(4), shallow));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(NestedNodes(4), shallow));
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(NestedLists(4), shallow));
+
+        var deep = new SnowedSerializerOptions { MaxDepth = 100 };
+        SnowedSerializer.DeserializeValue(SnowedSerializer.Encode(NestedValues(100), deep), deep);
+        SnowedSerializer.Deserialize<DepthNode>(SnowedSerializer.Serialize(NestedNodes(100), deep), deep);
+    }
+
+    [Fact]
+    public void EncodeDepth_ScalarsDoNotCount()
+    {
+        var one = new SnowedSerializerOptions { MaxDepth = 1 };
+        SnowedSerializer.Encode(SnowedValue.Create(new SnowedValue[] { SnowedValue.Create(1L), SnowedNull.Instance }), one);
+        SnowedSerializer.Serialize(new List<int> { 1, 2 }, one);
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(new List<List<int>> { new() }, one));
+
+        var zero = new SnowedSerializerOptions { MaxDepth = 0 };
+        SnowedSerializer.Encode(SnowedValue.Create(5L), zero);
+        SnowedSerializer.Serialize(5, zero);
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Encode(new SnowedArray(), zero));
+    }
+
+    [Fact]
+    public void EncodeDepth_SelfReference_Throws()
+    {
+        var node = new DepthNode();
+        node.Child = node;
+        Assert.Throws<SnowedException>(() => SnowedSerializer.Serialize(node));
     }
 
     // ── POCO Codable round-trips ──────────────────────────────────────────

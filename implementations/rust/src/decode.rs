@@ -1,9 +1,10 @@
 use alloc::{
-    collections::BTreeMap,
-    string::ToString,
+    collections::{BTreeMap, BTreeSet},
+    string::{String, ToString},
     vec::Vec,
 };
 
+use crate::keys::{normalize_key, NormalizeError};
 use crate::SnowedValue;
 
 /// Errors that can occur while decoding Snowed binary data.
@@ -13,7 +14,8 @@ pub enum DecodeError {
     UnexpectedEof,
     /// A String or Object key contained invalid UTF-8.
     InvalidUtf8,
-    /// A Decimal value's payload was not valid UTF-8.
+    /// A Decimal value's payload was not a decimal number in plain notation
+    /// (optional `-`, digits, optionally `.` and digits; §5.9).
     InvalidDecimalString,
     /// A UUID value's length field was not exactly 16.
     InvalidUuidLength(u64),
@@ -23,14 +25,58 @@ pub enum DecodeError {
     LengthOverflow,
     /// Trailing bytes remain after the root value was fully read.
     TrailingBytes,
+    /// Arrays and Objects were nested more deeply than the maximum depth (§7.2).
+    DepthLimitExceeded,
+    /// Two keys in one Object have different bytes but are equal after NFC
+    /// normalization (§6.1); holds the normalized key.
+    KeyCollision(String),
+    /// A key isn't pure ASCII and the crate was built without the
+    /// `unicode-normalization` feature, so it can't be normalized (§6.1).
+    NonAsciiKeyWithoutNormalization,
+    /// An Object key is longer than 255 UTF-8 bytes after NFC normalization,
+    /// so it couldn't be encoded again (§6.1); holds the normalized length.
+    KeyTooLong(usize),
+    /// A Key-Value Array element isn't a pair Object with exactly the keys
+    /// `k` and `v` (§5.11.1).
+    InvalidKeyValuePair,
+    /// Two pairs in one Key-Value Array have equal keys, by Snowed type and
+    /// value (§5.11.1).
+    DuplicateMapKey,
 }
+
+impl From<NormalizeError> for DecodeError {
+    fn from(e: NormalizeError) -> Self {
+        match e {
+            NormalizeError::NonAsciiWithoutNormalization => DecodeError::NonAsciiKeyWithoutNormalization,
+        }
+    }
+}
+
+/// The default maximum nesting depth of Arrays and Objects (§7.2). The root
+/// container counts as depth 1; scalars don't count.
+pub const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// Decodes a single Snowed value from `input`.
 ///
-/// Returns the decoded [`SnowedValue`]. Trailing bytes after the root value
-/// are rejected with [`DecodeError::TrailingBytes`].
+/// Returns the decoded [`SnowedValue`]. Object keys are normalized to NFC
+/// (§6.1); two keys whose bytes differ but which are equal after
+/// normalization are rejected with [`DecodeError::KeyCollision`], while
+/// byte-identical duplicate keys keep the last value. A key longer than 255
+/// bytes after normalization is rejected with [`DecodeError::KeyTooLong`].
+/// Trailing bytes after the root value
+/// are rejected with [`DecodeError::TrailingBytes`]. A Key-Value Array
+/// (0x41) whose elements aren't `k`/`v` pair Objects is rejected with
+/// [`DecodeError::InvalidKeyValuePair`], and one with two equal keys with
+/// [`DecodeError::DuplicateMapKey`] (§5.11.1). Containers nested deeper
+/// than [`DEFAULT_MAX_DEPTH`] are rejected with
+/// [`DecodeError::DepthLimitExceeded`].
 pub fn decode(input: &[u8]) -> Result<SnowedValue, DecodeError> {
-    let mut reader = Reader::new(input);
+    decode_with_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Like [`decode`], with a caller-chosen maximum nesting depth.
+pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<SnowedValue, DecodeError> {
+    let mut reader = Reader::new(input, max_depth);
     let value = reader.read_value()?;
     if reader.remaining() > 0 {
         return Err(DecodeError::TrailingBytes);
@@ -40,14 +86,37 @@ pub fn decode(input: &[u8]) -> Result<SnowedValue, DecodeError> {
 
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Returns true if `s` is a decimal in plain notation (§5.9): an optional
+/// `-`, one or more ASCII digits, and optionally `.` followed by one or more
+/// ASCII digits.
+pub(crate) fn is_plain_decimal(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match s.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (s, None),
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    digits(int) && frac.is_none_or(digits)
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    depth: usize,
+    max_depth: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+    fn new(data: &'a [u8], max_depth: usize) -> Self {
+        Self { data, pos: 0, depth: 0, max_depth }
+    }
+
+    fn enter(&mut self) -> Result<(), DecodeError> {
+        if self.depth >= self.max_depth {
+            return Err(DecodeError::DepthLimitExceeded);
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn remaining(&self) -> usize {
@@ -64,7 +133,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_le64(&mut self) -> Result<u64, DecodeError> {
-        if self.pos + 8 > self.data.len() {
+        if self.remaining() < 8 {
             return Err(DecodeError::UnexpectedEof);
         }
         let bytes: [u8; 8] = self.data[self.pos..self.pos + 8]
@@ -75,7 +144,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_bytes(&mut self, count: usize) -> Result<&'a [u8], DecodeError> {
-        if self.pos + count > self.data.len() {
+        if count > self.remaining() {
             return Err(DecodeError::UnexpectedEof);
         }
         let slice = &self.data[self.pos..self.pos + count];
@@ -148,7 +217,9 @@ impl<'a> Reader<'a> {
             0x12 => {
                 let bytes = self.read_length_prefixed()?;
                 let s = core::str::from_utf8(bytes)
-                    .map_err(|_| DecodeError::InvalidDecimalString)?;
+                    .ok()
+                    .filter(|s| is_plain_decimal(s))
+                    .ok_or(DecodeError::InvalidDecimalString)?;
                 Ok(SnowedValue::Decimal(s.to_string()))
             }
             0x13 => {
@@ -166,8 +237,31 @@ impl<'a> Reader<'a> {
                 Ok(SnowedValue::Binary(bytes.to_vec()))
             }
 
+            // ── Key-Value Array (0x41) ───────────────────────────────────────
+            0x41 => {
+                self.enter()?;
+                let mut pairs = Vec::new();
+                // Canonical encodings of the keys so far (§5.11.1).
+                let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+                loop {
+                    let next = self.read_byte()?;
+                    if next == 0xFF {
+                        break;
+                    }
+                    let (key, value) = self.read_pair(next)?;
+                    let canonical = crate::encode::canonical_key(&key).map_err(|_| DecodeError::DuplicateMapKey)?;
+                    if !seen.insert(canonical) {
+                        return Err(DecodeError::DuplicateMapKey);
+                    }
+                    pairs.push((key, value));
+                }
+                self.depth -= 1;
+                Ok(SnowedValue::KeyValueArray(pairs))
+            }
+
             // ── Array family (0x40–0x7F) ─────────────────────────────────────
-            0x40..=0x7F => {
+            0x40 | 0x42..=0x7F => {
+                self.enter()?;
                 let mut elements = Vec::new();
                 loop {
                     let next = self.read_byte()?;
@@ -176,21 +270,41 @@ impl<'a> Reader<'a> {
                     }
                     elements.push(self.read_value_with_type(next)?);
                 }
+                self.depth -= 1;
                 Ok(SnowedValue::Array(elements))
             }
 
             // ── Object family (0x80–0xFE) ────────────────────────────────────
             0x80..=0xFE => {
-                let mut map = BTreeMap::new();
+                self.enter()?;
+                let mut map: BTreeMap<String, SnowedValue> = BTreeMap::new();
+                // Raw bytes of the keys that normalization changed, by
+                // normalized key; any other key's raw bytes are its
+                // normalized bytes. Stays empty (no allocation) unless a key
+                // isn't in NFC.
+                let mut raw_of_changed: BTreeMap<String, &'a [u8]> = BTreeMap::new();
                 loop {
                     let key_len = self.read_byte()?;
                     if key_len == 0x00 {
                         break; // zero-length key terminates (§5.12)
                     }
                     let key_bytes = self.read_bytes(key_len as usize)?;
-                    let key = core::str::from_utf8(key_bytes)
-                        .map_err(|_| DecodeError::InvalidUtf8)?
-                        .to_string();
+                    let raw = core::str::from_utf8(key_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+                    let normalized = normalize_key(raw)?;
+                    let changed = normalized.is_some();
+                    let key = normalized.unwrap_or_else(|| raw.to_string());
+                    if key.len() > 255 {
+                        return Err(DecodeError::KeyTooLong(key.len()));
+                    }
+                    if map.contains_key(&key) {
+                        let previous_raw = raw_of_changed.get(&key).copied().unwrap_or(key.as_bytes());
+                        if previous_raw != key_bytes {
+                            return Err(DecodeError::KeyCollision(key));
+                        }
+                    }
+                    if changed {
+                        raw_of_changed.insert(key.clone(), key_bytes);
+                    }
                     let value_type = self.read_byte()?;
                     if value_type == 0xFF {
                         break; // Sentinel in value position terminates (§5.12)
@@ -198,11 +312,49 @@ impl<'a> Reader<'a> {
                     let value = self.read_value_with_type(value_type)?;
                     map.insert(key, value);
                 }
+                self.depth -= 1;
                 Ok(SnowedValue::Object(map))
             }
 
             // ── Sentinel (0xFF) ──────────────────────────────────────────────
             0xFF => Err(DecodeError::UnexpectedSentinel),
+        }
+    }
+
+    /// Reads one Key-Value Array pair Object (§5.11.1), whose type byte
+    /// `type_byte` was already read: exactly the keys `k` and `v`, in
+    /// either order. The pair counts as a nesting level (§7.2).
+    fn read_pair(&mut self, type_byte: u8) -> Result<(SnowedValue, SnowedValue), DecodeError> {
+        if !(0x80..=0xFE).contains(&type_byte) {
+            return Err(DecodeError::InvalidKeyValuePair);
+        }
+        self.enter()?;
+        let mut key = None;
+        let mut value = None;
+        loop {
+            let key_len = self.read_byte()?;
+            if key_len == 0x00 {
+                break;
+            }
+            let name = self.read_bytes(key_len as usize)?;
+            let slot = match name {
+                b"k" => &mut key,
+                b"v" => &mut value,
+                _ => return Err(DecodeError::InvalidKeyValuePair),
+            };
+            if slot.is_some() {
+                return Err(DecodeError::InvalidKeyValuePair);
+            }
+            let value_type = self.read_byte()?;
+            if value_type == 0xFF {
+                break; // Sentinel in value position ends the pair; this entry has no value
+            }
+            *slot = Some(self.read_value_with_type(value_type)?);
+        }
+        self.depth -= 1;
+        match (key, value) {
+            (Some(k), Some(v)) => Ok((k, v)),
+            _ => Err(DecodeError::InvalidKeyValuePair),
         }
     }
 }

@@ -12,27 +12,32 @@ import Foundation
 ///
 /// When decoding numeric types, sane cross-type conversions are attempted
 /// (e.g. a Snowed Int64 can be decoded as `Int32` if the value fits).
-/// `Date`, `Data`, and `Decimal` are always decoded from their native Snowed
-/// types and are not subject to general numeric coercion.
+/// `Date`, `Data`, `Decimal` and `UUID` are always decoded from their native
+/// Snowed types, at the root as well as inside containers, and are not subject
+/// to general numeric coercion.
 public final class SnowedDecoder {
 
     /// Contextual user info passed to decoding containers.
     public var userInfo: [CodingUserInfoKey: Any] = [:]
 
+    /// The maximum nesting depth of Arrays and Objects (spec §7.2). The root
+    /// container counts as depth 1; scalars don't count. Exceeding it is a
+    /// decode error. Defaults to 64.
+    public var maxDepth: Int = 64
+
     public init() {}
 
     /// Decodes a `Codable` value from Snowed binary data.
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        var parser = _SnowedParser(data: data)
+        var parser = _SnowedParser(data: data, maxDepth: maxDepth)
         let value = try parser.parseRoot()
-        let dec = _SnowedDecoder(value: value, codingPath: [], userInfo: userInfo)
-        return try T(from: dec)
+        return try decodeTyped(value, as: type, codingPath: [], userInfo: userInfo)
     }
 
     /// Parses Snowed binary data into a ``SnowedValue`` without going through
     /// the `Codable` system.
     public func decode(from data: Data) throws -> SnowedValue {
-        var parser = _SnowedParser(data: data)
+        var parser = _SnowedParser(data: data, maxDepth: maxDepth)
         return try parser.parseRoot()
     }
 }
@@ -42,11 +47,19 @@ public final class SnowedDecoder {
 private struct _SnowedParser {
     private let bytes: [UInt8]
     private var offset: Int = 0
+    private let maxDepth: Int
+    private var depth: Int = 0
 
-    init(data: Data) { self.bytes = Array(data) }
+    init(data: Data, maxDepth: Int) {
+        self.bytes = Array(data)
+        self.maxDepth = maxDepth
+    }
 
     mutating func parseRoot() throws -> SnowedValue {
         let value = try parseNext()
+        guard offset == bytes.count else {
+            throw corrupted("Unexpected trailing bytes after the root value")
+        }
         return value
     }
 
@@ -59,7 +72,7 @@ private struct _SnowedParser {
     }
 
     mutating func readLE64() throws -> UInt64 {
-        guard offset + 8 <= bytes.count else { throw unexpectedEnd() }
+        guard bytes.count - offset >= 8 else { throw unexpectedEnd() }
         let b = bytes
         let i = offset
         offset += 8
@@ -74,7 +87,7 @@ private struct _SnowedParser {
     }
 
     mutating func readBytes(_ count: Int) throws -> Data {
-        guard count >= 0, offset + count <= bytes.count else { throw unexpectedEnd() }
+        guard count >= 0, count <= bytes.count - offset else { throw unexpectedEnd() }
         defer { offset += count }
         return Data(bytes[offset ..< offset + count])
     }
@@ -124,8 +137,7 @@ private struct _SnowedParser {
             return .string(s)
         case 0x12:
             let data = try readLengthPrefixed()
-            guard let s = String(data: data, encoding: .utf8),
-                  let d = Decimal(string: s) else {
+            guard let s = String(data: data, encoding: .utf8), let d = SnowedDecimal(s) else {
                 throw corrupted("Invalid Decimal string")
             }
             return .decimal(d)
@@ -142,12 +154,22 @@ private struct _SnowedParser {
         case 0x14 ... 0x3F:                                 // unknown Binary subtypes
             return .binary(try readLengthPrefixed())
 
+        // ── Key-Value Array (0x41), a defined Array subtype ──────────────────
+        case 0x41:
+            try enterContainer()
+            defer { depth -= 1 }
+            return .keyValueArray(try readKeyValuePairs())
+
         // ── Array family (0x40–0x7F) ─────────────────────────────────────────
         case 0x40 ... 0x7F:
+            try enterContainer()
+            defer { depth -= 1 }
             return .array(try readArrayElements())
 
         // ── Object family (0x80–0xFE) ────────────────────────────────────────
         case 0x80 ... 0xFE:
+            try enterContainer()
+            defer { depth -= 1 }
             return .object(try readObjectPairs())
 
         // ── Sentinel (0xFF) ──────────────────────────────────────────────────
@@ -159,6 +181,13 @@ private struct _SnowedParser {
             // a default clause. This path is unreachable.
             throw corrupted("Unhandled type byte 0x\(String(typeByte, radix: 16, uppercase: true))")
         }
+    }
+
+    private mutating func enterContainer() throws {
+        guard depth < maxDepth else {
+            throw corrupted("Nesting depth exceeds the maximum of \(maxDepth)")
+        }
+        depth += 1
     }
 
     private mutating func readLengthPrefixed() throws -> Data {
@@ -177,17 +206,50 @@ private struct _SnowedParser {
         return elements
     }
 
+    /// Pairs of a Key-Value Array (§5.11.1): each element is an Object with exactly `k` and `v`,
+    /// and no two keys are equal. Keys are compared by their encoded bytes, which compares
+    /// floats by bit pattern and objects regardless of key order.
+    private mutating func readKeyValuePairs() throws -> [SnowedKeyValuePair] {
+        var pairs: [SnowedKeyValuePair] = []
+        var seen = Set<[UInt8]>()
+        while true {
+            let next = try readByte()
+            if next == 0xFF { break }
+            guard case .object(let o) = try parseValue(typeByte: next),
+                  o.count == 2, let k = o["k"], let v = o["v"] else {
+                throw corrupted("Key-Value Array element \(pairs.count) must be an Object with exactly the keys k and v")
+            }
+            guard seen.insert(try keyIdentity(k)).inserted else {
+                throw corrupted("Key-Value Array has two pairs with the same key")
+            }
+            pairs.append(SnowedKeyValuePair(key: k, value: v))
+        }
+        return pairs
+    }
+
     private mutating func readObjectPairs() throws -> [String: SnowedValue] {
         var dict: [String: SnowedValue] = [:]
+        // Raw bytes of each key seen. Swift's String equality already treats NFC and NFD
+        // forms as equal, so the dictionary would merge them silently; comparing raw bytes
+        // tells a real duplicate (last one wins) from a normalization collision (§6.1).
+        var rawKeys: [String: Data] = [:]
         while true {
             let keyLen = try readByte()
             if keyLen == 0x00 { break }                     // zero-length key terminates
             let keyData = try readBytes(Int(keyLen))
-            guard let key = String(data: keyData, encoding: .utf8) else {
+            guard let raw = String(data: keyData, encoding: .utf8) else {
                 throw corrupted("Invalid UTF-8 in object key")
             }
+            let key = normalizedKey(raw)
             let valueTypeByte = try readByte()
             if valueTypeByte == 0xFF { break }              // Sentinel in value position terminates
+            if key.utf8.count > 255 {                       // NFC can lengthen a key (§6.1)
+                throw corrupted("Object key is \(key.utf8.count) bytes after NFC normalization, over the 255-byte limit")
+            }
+            if let earlier = rawKeys[key], earlier != keyData {
+                throw corrupted("Two object keys are both \"\(key)\" after NFC normalization (§6.1)")
+            }
+            rawKeys[key] = keyData
             dict[key] = try parseValue(typeByte: valueTypeByte)
         }
         return dict
@@ -206,6 +268,38 @@ private struct _SnowedParser {
     }
 }
 
+/// Bytes that identify a key for duplicate detection: its canonical encoding.
+func keyIdentity(_ key: SnowedValue) throws -> [UInt8] {
+    Array(try SnowedEncoder().encode(key))
+}
+
+/// A record read from either form (§5.11.1): an Object, or a Key-Value Array whose keys are
+/// all Strings, normalized to NFC. Keys equal after NFC are an error.
+func recordFields(_ value: SnowedValue, codingPath: [CodingKey]) throws -> [String: SnowedValue] {
+    func fail(_ message: String) -> DecodingError {
+        DecodingError.typeMismatch([String: Any].self, DecodingError.Context(codingPath: codingPath, debugDescription: message))
+    }
+    switch value {
+    case .object(let d):
+        return d
+    case .keyValueArray(let pairs):
+        var d: [String: SnowedValue] = [:]
+        for (i, pair) in pairs.enumerated() {
+            guard case .string(let raw) = pair.key else {
+                throw fail("Key-Value Array read as a record: key \(i) is not a String")
+            }
+            let key = normalizedKey(raw)
+            // Swift String equality is canonical, so NFC and NFD forms find each other here.
+            guard d.updateValue(pair.value, forKey: key) == nil else {
+                throw fail("Key-Value Array read as a record: two keys are \"\(key)\" after NFC normalization")
+            }
+        }
+        return d
+    default:
+        throw fail("Expected object")
+    }
+}
+
 // MARK: - Internal decoder
 
 final class _SnowedDecoder: Decoder {
@@ -220,9 +314,7 @@ final class _SnowedDecoder: Decoder {
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
-        guard case .object(let dict) = value else {
-            throw typeMismatch([String: Any].self, "Expected object")
-        }
+        let dict = try recordFields(value, codingPath: codingPath)
         return KeyedDecodingContainer(
             _SnowedKeyedDecodingContainer(dict: dict, codingPath: codingPath, userInfo: userInfo)
         )
@@ -392,11 +484,7 @@ private struct _SnowedKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     }
 
     func nestedContainer<NK: CodingKey>(keyedBy type: NK.Type, forKey key: Key) throws -> KeyedDecodingContainer<NK> {
-        guard case .object(let d) = try require(key) else {
-            throw DecodingError.typeMismatch([String: Any].self, DecodingError.Context(
-                codingPath: path(key), debugDescription: "Expected object"
-            ))
-        }
+        let d = try recordFields(try require(key), codingPath: path(key))
         return KeyedDecodingContainer(_SnowedKeyedDecodingContainer<NK>(dict: d, codingPath: path(key), userInfo: userInfo))
     }
 
@@ -485,9 +573,7 @@ private final class _SnowedUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     }
 
     func nestedContainer<NK: CodingKey>(keyedBy type: NK.Type) throws -> KeyedDecodingContainer<NK> {
-        guard case .object(let d) = try nextValue() else {
-            throw DecodingError.typeMismatch([String: Any].self, DecodingError.Context(codingPath: currentPath(), debugDescription: "Expected object"))
-        }
+        let d = try recordFields(try nextValue(), codingPath: currentPath())
         return KeyedDecodingContainer(_SnowedKeyedDecodingContainer<NK>(dict: d, codingPath: currentPath(), userInfo: userInfo))
     }
 
@@ -565,13 +651,21 @@ private func decodeTyped<T: Decodable>(
         }
         return d as! T
     }
-    if type == Decimal.self {
+    if type == Decimal.self || type == SnowedDecimal.self {
         guard case .decimal(let d) = value else {
-            throw DecodingError.typeMismatch(Decimal.self, DecodingError.Context(
+            throw DecodingError.typeMismatch(T.self, DecodingError.Context(
                 codingPath: codingPath, debugDescription: "Expected Decimal (0x12)"
             ))
         }
-        return d as! T
+        if type == SnowedDecimal.self { return d as! T }
+        guard let exact = d.decimalValue else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: codingPath,
+                debugDescription: "Decimal \(d.value.prefix(60)) can't be represented exactly by Foundation's "
+                    + "Decimal (38 significant digits); decode it as SnowedDecimal"
+            ))
+        }
+        return exact as! T
     }
     if type == UUID.self {
         guard case .uuid(let u) = value else {
@@ -581,6 +675,45 @@ private func decodeTyped<T: Decodable>(
         }
         return u as! T
     }
+    if let D = T.self as? _SnowedDecodableDictionary.Type {
+        return try D._snowedDecode(value, codingPath: codingPath, userInfo: userInfo) as! T
+    }
     let dec = _SnowedDecoder(value: value, codingPath: codingPath, userInfo: userInfo)
     return try T(from: dec)
+}
+
+// MARK: - Dictionaries (maps, §5.11.1)
+
+/// Dictionaries are read from a Key-Value Array, or from an Object whose keys become String key
+/// values, rather than through `Dictionary`'s own `Decodable` conformance.
+protocol _SnowedDecodableDictionary {
+    static func _snowedDecode(_ value: SnowedValue, codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> Self
+}
+
+extension Dictionary: _SnowedDecodableDictionary where Key: Decodable, Value: Decodable {
+    static func _snowedDecode(_ value: SnowedValue, codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any]) throws -> Self {
+        let pairs: [SnowedKeyValuePair]
+        switch value {
+        case .keyValueArray(let p): pairs = p
+        case .object(let o):        pairs = o.map { SnowedKeyValuePair(key: .string($0.key), value: $0.value) }
+        default:
+            throw DecodingError.typeMismatch(Self.self, DecodingError.Context(
+                codingPath: codingPath, debugDescription: "Expected Key-Value Array (0x41) or Object"
+            ))
+        }
+        var result: [Key: Value] = [:]
+        result.reserveCapacity(pairs.count)
+        for (i, pair) in pairs.enumerated() {
+            let at = codingPath + [_SnowedKey(intValue: i)]
+            let key = try decodeTyped(pair.key, as: Key.self, codingPath: at + [_SnowedKey(stringValue: "k")], userInfo: userInfo)
+            let val = try decodeTyped(pair.value, as: Value.self, codingPath: at + [_SnowedKey(stringValue: "v")], userInfo: userInfo)
+            guard result.updateValue(val, forKey: key) == nil else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: at,
+                    debugDescription: "Two keys are different on the wire but equal as Swift Dictionary keys (§5.11.1)"
+                ))
+            }
+        }
+        return result
+    }
 }

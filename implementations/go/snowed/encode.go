@@ -1,6 +1,7 @@
 package snowed
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -9,13 +10,34 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // marshalError is returned when a value cannot be encoded.
 type marshalError struct{ msg string }
 
 func (e *marshalError) Error() string { return "snowed: " + e.msg }
+
+// encodeState carries the output stream and the current nesting depth through
+// an encode. It embeds the io.Writer so the write helpers accept it directly.
+type encodeState struct {
+	io.Writer
+	depth    int
+	maxDepth int
+}
+
+// enter records entry into an Array or Object, failing past maxDepth (§7.2).
+// The root container is depth 1; scalars don't count. Because pointers are
+// followed during reflection, this also stops a self-referential structure
+// before it can exhaust the stack. Callers must defer w.leave().
+func (w *encodeState) enter() error {
+	if w.depth >= w.maxDepth {
+		return &marshalError{fmt.Sprintf("nesting depth exceeds maximum of %d", w.maxDepth)}
+	}
+	w.depth++
+	return nil
+}
+
+func (w *encodeState) leave() { w.depth-- }
 
 // ── Low-level write helpers ──────────────────────────────────────────────────
 
@@ -42,7 +64,7 @@ func writeBytesWithLength(w io.Writer, b []byte) error {
 // ── Value encoder ────────────────────────────────────────────────────────────
 
 // encodeValue writes a snowed.Value to w.
-func encodeValue(w io.Writer, v Value) error {
+func encodeValue(w *encodeState, v Value) error {
 	switch v.Type {
 	case TypeNull:
 		return writeByte(w, 0x00)
@@ -90,10 +112,14 @@ func encodeValue(w io.Writer, v Value) error {
 		return writeBytesWithLength(w, []byte(v.String))
 
 	case TypeDecimal:
+		canon, err := canonicalDecimal(v.Decimal)
+		if err != nil {
+			return err
+		}
 		if err := writeByte(w, 0x12); err != nil {
 			return err
 		}
-		return writeBytesWithLength(w, []byte(v.Decimal))
+		return writeBytesWithLength(w, []byte(canon))
 
 	case TypeUUID:
 		if err := writeByte(w, 0x13); err != nil {
@@ -106,6 +132,10 @@ func encodeValue(w io.Writer, v Value) error {
 		return err
 
 	case TypeArray:
+		if err := w.enter(); err != nil {
+			return err
+		}
+		defer w.leave()
 		if err := writeByte(w, 0x40); err != nil {
 			return err
 		}
@@ -116,28 +146,31 @@ func encodeValue(w io.Writer, v Value) error {
 		}
 		return writeByte(w, 0xFF)
 
+	case TypeKeyValueArray:
+		return encodeKeyValueArray(w, v.Pairs)
+
 	case TypeObject:
+		if err := w.enter(); err != nil {
+			return err
+		}
+		defer w.leave()
 		if err := writeByte(w, 0x80); err != nil {
 			return err
 		}
-		// Sort keys for deterministic output.
-		keys := make([]string, 0, len(v.Object))
+		// Normalize keys to NFC (§6.1) and sort for deterministic output.
+		raw := make([]string, 0, len(v.Object))
 		for k := range v.Object {
-			keys = append(keys, k)
+			raw = append(raw, k)
 		}
-		sort.Strings(keys)
+		keys, err := normalizeEncodeKeys(raw, "object")
+		if err != nil {
+			return err
+		}
 		for _, k := range keys {
-			kb := []byte(k)
-			if len(kb) > 255 {
-				return &marshalError{fmt.Sprintf("object key %q exceeds 255 bytes", k)}
-			}
-			if err := writeByte(w, byte(len(kb))); err != nil {
+			if err := writeKey(w, k.nfc); err != nil {
 				return err
 			}
-			if _, err := w.Write(kb); err != nil {
-				return err
-			}
-			if err := encodeValue(w, v.Object[k]); err != nil {
+			if err := encodeValue(w, v.Object[k.raw]); err != nil {
 				return err
 			}
 		}
@@ -151,7 +184,7 @@ func encodeValue(w io.Writer, v Value) error {
 // ── Reflection-based struct encoder ─────────────────────────────────────────
 
 // encodeReflect encodes an arbitrary Go value via reflection.
-func encodeReflect(w io.Writer, v reflect.Value) error {
+func encodeReflect(w *encodeState, v reflect.Value) error {
 	// Dereference pointers; nil pointer → Null.
 	for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
 		if v.IsNil() {
@@ -166,6 +199,9 @@ func encodeReflect(w io.Writer, v reflect.Value) error {
 			b, err := m.MarshalSnowed()
 			if err != nil {
 				return err
+			}
+			if err := checkMarshalerOutput(w, b); err != nil {
+				return &marshalError{fmt.Sprintf("%s.MarshalSnowed: %v", v.Addr().Type(), err)}
 			}
 			_, err = w.Write(b)
 			return err
@@ -244,6 +280,22 @@ func encodeReflect(w io.Writer, v reflect.Value) error {
 	}
 }
 
+// checkMarshalerOutput verifies that b, returned by a Marshaler, is exactly
+// one valid Snowed value that the encoder itself could have written: it
+// passes the decoder's checks, nests no deeper than the depth budget left at
+// this point, has keys already in NFC with no duplicates, and has canonical
+// decimals. Output is written as returned, never rewritten.
+func checkMarshalerOutput(w *encodeState, b []byte) error {
+	r := &reader{data: b, maxDepth: w.maxDepth - w.depth, strict: true}
+	if _, err := decodeValue(r); err != nil {
+		return err
+	}
+	if r.pos != len(b) {
+		return fmt.Errorf("%d trailing bytes after the value", len(b)-r.pos)
+	}
+	return nil
+}
+
 func encodeTime(w io.Writer, t time.Time) error {
 	ms := float64(t.UTC().UnixMilli())
 	if err := writeByte(w, 0x09); err != nil {
@@ -270,7 +322,11 @@ func encodeString(w io.Writer, s string) error {
 	return writeBytesWithLength(w, []byte(s))
 }
 
-func encodeSlice(w io.Writer, v reflect.Value) error {
+func encodeSlice(w *encodeState, v reflect.Value) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
 	if err := writeByte(w, 0x40); err != nil {
 		return err
 	}
@@ -282,38 +338,130 @@ func encodeSlice(w io.Writer, v reflect.Value) error {
 	return writeByte(w, 0xFF)
 }
 
-func encodeMap(w io.Writer, v reflect.Value) error {
-	if v.Type().Key().Kind() != reflect.String {
-		return &marshalError{fmt.Sprintf("map key type must be string, got %s", v.Type().Key())}
-	}
-	if err := writeByte(w, 0x80); err != nil {
+// encodeMap writes a Go map as a Key-Value Array (§5.11.1). Keys of any
+// type the encoder supports are written as ordinary values: a string key is
+// a String value, not an object key, so it isn't normalized and has no length
+// limit. Pairs are sorted by their encoded key bytes for deterministic
+// output. Two keys that are distinct in Go but encode to the same bytes (for
+// example int(1) and int64(1) in a map[any]V) are an error.
+func encodeMap(w *encodeState, v reflect.Value) error {
+	if err := w.enter(); err != nil {
 		return err
 	}
-	// Sort keys for deterministic output.
-	keys := make([]string, 0, v.Len())
-	for _, k := range v.MapKeys() {
-		keys = append(keys, k.String())
+	defer w.leave()
+
+	type entry struct {
+		key []byte
+		val reflect.Value
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		kb := []byte(k)
-		if len(kb) > 255 {
-			return &marshalError{fmt.Sprintf("map key %q exceeds 255 bytes", k)}
-		}
-		if err := writeByte(w, byte(len(kb))); err != nil {
+	entries := make([]entry, 0, v.Len())
+	// Keys sit inside a pair Object, one level below the Key-Value Array.
+	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth}
+	iter := v.MapRange()
+	for iter.Next() {
+		buf := &bytesBuffer{}
+		keyState.Writer = buf
+		if err := encodeReflect(keyState, iter.Key()); err != nil {
 			return err
 		}
-		if _, err := w.Write(kb); err != nil {
+		entries = append(entries, entry{key: buf.b, val: iter.Value()})
+	}
+	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].key, entries[j].key) < 0 })
+	for i := 1; i < len(entries); i++ {
+		if bytes.Equal(entries[i-1].key, entries[i].key) {
+			return &marshalError{fmt.Sprintf("map %s has two keys that encode to the same value", v.Type())}
+		}
+	}
+
+	if err := writeByte(w, 0x41); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := writePair(w, e.key, func() error { return encodeReflect(w, e.val) }); err != nil {
 			return err
 		}
-		if err := encodeReflect(w, v.MapIndex(reflect.ValueOf(k))); err != nil {
-			return err
-		}
+	}
+	return writeByte(w, 0xFF)
+}
+
+// writePair writes one pair Object of a Key-Value Array: key k (already
+// encoded) and then the value written by writeValue. It counts the pair
+// Object toward the nesting depth (§7.2).
+func writePair(w *encodeState, key []byte, writeValue func() error) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
+	if _, err := w.Write([]byte{0x80, 0x01, 'k'}); err != nil {
+		return err
+	}
+	if _, err := w.Write(key); err != nil {
+		return err
+	}
+	if _, err := w.Write([]byte{0x01, 'v'}); err != nil {
+		return err
+	}
+	if err := writeValue(); err != nil {
+		return err
 	}
 	return writeByte(w, 0x00)
 }
 
-func encodeStruct(w io.Writer, v reflect.Value) error {
+// encodeKeyValueArray writes a dynamic Key-Value Array in pair order. Two
+// pairs with equal keys (§5.11.1, compared by canonical encoding) are an
+// error, since a decoder must reject them.
+func encodeKeyValueArray(w *encodeState, pairs []KeyValuePair) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
+	if err := writeByte(w, 0x41); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(pairs))
+	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth}
+	for _, p := range pairs {
+		buf := &bytesBuffer{}
+		keyState.Writer = buf
+		if err := encodeValue(keyState, p.Key); err != nil {
+			return err
+		}
+		if _, dup := seen[string(buf.b)]; dup {
+			return &marshalError{fmt.Sprintf("duplicate Key-Value Array key %s", describeKey(p.Key))}
+		}
+		seen[string(buf.b)] = struct{}{}
+		val := p.Value
+		if err := writePair(w, buf.b, func() error { return encodeValue(w, val) }); err != nil {
+			return err
+		}
+	}
+	return writeByte(w, 0xFF)
+}
+
+// describeKey renders a Key-Value Array key for error messages.
+func describeKey(v Value) string {
+	switch v.Type {
+	case TypeString:
+		return fmt.Sprintf("%q", v.String)
+	case TypeInt64:
+		return fmt.Sprintf("%d", v.Int64)
+	case TypeUInt64:
+		return fmt.Sprintf("%d", v.UInt64)
+	case TypeFloat64:
+		return fmt.Sprintf("%v", v.Float64)
+	case TypeUUID:
+		return v.UUID.String()
+	case TypeDecimal:
+		return v.Decimal
+	}
+	return valueTypeName(v.Type)
+}
+
+func encodeStruct(w *encodeState, v reflect.Value) error {
+	if err := w.enter(); err != nil {
+		return err
+	}
+	defer w.leave()
 	t := v.Type()
 
 	// Collect fields that will be written.
@@ -340,21 +488,25 @@ func encodeStruct(w io.Writer, v reflect.Value) error {
 		fields = append(fields, fieldEntry{key: tag.name, val: fv, tag: tag})
 	}
 
-	// Sort for deterministic output.
-	sort.Slice(fields, func(i, j int) bool { return fields[i].key < fields[j].key })
+	// Normalize field names to NFC (§6.1), reject collisions, and sort for
+	// deterministic output.
+	raw := make([]string, len(fields))
+	byName := make(map[string]fieldEntry, len(fields))
+	for i, fe := range fields {
+		raw[i] = fe.key
+		byName[fe.key] = fe
+	}
+	keys, err := normalizeEncodeKeys(raw, "field")
+	if err != nil {
+		return err
+	}
 
 	if err := writeByte(w, 0x80); err != nil {
 		return err
 	}
-	for _, fe := range fields {
-		kb := []byte(fe.key)
-		if len(kb) > 255 {
-			return &marshalError{fmt.Sprintf("field key %q exceeds 255 bytes", fe.key)}
-		}
-		if err := writeByte(w, byte(len(kb))); err != nil {
-			return err
-		}
-		if _, err := w.Write(kb); err != nil {
+	for _, k := range keys {
+		fe := byName[k.raw]
+		if err := writeKey(w, k.nfc); err != nil {
 			return err
 		}
 		if err := encodeFieldValue(w, fe.val, fe.tag); err != nil {
@@ -365,7 +517,7 @@ func encodeStruct(w io.Writer, v reflect.Value) error {
 }
 
 // encodeFieldValue applies tag modifiers (decimal, uuid) before encoding.
-func encodeFieldValue(w io.Writer, v reflect.Value, tag fieldTag) error {
+func encodeFieldValue(w *encodeState, v reflect.Value, tag fieldTag) error {
 	// Dereference pointers.
 	for v.Kind() == reflect.Ptr {
 		if v.IsNil() {
@@ -378,14 +530,14 @@ func encodeFieldValue(w io.Writer, v reflect.Value, tag fieldTag) error {
 		if v.Kind() != reflect.String {
 			return &marshalError{"decimal tag requires a string field"}
 		}
-		s := v.String()
-		if err := validateDecimalString(s); err != nil {
-			return err
+		canon, err := canonicalDecimal(v.String())
+		if err != nil {
+			return &marshalError{fmt.Sprintf("field %q: %v", tag.name, err)}
 		}
 		if err := writeByte(w, 0x12); err != nil {
 			return err
 		}
-		return writeBytesWithLength(w, []byte(s))
+		return writeBytesWithLength(w, []byte(canon))
 	}
 
 	if tag.uuid {
@@ -457,20 +609,4 @@ func isEmptyValue(v reflect.Value) bool {
 		return v.IsNil()
 	}
 	return false
-}
-
-// validateDecimalString checks that s conforms to the canonical decimal rules
-// in §5.9. It does not parse the number — it validates the string form only.
-func validateDecimalString(s string) error {
-	if s == "" {
-		return &marshalError{"decimal string must not be empty"}
-	}
-	if !utf8.ValidString(s) {
-		return &marshalError{"decimal string must be valid UTF-8"}
-	}
-	// Reject exponent notation.
-	if strings.ContainsAny(s, "eE") {
-		return &marshalError{fmt.Sprintf("decimal string %q must not use exponent notation", s)}
-	}
-	return nil
 }

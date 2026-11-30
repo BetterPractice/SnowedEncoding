@@ -1,6 +1,7 @@
 package snowed_test
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -428,7 +429,7 @@ func TestParseUUIDInvalid(t *testing.T) {
 	cases := []string{
 		"",
 		"not-a-uuid",
-		"550e8400-e29b-41d4-a716-44665544000",  // too short
+		"550e8400-e29b-41d4-a716-44665544000",   // too short
 		"550e8400-e29b-41d4-a716-4466554400000", // too long
 		"550e8400-e29b-41d4-a716-44665544000z",  // invalid char
 	}
@@ -461,6 +462,212 @@ func TestDecodeUnexpectedEOF(t *testing.T) {
 	// Int64 type byte with only 4 payload bytes (need 8).
 	if err := snowed.Unmarshal([]byte{0x04, 0x00, 0x00, 0x00, 0x00}, &v); err == nil {
 		t.Error("expected error for truncated input")
+	}
+}
+
+func TestDecodeLengthNearInt32Max(t *testing.T) {
+	var v snowed.Value
+	data := []byte{0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00}
+	if err := snowed.Unmarshal(data, &v); err == nil {
+		t.Error("expected error for length near int32 max")
+	}
+}
+
+func TestDecodeInvalidDecimal(t *testing.T) {
+	for _, s := range []string{"abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3"} {
+		data := append([]byte{0x12, byte(len(s)), 0, 0, 0, 0, 0, 0, 0}, s...)
+		var v snowed.Value
+		if err := snowed.Unmarshal(data, &v); err == nil {
+			t.Errorf("expected error for decimal payload %q", s)
+		}
+	}
+	// Valid but non-canonical is accepted.
+	var v snowed.Value
+	mustUnmarshal(t, append([]byte{0x12, 4, 0, 0, 0, 0, 0, 0, 0}, "1.50"...), &v)
+	if v.Type != snowed.TypeDecimal || v.Decimal != "1.50" {
+		t.Errorf("got %+v, want Decimal 1.50", v)
+	}
+}
+
+func nestedArrays(depth int, inner ...byte) []byte {
+	b := bytes.Repeat([]byte{0x40}, depth)
+	b = append(b, inner...)
+	return append(b, bytes.Repeat([]byte{0xFF}, depth)...)
+}
+
+func TestDecodeMaxDepth(t *testing.T) {
+	var v snowed.Value
+	// Scalars inside a depth-64 container are fine.
+	mustUnmarshal(t, nestedArrays(64, 0x03), &v)
+	if err := snowed.Unmarshal(nestedArrays(65), &v); err == nil {
+		t.Error("expected error for 65 nested arrays")
+	}
+	// Objects count too.
+	if err := snowed.Unmarshal(nestedArrays(64, 0x80, 0x00), &v); err == nil {
+		t.Error("expected error for an object at depth 65")
+	}
+}
+
+func TestDecoderSetMaxDepth(t *testing.T) {
+	var v snowed.Value
+	dec := snowed.NewDecoder(bytes.NewReader(nestedArrays(3)))
+	dec.SetMaxDepth(2)
+	if err := dec.Decode(&v); err == nil {
+		t.Error("expected error with max depth 2")
+	}
+	dec = snowed.NewDecoder(bytes.NewReader(nestedArrays(100)))
+	dec.SetMaxDepth(100)
+	if err := dec.Decode(&v); err != nil {
+		t.Errorf("max depth 100: %v", err)
+	}
+}
+
+// depthNode is a recursive struct reached through a pointer, the shape that
+// would overflow the stack without an encode-side depth limit.
+type depthNode struct {
+	Child *depthNode `snowed:"child,omitempty"`
+}
+
+func nestedNodes(depth int) *depthNode {
+	n := &depthNode{}
+	for i := 1; i < depth; i++ {
+		n = &depthNode{Child: n}
+	}
+	return n
+}
+
+func nestedSlices(depth int) any {
+	var v any = true
+	for range depth {
+		v = []any{v}
+	}
+	return v
+}
+
+// nestedMaps nests maps to the given container depth. Each map is a
+// Key-Value Array plus a pair Object, so it counts as two levels (§7.2); an
+// odd depth adds a slice at the root.
+func nestedMaps(depth int) any {
+	var v any = 1
+	for i := 0; i+2 <= depth; i += 2 {
+		v = map[string]any{"x": v}
+	}
+	if depth%2 == 1 {
+		v = []any{v}
+	}
+	return v
+}
+
+func nestedValues(depth int) snowed.Value {
+	v := snowed.BoolValue(true)
+	for i := range depth {
+		if i%2 == 0 {
+			v = snowed.ObjectValue(map[string]snowed.Value{"x": v})
+		} else {
+			v = snowed.ArrayValue([]snowed.Value{v})
+		}
+	}
+	return v
+}
+
+var depthBuilders = []struct {
+	name  string
+	build func(int) any
+}{
+	{"struct", func(d int) any { return nestedNodes(d) }},
+	{"slice", nestedSlices},
+	{"map", nestedMaps},
+	{"Value", func(d int) any { return nestedValues(d) }},
+}
+
+func TestEncodeMaxDepth(t *testing.T) {
+	for _, tc := range depthBuilders {
+		t.Run(tc.name, func(t *testing.T) {
+			// 64 nested containers encode and decode back.
+			b, err := snowed.Marshal(tc.build(64))
+			if err != nil {
+				t.Fatalf("64 deep: %v", err)
+			}
+			var v snowed.Value
+			mustUnmarshal(t, b, &v)
+
+			// A 65th container is an encode error.
+			if _, err := snowed.Marshal(tc.build(65)); err == nil {
+				t.Error("expected encode error for 65 nested containers")
+			}
+			if err := snowed.NewEncoder(&bytes.Buffer{}).Encode(tc.build(65)); err == nil {
+				t.Error("expected Encoder error for 65 nested containers")
+			}
+		})
+	}
+}
+
+func TestEncoderSetMaxDepth(t *testing.T) {
+	for _, tc := range depthBuilders {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := snowed.NewEncoder(&bytes.Buffer{})
+			enc.SetMaxDepth(3)
+			if err := enc.Encode(tc.build(3)); err != nil {
+				t.Errorf("3 deep with max 3: %v", err)
+			}
+			if err := enc.Encode(tc.build(4)); err == nil {
+				t.Error("expected error for 4 deep with max 3")
+			}
+
+			var buf bytes.Buffer
+			enc = snowed.NewEncoder(&buf)
+			enc.SetMaxDepth(100)
+			if err := enc.Encode(tc.build(100)); err != nil {
+				t.Fatalf("100 deep with max 100: %v", err)
+			}
+			var v snowed.Value
+			dec := snowed.NewDecoder(&buf)
+			dec.SetMaxDepth(100)
+			if err := dec.Decode(&v); err != nil {
+				t.Errorf("decode 100 deep: %v", err)
+			}
+		})
+	}
+}
+
+func TestEncodeScalarsDoNotCountTowardDepth(t *testing.T) {
+	enc := snowed.NewEncoder(&bytes.Buffer{})
+	enc.SetMaxDepth(1)
+	if err := enc.Encode([]any{1, "a", nil}); err != nil {
+		t.Errorf("one container of scalars with max 1: %v", err)
+	}
+	if err := enc.Encode([]any{[]any{1}}); err == nil {
+		t.Error("expected error for 2 containers with max 1")
+	}
+	enc.SetMaxDepth(0)
+	if err := enc.Encode(5); err != nil {
+		t.Errorf("scalar root with max 0: %v", err)
+	}
+}
+
+func TestEncodeSelfReferenceErrors(t *testing.T) {
+	m := map[string]any{}
+	m["self"] = m
+	if _, err := snowed.Marshal(m); err == nil {
+		t.Error("expected error for self-referential map")
+	}
+	n := &depthNode{}
+	n.Child = n
+	if _, err := snowed.Marshal(n); err == nil {
+		t.Error("expected error for self-referential struct")
+	}
+}
+
+func TestEncodeEmptyKeyRejected(t *testing.T) {
+	if _, err := snowed.Marshal(snowed.ObjectValue(map[string]snowed.Value{"": snowed.NullValue()})); err == nil {
+		t.Error("expected error for empty object key")
+	}
+	// Map keys are values, not object keys (§5.11.1): the empty string is
+	// an ordinary String key.
+	var m map[string]int
+	mustUnmarshal(t, mustMarshal(t, map[string]int{"": 1}), &m)
+	if len(m) != 1 || m[""] != 1 {
+		t.Errorf("empty map key: got %v", m)
 	}
 }
 
@@ -540,4 +747,66 @@ func mathFloat64bits(f float64) uint64 {
 	// b = [0x08, b0..b7] — skip type byte.
 	return uint64(b[1]) | uint64(b[2])<<8 | uint64(b[3])<<16 | uint64(b[4])<<24 |
 		uint64(b[5])<<32 | uint64(b[6])<<40 | uint64(b[7])<<48 | uint64(b[8])<<56
+}
+
+// ── Marshaler output validation ──────────────────────────────────────────────
+
+// rawMarshaler returns its bytes unchanged from MarshalSnowed.
+type rawMarshaler struct{ b []byte }
+
+func (m rawMarshaler) MarshalSnowed() ([]byte, error) { return m.b, nil }
+
+func nestedArrayBytes(depth int) []byte {
+	b := bytes.Repeat([]byte{0x40}, depth)
+	b = append(b, 0x00)
+	return append(b, bytes.Repeat([]byte{0xFF}, depth)...)
+}
+
+func TestMarshalerOutputWrittenAsReturned(t *testing.T) {
+	inner := []byte{0x80, 0x01, 'x', 0x12, 3, 0, 0, 0, 0, 0, 0, 0, '1', '.', '5', 0x00}
+	got := mustMarshal(t, []rawMarshaler{{inner}})
+	want := append(append([]byte{0x40}, inner...), 0xFF)
+	if !bytes.Equal(got, want) {
+		t.Errorf("got %X, want %X", got, want)
+	}
+}
+
+func TestMarshalerOutputDepthChecked(t *testing.T) {
+	// The outer slice is depth 1, so the Marshaler may add 2 more with max 3.
+	enc := snowed.NewEncoder(&bytes.Buffer{})
+	enc.SetMaxDepth(3)
+	if err := enc.Encode([]rawMarshaler{{nestedArrayBytes(2)}}); err != nil {
+		t.Errorf("3 deep with max 3: %v", err)
+	}
+	if err := enc.Encode([]rawMarshaler{{nestedArrayBytes(3)}}); err == nil {
+		t.Error("expected error for 4 deep with max 3")
+	}
+	if _, err := snowed.Marshal([]rawMarshaler{{nestedArrayBytes(64)}}); err == nil {
+		t.Error("expected error for 65 deep with the default max")
+	}
+	if _, err := snowed.Marshal(&rawMarshaler{nestedArrayBytes(64)}); err != nil {
+		t.Errorf("64 deep at the root: %v", err)
+	}
+}
+
+func TestMarshalerInvalidOutputErrors(t *testing.T) {
+	cases := map[string][]byte{
+		"empty":             {},
+		"truncated":         {0x04, 1, 2},
+		"trailing bytes":    {0x00, 0x00},
+		"two values":        {0x03, 0x02},
+		"bare sentinel":     {0xFF},
+		"invalid UTF-8":     {0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0xC3},
+		"invalid decimal":   {0x12, 3, 0, 0, 0, 0, 0, 0, 0, 'a', 'b', 'c'},
+		"non-canonical dec": {0x12, 4, 0, 0, 0, 0, 0, 0, 0, '1', '.', '5', '0'},
+		"non-NFC key":       objectBytes(keyNFD),
+		"NFC collision":     objectBytes(keyNFC, keyNFD),
+		"duplicate key":     objectBytes("a", "a"),
+		"unterminated":      {0x40, 0x00},
+	}
+	for name, b := range cases {
+		if _, err := snowed.Marshal([]rawMarshaler{{b}}); err == nil {
+			t.Errorf("%s: expected error for %X", name, b)
+		}
+	}
 }

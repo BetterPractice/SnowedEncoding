@@ -6,9 +6,20 @@ namespace Snowed.Internal;
 /// <summary>Writes Snowed values to a Stream.</summary>
 internal sealed class SnowedWriter
 {
-    private readonly Stream _stream;
+    private static readonly UTF8Encoding StrictUtf8 =
+        new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
-    internal SnowedWriter(Stream stream) { _stream = stream; }
+    private readonly Stream _stream;
+    private readonly int _maxDepth;
+    private int _depth;
+
+    /// <param name="stream">Destination stream.</param>
+    /// <param name="maxDepth">
+    /// Maximum nesting depth of Arrays and Objects (§7.2). The root container is depth 1;
+    /// scalars don't count. Matches <see cref="SnowedReader"/> so the writer never produces
+    /// a document the reader rejects.
+    /// </param>
+    internal SnowedWriter(Stream stream, int maxDepth) { _stream = stream; _maxDepth = maxDepth; }
 
     // ── Top-level dispatch ────────────────────────────────────────────────
 
@@ -28,6 +39,7 @@ internal sealed class SnowedWriter
             case SnowedUuid u:        WriteUuid(u);                         break;
             case SnowedArray arr:     WriteArray(arr);                      break;
             case SnowedObject obj:    WriteObject(obj);                     break;
+            case SnowedKeyValueArray kva: WriteKeyValueArray(kva);          break;
             default: throw new SnowedException($"Unhandled SnowedValue type: {value.GetType().Name}");
         }
     }
@@ -71,15 +83,19 @@ internal sealed class SnowedWriter
 
     internal void WriteString(string v)
     {
-        byte[] utf8 = Encoding.UTF8.GetBytes(v);
+        byte[] utf8;
+        // Encoding.UTF8 would silently write U+FFFD for a lone surrogate (§5.8: valid UTF-8 only).
+        try { utf8 = StrictUtf8.GetBytes(v); }
+        catch (EncoderFallbackException ex) { throw new SnowedException("String value is not valid Unicode (unpaired surrogate)", ex); }
         _stream.WriteByte(0x11);
         WriteLE64((ulong)utf8.Length);
         _stream.Write(utf8);
     }
 
-    internal void WriteDecimal(decimal v)
+    /// <param name="canonical">A canonical decimal string; <see cref="SnowedDecimal"/> only holds those.</param>
+    internal void WriteDecimal(string canonical)
     {
-        byte[] utf8 = Encoding.UTF8.GetBytes(SnowedDecimal.CanonicalDecimalString(v));
+        byte[] utf8 = Encoding.UTF8.GetBytes(canonical);
         _stream.WriteByte(0x12);
         WriteLE64((ulong)utf8.Length);
         _stream.Write(utf8);
@@ -95,29 +111,78 @@ internal sealed class SnowedWriter
 
     internal void WriteArray(SnowedArray arr)
     {
+        EnterDepth();
         _stream.WriteByte(0x40);
         foreach (var item in arr.Items)
             Write(item);
         _stream.WriteByte(0xFF);                            // Sentinel
+        ExitDepth();
     }
 
     internal void WriteObject(SnowedObject obj)
     {
+        EnterDepth();
         _stream.WriteByte(0x80);
+        // SnowedObject stores its keys in NFC and rejects collisions on insert (§6.1).
+        var entries = new List<KeyValuePair<string, SnowedValue>>(obj.Pairs);
         // Sort keys for deterministic output
-        foreach (var kv in obj.Pairs.OrderBy(p => p.Key, StringComparer.Ordinal))
+        entries.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+        foreach (var kv in entries)
         {
             WriteObjectKey(kv.Key);
             Write(kv.Value);
         }
         _stream.WriteByte(0x00);                            // zero-length key terminator
+        ExitDepth();
     }
+
+    /// <summary>
+    /// A Key-Value Array (§5.11.1): each pair as an Object with key <c>k</c> then <c>v</c>, in the
+    /// order given. Keys are written as ordinary values, so no NFC or key length limit applies.
+    /// </summary>
+    /// <exception cref="SnowedException">Two pairs have equal keys (by Snowed type and value).</exception>
+    internal void WriteKeyValueArray(SnowedKeyValueArray kva)
+    {
+        EnterDepth();
+        var seen = new HashSet<SnowedValue>(SnowedValueEqualityComparer.Instance);
+        _stream.WriteByte(0x41);
+        foreach (var pair in kva.Pairs)
+        {
+            if (!seen.Add(pair.Key))
+                throw new SnowedException($"Duplicate Key-Value Array key {pair.Key} (§5.11.1)");
+            EnterDepth();
+            _stream.WriteByte(0x80);
+            _stream.WriteByte(0x01);
+            _stream.WriteByte((byte)'k');
+            Write(pair.Key);
+            _stream.WriteByte(0x01);
+            _stream.WriteByte((byte)'v');
+            Write(pair.Value);
+            _stream.WriteByte(0x00);
+            ExitDepth();
+        }
+        _stream.WriteByte(0xFF);                            // Sentinel
+        ExitDepth();
+    }
+
+    // ── Depth tracking ────────────────────────────────────────────────────
+
+    private void EnterDepth()
+    {
+        if (++_depth > _maxDepth)
+            throw new SnowedException($"Maximum nesting depth {_maxDepth} exceeded");
+    }
+
+    private void ExitDepth() => _depth--;
 
     // ── Helpers ───────────────────────────────────────────────────────────
 
+    /// <param name="key">An object key already in NFC; the byte limits apply to this form (§6.1).</param>
     private void WriteObjectKey(string key)
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(key);
+        if (utf8.Length == 0)                               // 0x00 would terminate the object (§6)
+            throw new SnowedException("Object key must not be empty");
         if (utf8.Length > 255)
             throw new SnowedException($"Object key '{key}' exceeds 255 UTF-8 bytes ({utf8.Length})");
         _stream.WriteByte((byte)utf8.Length);

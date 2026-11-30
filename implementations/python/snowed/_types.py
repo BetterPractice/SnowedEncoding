@@ -249,6 +249,29 @@ class _SVObject(SnowedValue):
         return f"SnowedValue.Object({self.entries!r})"
 
 
+class _SVKeyValueArray(SnowedValue):
+    """Snowed Key-Value Array (0x41) — a map as an ordered list of
+    ``(key, value)`` pairs, where keys are any :class:`SnowedValue`."""
+
+    def __init__(
+        self,
+        pairs: list[tuple[SnowedValue, SnowedValue]]
+        | tuple[tuple[SnowedValue, SnowedValue], ...],
+    ) -> None:
+        self.pairs: tuple[tuple[SnowedValue, SnowedValue], ...] = tuple(
+            (k, v) for k, v in pairs
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _SVKeyValueArray) and self.pairs == other.pairs
+
+    def __hash__(self) -> int:
+        return hash(self.pairs)
+
+    def __repr__(self) -> str:
+        return f"SnowedValue.KeyValueArray({list(self.pairs)!r})"
+
+
 # Attach subclasses as class attributes for the public ``SnowedValue.X`` namespace
 SnowedValue.Null     = _SVNull      # type: ignore[attr-defined]
 SnowedValue.Bool     = _SVBool      # type: ignore[attr-defined]
@@ -262,6 +285,25 @@ SnowedValue.Decimal  = _SVDecimal   # type: ignore[attr-defined]
 SnowedValue.Uuid     = _SVUuid      # type: ignore[attr-defined]
 SnowedValue.Array    = _SVArray     # type: ignore[attr-defined]
 SnowedValue.Object   = _SVObject    # type: ignore[attr-defined]
+SnowedValue.KeyValueArray = _SVKeyValueArray  # type: ignore[attr-defined]
+
+
+# ── Map ───────────────────────────────────────────────────────────────────────
+
+class Map(dict):  # type: ignore[type-arg]
+    """A ``dict`` that always encodes as a Snowed Key-Value Array (0x41).
+
+    A plain ``dict`` whose keys are all exactly ``str`` encodes as an Object
+    (a record); any other ``dict`` encodes as a Key-Value Array. Wrap a
+    string-keyed dict in ``Map`` to write it as a map instead.
+    :func:`snowed.loads` returns a ``Map`` for every Key-Value Array, so
+    decoding and re-encoding keeps the form.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return f"snowed.Map({dict.__repr__(self)})"
 
 
 # ── Exceptions ────────────────────────────────────────────────────────────────
