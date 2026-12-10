@@ -2,7 +2,7 @@
 
 ## What is Snowed?
 
-Snowed is a custom binary serialization format. Self-describing (no external schema), logically similar to JSON, optimized for nested structures with binary blob payloads and a native DateTime type. Wire format is little-endian throughout; Binary-family lengths are ULEB128.
+Snowed is a custom binary serialization format. Self-describing (no external schema), logically similar to JSON, optimized for nested structures with binary blob payloads and a native DateTime type. Wire format is little-endian throughout; the current Binary family (0x90–0xAF) uses ULEB128 lengths. Decoders read 0.3 data unchanged, and encoders can target 0.3.
 
 ## Approach
 
@@ -15,7 +15,7 @@ When adding new features or types, prefer writing spec/documentation first, then
 
 ## Type System
 
-Base types define the parsing layout. Unknown type bytes round down to the nearest **base type** — not the nearest known type. Example: 0x0A → Float64 (0x08), not DateTime (0x09).
+Base types define the parsing layout. Unknown type bytes below 0xB0 round down to the nearest **base type** — not the nearest known type. Example: 0x0A → Float64 (0x08), not DateTime (0x09). Bytes 0xB0–0xFD never round down (§4.5).
 
 | Byte | Type | Notes |
 |------|------|-------|
@@ -26,14 +26,23 @@ Base types define the parsing layout. Unknown type bytes round down to the neare
 | 0x05 | UInt64 | Int64 subtype — older parsers read large values as negative signed (acceptable) |
 | 0x08 | Float64 | Base type |
 | 0x09 | DateTime | Float64 subtype — ms since Unix epoch UTC |
-| 0x10 | Binary | Base type — ULEB128 (`varuint`) length prefix; minimal form only, non-minimal/overflow/truncated is a decode error (§3.3) |
-| 0x11 | String | Binary subtype — UTF-8 |
-| 0x12 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0"; finite only (NaN/Infinity are encode errors); decoding into a limited native type (Swift `Decimal`, C# `decimal`) fails rather than rounds |
-| 0x13 | UUID | Binary subtype — length byte 0x10 + 16 bytes, RFC 4122 byte order (big-endian throughout) |
+| 0x10–0x13 | Binary / String / Decimal / UUID, fixed length (legacy) | The 0.3 layout: 8-byte LE length. Decodes identically to its 0x90-series twin (§5.7.1). Encoders write it only when targeting 0.3. Deprecated; 0x14–0x3F round down to 0x10 and get no new assignments |
 | 0x40 | Array | Base type — terminated by Sentinel (0xFF) |
 | 0x41 | Key-Value Array | Array subtype — maps: elements are `{k, v}` pair Objects; keys keep their type; duplicate keys are a decode error. Every map/dictionary is written as this (Python: only non-`str`-keyed dicts and `snowed.Map`) |
-| 0x80 | Object | Base type — records (structs/classes); terminated by zero-length key or Sentinel in value position. Map decoders also read Objects; record decoders also read String-keyed Key-Value Arrays |
-| 0xFF | Sentinel | Only appears in value position; 0xFF in key-length position = valid 255-byte key |
+| 0x80 | Object | Base type (range 0x80–0x8F) — records (structs/classes); terminated by zero-length key or Sentinel in value position. Map decoders also read Objects; record decoders also read String-keyed Key-Value Arrays |
+| 0x90 | Binary | Base type (range 0x90–0xAF) — ULEB128 (`varuint`) length prefix; minimal form only, non-minimal/overflow/truncated is a decode error (§3.3) |
+| 0x91 | String | Binary subtype — UTF-8 |
+| 0x92 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0"; finite only (NaN/Infinity are encode errors); decoding into a limited native type (Swift `Decimal`, C# `decimal`) fails rather than rounds |
+| 0x93 | UUID | Binary subtype — length byte 0x10 + 16 bytes, RFC 4122 byte order (big-endian throughout) |
+| 0x94 | Vector | Binary subtype — `[0x94][byte_length varuint][element_type][element_count varuint][packed elements]`; fixed-width scalar elements only (0x04–0x0F, or 0xE0–0xEF); sub-byte elements bit-packed LSB first; strict: byte_length must match the count exactly, padding bits zero; no fixed-length form (encode error for target 0.3). **Draft**: element types and language mappings TBD before 0.4 (§5.14) |
+| 0xB0–0xDF, 0xF0–0xFD | Reserved | Decode error wherever a value is expected; encoders never write them (§4.5) |
+| 0xE0–0xEF | Vector element types | Valid only as a Vector's `element_type`; decode error as a value; none defined yet (§4.5) |
+| 0xFE | Document Header | `0xFE [revision varuint]`, metadata not a value. Encoders write one at the root by default (revision 1 = 0.4); omitted when suppressed or targeting 0.3. Valid only immediately before the root value; 0xFE anywhere else a value is expected is a decode error. Any revision accepted — best effort, no override (§7.3) |
+| 0xFF | Sentinel | Only appears in value position; 0xFF in key-length position = valid 255-byte key (likewise any 0x90–0xFE there is just a key length) |
+
+## Encoding Targets
+
+Encoders take a target version (§7.4): **0.4** (default) writes the 0x90 series, Vector and a Document Header (unless suppressed); **0.3** writes the 0x10 series, no header, and a Vector is an encode error. An unknown or unsupported target is an error, never a silent fallback.
 
 ## Object Key Encoding
 
