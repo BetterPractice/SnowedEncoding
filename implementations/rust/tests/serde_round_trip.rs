@@ -1729,7 +1729,7 @@ mod format_0_4 {
         assert!(from_bytes::<()>(&hex("FE 01 00 00")).is_err()); // trailing bytes
     }
 
-    // ── Reserved and Vector element type bytes (§4.5) ────────────────────────
+    // ── Reserved type bytes (§4.5) ───────────────────────────────────────────
 
     #[test]
     fn reserved_bytes_are_rejected() {

@@ -3,7 +3,7 @@ Type indicator byte classification (spec §4.2–§4.5, §7.3).
 
 Every byte a decoder reads where a value is expected goes through
 :func:`base_type`. Bytes below 0xB0 round down to their base type (§4.4);
-reserved bytes, Vector element types (0xE0–0xEF) and the Document Header
+reserved bytes (0xB0–0xFD) and the Document Header
 marker (0xFE) are decode errors there, never rounded down (§4.5).
 """
 from __future__ import annotations
@@ -50,8 +50,7 @@ def base_type(b: int) -> int:
     0x80 (Object), 0x90 (varuint Binary) or 0xFF (Sentinel).
 
     Raises :exc:`SnowedDecodeError` for bytes that belong to no base type:
-    reserved (0xB0–0xDF, 0xF0–0xFD), Vector element types (0xE0–0xEF) and
-    the Document Header (0xFE), which is only valid before the root value
+    reserved (0xB0–0xFD) and the Document Header (0xFE), which is only valid before the root value
     and is consumed by the root decoder, never here.
     """
     if b <= 0x01:
@@ -73,10 +72,6 @@ def base_type(b: int) -> int:
     if b == HEADER:
         raise SnowedDecodeError(
             "Document Header (0xFE) is only allowed once, before the root value"
-        )
-    if 0xE0 <= b <= 0xEF:
-        raise SnowedDecodeError(
-            f"Type byte 0x{b:02x} is a Vector element type, not valid as a value"
         )
     raise SnowedDecodeError(f"Reserved type byte 0x{b:02x}")
 

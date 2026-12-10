@@ -5,7 +5,7 @@ using Xunit;
 namespace Snowed.Tests;
 
 /// <summary>
-/// The two Binary-family forms (spec §5.7, §5.7.1), reserved and vector-only bytes (§4.5), the
+/// The two Binary-family forms (spec §5.7, §5.7.1), reserved bytes (§4.5), the
 /// Document Header (§7.3) and encoding targets (§7.4).
 /// </summary>
 public class FormatRevisionTests
@@ -92,9 +92,9 @@ public class FormatRevisionTests
     }
 
     [Fact]
-    public void Vector_IsDraft_DecodesAsBinary()
+    public void Vector_IsDeferred_DecodesAsBinary()
     {
-        // 0x94 (Vector) isn't implemented yet: it rounds down to Binary like any unknown subtype.
+        // 0x94 is set aside for Vector (0.5); in 0.4 it rounds down to Binary like any unknown subtype.
         var bin = Assert.IsType<SnowedBinary>(SnowedSerializer.DeserializeValue([0x94, 0x02, 0x08, 0x00]));
         Assert.Equal(new byte[] { 0x08, 0x00 }, bin.Value.ToArray());
     }
@@ -227,7 +227,7 @@ public class FormatRevisionTests
         Assert.Equal(SnowedEncodingTarget.Version0_4, options.EncodingTarget);   // unchanged, no fallback
     }
 
-    // ── Reserved and vector-only bytes (§4.5) ─────────────────────────────
+    // ── Reserved bytes (§4.5) ─────────────────────────────────────────────
 
     public static TheoryData<byte> NeverValues()
     {
@@ -238,7 +238,7 @@ public class FormatRevisionTests
     }
 
     [Theory, MemberData(nameof(NeverValues))]
-    public void ReservedAndVectorOnly_RejectedAtRoot(byte b)
+    public void Reserved_RejectedAtRoot(byte b)
     {
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue([b]));
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue([b, 0x00]));
@@ -246,7 +246,7 @@ public class FormatRevisionTests
     }
 
     [Theory, MemberData(nameof(NeverValues))]
-    public void ReservedAndVectorOnly_RejectedNested(byte b)
+    public void Reserved_RejectedNested(byte b)
     {
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue([0x40, b, 0xFF]));                  // Array element
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue([0x80, 0x01, 0x61, b, 0x00]));     // Object value
@@ -260,7 +260,7 @@ public class FormatRevisionTests
     public class OnlyName { public string Name { get; set; } = ""; }
 
     [Theory, MemberData(nameof(NeverValues))]
-    public void ReservedAndVectorOnly_RejectedInSkippedUnknownField(byte b)
+    public void Reserved_RejectedInSkippedUnknownField(byte b)
     {
         // "Extra" has no property and UnknownFieldHandling is Ignore, but the value can't be
         // skipped: its layout is unknown.

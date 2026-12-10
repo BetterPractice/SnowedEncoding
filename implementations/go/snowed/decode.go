@@ -161,7 +161,7 @@ func decodeValue(r *reader) (Value, error) {
 
 // decodeValueWithTypeByte decodes a value whose type byte tb has been read.
 // The type byte ranges are those of §4.3: unknown bytes below 0xB0 round
-// down to their base type (§4.4); reserved bytes, Vector element types, the
+// down to their base type (§4.4); reserved bytes, the
 // Document Header and the Sentinel are errors (§4.5).
 func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 	switch {
@@ -248,7 +248,7 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 				return Value{}, &unmarshalError{fmt.Sprintf("type byte 0x%02X can't be written for target 0.3; use the fixed-length form 0x%02X", tb, tb-0x80)}
 			}
 			if tb-baseBinary == subVector {
-				return Value{}, &unmarshalError{"Vector (0x94) is not supported by this encoder"}
+				return Value{}, &unmarshalError{"type byte 0x94 is set aside for Vector (planned for 0.5) and must not be written"}
 			}
 		}
 		n, err := r.readVaruint()
@@ -262,13 +262,13 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 		return decodeBinaryFamily(r, tb-baseBinary, payload)
 	}
 
-	// Reserved, Vector element type, Document Header or Sentinel (§4.5).
+	// Reserved, Document Header or Sentinel (§4.5).
 	return Value{}, &unmarshalError{invalidTypeByte(tb)}
 }
 
 // decodeBinaryFamily turns a Binary-family payload into a value. sub is the
 // type byte's offset from its base (0x10 or 0x90): both forms decode
-// identically (§5.7.1). Unknown subtypes, Vector included, are Binary.
+// identically (§5.7.1). Unknown subtypes, 0x94 included, are Binary.
 func decodeBinaryFamily(r *reader, sub byte, payload []byte) (Value, error) {
 	switch sub {
 	case subString:

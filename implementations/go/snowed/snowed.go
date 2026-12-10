@@ -50,9 +50,8 @@
 //
 // Unknown type bytes below 0xB0 round down to their base type (§4.4): for
 // example 0x14 is read as fixed-length Binary, 0x95 as Binary, 0x81 as
-// Object. Vector (0x94) is a draft and isn't implemented; it is read as
-// Binary. The reserved bytes 0xB0–0xDF and 0xF0–0xFD and the Vector element
-// types 0xE0–0xEF are an error wherever a value is expected (§4.5), including
+// Object. 0x94 is set aside for Vector (planned for 0.5); in 0.4 it is read
+// as Binary. The reserved bytes 0xB0–0xFD are an error wherever a value is expected (§4.5), including
 // in a struct field the decoder would otherwise skip. In an Object's key
 // length position every byte is a length, so keys of 144–255 bytes are fine.
 //

@@ -223,11 +223,11 @@ class DocumentFormTest {
         )) assertFailsWith<SnowedDecodeException>(bad) { tree(bad) }
     }
 
-    // ── Reserved and Vector-only bytes ────────────────────────────────────────
+    // ── Reserved bytes ────────────────────────────────────────────────────────
 
     private val invalidValueBytes = (0xB0..0xFD).toList()
 
-    @Test fun reservedAndVectorElementBytesAreErrorsEverywhere() {
+    @Test fun reservedBytesAreErrorsEverywhere() {
         for (b in invalidValueBytes) {
             val t = b.toString(16).uppercase()
             for (bad in listOf(

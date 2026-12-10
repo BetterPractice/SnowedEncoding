@@ -39,8 +39,7 @@ pub(crate) enum Layout {
     Sentinel,
     /// 0xFE: valid only before the root value (§7.3).
     Header,
-    /// 0xB0–0xDF and 0xF0–0xFD (reserved) and 0xE0–0xEF (Vector element
-    /// types): never valid where a value is expected (§4.5).
+    /// 0xB0–0xFD (reserved): never valid where a value is expected (§4.5).
     Reserved,
 }
 
@@ -53,7 +52,7 @@ pub(crate) const fn layout(b: u8) -> Layout {
         0x10..=0x3F => Layout::Binary { subtype: b, varuint: false },
         0x40..=0x7F => Layout::Array,
         0x80..=0x8F => Layout::Object,
-        // 0x94 (Vector, §5.14) is still a draft and isn't implemented: it
+        // 0x94 is set aside for Vector (§5.14, planned for 0.5): in 0.4 it
         // rounds down to Binary like any other unknown subtype.
         0x90..=0xAF => Layout::Binary { subtype: b - 0x80, varuint: true },
         0xB0..=0xFD => Layout::Reserved,

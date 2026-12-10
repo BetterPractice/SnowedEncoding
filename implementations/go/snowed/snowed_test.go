@@ -756,7 +756,7 @@ func TestForwardCompatUnknownFloatSubtype(t *testing.T) {
 
 func TestForwardCompatUnknownBinarySubtype(t *testing.T) {
 	// 0x14–0x3F → fixed-length Binary; 0x94–0xAF → varuint Binary. 0x94 is
-	// the draft Vector, not implemented, so it is Binary too.
+	// set aside for Vector (0.5), so in 0.4 it is Binary too.
 	for _, tb := range []byte{0x14, 0x3F, 0x94, 0x95, 0xAF} {
 		var v snowed.Value
 		mustUnmarshal(t, binaryFamily(tb, []byte("test")), &v)

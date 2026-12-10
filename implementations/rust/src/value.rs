@@ -7,7 +7,7 @@ use alloc::{
 /// A type-erased value in the Snowed binary format.
 ///
 /// Covers every type defined in the Snowed spec v0.4.0-draft except the
-/// draft Vector (0x94), which decodes as [`SnowedValue::Binary`] for now.
+/// Vector (0x94, planned for 0.5), which decodes as [`SnowedValue::Binary`] for now.
 /// Unknown type bytes are decoded to the nearest base type as required by
 /// §4.4. The Binary-family variants are the same value whichever form
 /// (fixed-length 0x10–0x13 or `varuint` 0x90–0x93) they were read from;

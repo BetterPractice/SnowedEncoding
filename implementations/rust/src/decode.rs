@@ -33,8 +33,8 @@ pub enum DecodeError {
     /// revision) was longer than 10 bytes, or its 10th byte was above 0x01,
     /// so it exceeds 2⁶⁴ − 1 (§3.3).
     VarUintOverflow,
-    /// A reserved type byte (0xB0–0xDF, 0xF0–0xFD) or a Vector element type
-    /// (0xE0–0xEF) appeared where a value was expected (§4.5). Unlike an
+    /// A reserved type byte (0xB0–0xFD) appeared where a value was expected
+    /// (§4.5). Unlike an
     /// unknown subtype, these never round down; holds the byte.
     ReservedType(u8),
     /// A Document Header (0xFE) appeared anywhere other than before the root
@@ -88,8 +88,8 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// The value may be preceded by a Document Header (§7.3), whatever revision
 /// it names; use [`decode_document`] to learn the revision. Binary, String,
 /// Decimal and UUID are read in either form, fixed-length (0x10–0x13) or
-/// `varuint` (0x90–0x93), in any mix (§5.7.1). Reserved and Vector element
-/// type bytes are rejected with [`DecodeError::ReservedType`], and a header
+/// `varuint` (0x90–0x93), in any mix (§5.7.1). Reserved type bytes are
+/// rejected with [`DecodeError::ReservedType`], and a header
 /// anywhere but before the root with [`DecodeError::UnexpectedHeader`].
 ///
 /// Returns the decoded [`SnowedValue`]. Object keys are normalized to NFC
@@ -297,7 +297,7 @@ impl<'a> Reader<'a> {
                 Ok(SnowedValue::Decimal(s.to_string()))
             }
             // 0x10 Binary, and unknown subtypes rounded down to it (§4.4),
-            // including Vector (0x94), which isn't implemented yet.
+            // including 0x94, set aside for Vector (planned for 0.5).
             _ => Ok(SnowedValue::Binary(bytes.to_vec())),
         }
     }

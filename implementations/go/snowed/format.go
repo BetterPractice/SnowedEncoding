@@ -59,8 +59,8 @@ const (
 	subString  = 0x01
 	subDecimal = 0x02
 	subUUID    = 0x03
-	// subVector is 0x94, Vector (§5.14). It is a draft and isn't
-	// implemented: a decoder reads it as Binary, like any unknown subtype.
+	// subVector is 0x94, set aside for Vector (§5.14, planned for 0.5). In
+	// 0.4 a decoder reads it as Binary, like any unknown subtype.
 	subVector = 0x04
 )
 
@@ -72,15 +72,13 @@ const (
 )
 
 // invalidTypeByte describes why tb can't start a value, or returns "" if it
-// can. It covers the reserved bytes, the Vector element types (§4.5), the
+// can. It covers the reserved bytes (§4.5), the
 // Document Header outside the root (§7.3) and the Sentinel. None of these is
 // ever rounded down to a base type.
 func invalidTypeByte(tb byte) string {
 	switch {
-	case tb >= 0xB0 && tb <= 0xDF, tb >= 0xF0 && tb <= 0xFD:
+	case tb >= 0xB0 && tb <= 0xFD:
 		return fmt.Sprintf("reserved type byte 0x%02X", tb)
-	case tb >= 0xE0 && tb <= 0xEF:
-		return fmt.Sprintf("type byte 0x%02X is a Vector element type, valid only inside a Vector", tb)
 	case tb == headerByte:
 		return "Document Header (0xFE) is allowed only before the root value"
 	case tb == 0xFF:

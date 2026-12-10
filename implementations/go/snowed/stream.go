@@ -176,6 +176,6 @@ func (f *frameReader) value(tb byte) error {
 		}
 		return f.copyN(n)
 	}
-	// Reserved, Vector element type, Document Header or Sentinel.
+	// Reserved, Document Header or Sentinel.
 	return errStopFrame
 }

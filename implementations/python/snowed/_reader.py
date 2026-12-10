@@ -82,7 +82,7 @@ class _ReaderBase:
     @staticmethod
     def base_type(b: int) -> int:
         """Round a type byte down to its base type (§4.4); raises for
-        reserved, Vector element type and Document Header bytes (§4.5).
+        reserved and Document Header bytes (§4.5).
         See :func:`snowed._typebyte.base_type`."""
         return _typebyte.base_type(b)
 

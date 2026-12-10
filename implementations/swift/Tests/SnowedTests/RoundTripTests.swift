@@ -479,7 +479,7 @@ struct RoundTripTests {
     }
 
     @Test func unknownBinarySubtypeParsedAsBinary() throws {
-        // 0x95 and 0x94 (Vector, still a draft) are unknown varuint Binary subtypes: round down to Binary.
+        // 0x95 and 0x94 (set aside for Vector, 0.5) are unknown varuint Binary subtypes: round down to Binary.
         #expect(try decoder.decode(from: Data([0x95, 0x02, 0xAB, 0xCD])) == .binary(Data([0xAB, 0xCD])))
         #expect(try decoder.decode(from: Data([0x94, 0x02, 0xAB, 0xCD])) == .binary(Data([0xAB, 0xCD])))
         // 0x14 is an unknown fixed-length Binary subtype: rounds down to Binary (0x10).

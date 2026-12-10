@@ -306,8 +306,8 @@ func encodeReflect(w *encodeState, v reflect.Value) error {
 // must not use the varuint Binary family (0x90–0xAF), which 0.3 readers
 // misread. For target 0.4 the fixed-length form (0x10–0x13) is accepted,
 // since every 0.4 reader decodes it: it lets one Marshaler serve both
-// targets. Vector (0x94) is rejected, since this package doesn't implement
-// it. Output is written as returned, never rewritten.
+// targets. 0x94 is rejected: it's set aside for Vector (planned for 0.5)
+// and must not be written. Output is written as returned, never rewritten.
 func checkMarshalerOutput(w *encodeState, b []byte) error {
 	r := &reader{data: b, maxDepth: w.maxDepth - w.depth, strict: true, target: w.target}
 	if _, err := decodeValue(r); err != nil {

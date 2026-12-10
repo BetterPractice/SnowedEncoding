@@ -167,7 +167,7 @@ class ForwardCompatTest {
         assertEquals(SnowedValue.Binary(payload), decode(*bytes))
     }
     @Test fun unknownBinarySubtypes0x94And0xAF() {
-        // 0x94 (Vector, still a draft) and 0x95–0xAF round down to varuint Binary.
+        // 0x94 (set aside for Vector, 0.5) and 0x95–0xAF round down to varuint Binary.
         val payload = byteArrayOf(0x74, 0x65, 0x73, 0x74) // "test"
         for (type in listOf(0x94, 0x95, 0xAF)) {
             val bytes = intArrayOf(type, 4) + payload.map { it.toInt() and 0xFF }.toIntArray()

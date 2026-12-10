@@ -52,7 +52,7 @@ impl de::Error for DeError {
 /// The value may be preceded by a Document Header (§7.3), whatever revision
 /// it names. Strings, bytes, decimals and UUIDs are read in either
 /// Binary-family form, fixed-length (0x10–0x13) or `varuint` (0x90–0x93).
-/// Reserved and Vector element type bytes are an error wherever a value is
+/// Reserved type bytes are an error wherever a value is
 /// expected, including in an unknown field being skipped (§4.5).
 pub fn from_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, DeError> {
     let mut de = Deserializer::new(input);
@@ -261,7 +261,7 @@ impl<'de> Deserializer<'de> {
 
     /// The base type of a type byte (forward-compat rule, §4.4): 0x00,
     /// 0x04, 0x08, 0x10 (both Binary-family forms), 0x40, 0x80 or 0xFF.
-    /// Booleans are 0x04 here. Reserved bytes, Vector element types and the
+    /// Booleans are 0x04 here. Reserved bytes and the
     /// Document Header have no base type and are returned unchanged, so they
     /// match none of these and every caller rejects them.
     fn base_type(b: u8) -> u8 {

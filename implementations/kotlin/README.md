@@ -94,11 +94,10 @@ revision a document names, call `SnowedFormat.documentRevision(bytes)`: `1` for
 0.4, `null` when there's no header. It reads only the header.
 
 Bytes that belong to no type are errors wherever a value is expected (§4.5):
-the reserved ranges 0xB0–0xDF and 0xF0–0xFD, and the Vector element types
-0xE0–0xEF. They're never rounded down. In an Object's key-length position, any
-byte from 0x01 to 0xFF is still a key length. Vector (0x94) is a draft in the
-spec and isn't implemented yet: like any unknown subtype in 0x94–0xAF, it
-decodes as Binary.
+the reserved range 0xB0–0xFD. They're never rounded down. In an Object's
+key-length position, any byte from 0x01 to 0xFF is still a key length. 0x94 is
+set aside for Vector, planned for 0.5; in 0.4, like any unknown subtype in
+0x94–0xAF, it decodes as Binary.
 
 ### JVM streaming (JVM target only)
 
@@ -470,8 +469,8 @@ so no byte swapping is needed. See
 
 ## SnowedValue
 
-`SnowedValue` is a sealed class covering every Snowed type except the draft
-Vector, which decodes as `Binary` for now. It is the untyped document model, analogous to `JsonElement` in `kotlinx.serialization`.
+`SnowedValue` is a sealed class covering every Snowed 0.4 type. 0x94, set aside
+for Vector (planned for 0.5), decodes as `Binary`. It is the untyped document model, analogous to `JsonElement` in `kotlinx.serialization`.
 
 ```kotlin
 sealed class SnowedValue {

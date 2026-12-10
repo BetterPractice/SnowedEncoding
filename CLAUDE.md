@@ -34,15 +34,14 @@ Base types define the parsing layout. Unknown type bytes below 0xB0 round down t
 | 0x91 | String | Binary subtype — UTF-8 |
 | 0x92 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0"; finite only (NaN/Infinity are encode errors); decoding into a limited native type (Swift `Decimal`, C# `decimal`) fails rather than rounds |
 | 0x93 | UUID | Binary subtype — length byte 0x10 + 16 bytes, RFC 4122 byte order (big-endian throughout) |
-| 0x94 | Vector | Binary subtype — `[0x94][byte_length varuint][element_type][element_count varuint][packed elements]`; fixed-width scalar elements only (0x04–0x0F, or 0xE0–0xEF); sub-byte elements bit-packed LSB first; strict: byte_length must match the count exactly, padding bits zero; no fixed-length form (encode error for target 0.3). **Draft**: element types and language mappings TBD before 0.4 (§5.14) |
-| 0xB0–0xDF, 0xF0–0xFD | Reserved | Decode error wherever a value is expected; encoders never write them (§4.5) |
-| 0xE0–0xEF | Vector element types | Valid only as a Vector's `element_type`; decode error as a value; none defined yet (§4.5) |
+| 0x94 | Vector | **Planned for 0.5** (layout, element types and language mappings undecided, §5.14). In 0.4 it's an unassigned Binary subtype: decoded as Binary, never written |
+| 0xB0–0xFD | Reserved | Decode error wherever a value is expected; encoders never write them (§4.5) |
 | 0xFE | Document Header | `0xFE [revision varuint]`, metadata not a value. Encoders write one at the root by default (revision 1 = 0.4); omitted when suppressed or targeting 0.3. Valid only immediately before the root value; 0xFE anywhere else a value is expected is a decode error. Any revision accepted — best effort, no override (§7.3) |
 | 0xFF | Sentinel | Only appears in value position; 0xFF in key-length position = valid 255-byte key (likewise any 0x90–0xFE there is just a key length) |
 
 ## Encoding Targets
 
-Encoders take a target version (§7.4): **0.4** (default) writes the 0x90 series, Vector and a Document Header (unless suppressed); **0.3** writes the 0x10 series, no header, and a Vector is an encode error. An unknown or unsupported target is an error, never a silent fallback.
+Encoders take a target version (§7.4): **0.4** (default) writes the 0x90 series and a Document Header (unless suppressed); **0.3** writes the 0x10 series and no header. An unknown or unsupported target is an error, never a silent fallback.
 
 ## Object Key Encoding
 

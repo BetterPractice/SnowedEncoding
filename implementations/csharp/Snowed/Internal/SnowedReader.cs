@@ -158,7 +158,7 @@ internal sealed class SnowedReader
             if (next == 0xFF) break;                                    // Sentinel
             if (TypeBytes.Classify(next) != TypeBytes.Kind.Object)
             {
-                RejectInvalidValueByte(next);                           // reserved, vector-only, header
+                RejectInvalidValueByte(next);                           // reserved or header
                 throw Corrupted($"Key-Value Array element must be a pair Object, found type byte 0x{next:X2} (§5.11.1)");
             }
             var (key, value) = ReadPair();
@@ -270,13 +270,13 @@ internal sealed class SnowedReader
             TypeBytes.StringSubtype  => ParseString(payload),
             TypeBytes.DecimalSubtype => ParseDecimal(payload),
             TypeBytes.UuidSubtype    => SnowedUuid.FromRfc4122Bytes(payload),
-            _                        => SnowedValue.Create(payload),  // Binary, unknown subtypes, Vector (draft)
+            _                        => SnowedValue.Create(payload),  // Binary and unknown subtypes (0x94 is set aside for Vector, 0.5)
         };
     }
 
     /// <summary>
-    /// Throws for a byte that is never a value: reserved (0xB0–0xDF, 0xF0–0xFD), a Vector element
-    /// type (0xE0–0xEF), or the Document Header outside the root (0xFE). These never round down (§4.5).
+    /// Throws for a byte that is never a value: reserved (0xB0–0xFD) or the Document Header outside
+    /// the root (0xFE). These never round down (§4.5).
     /// </summary>
     private static void RejectInvalidValueByte(byte typeByte)
     {
@@ -284,8 +284,6 @@ internal sealed class SnowedReader
         {
             case TypeBytes.Kind.DocumentHeader:
                 throw Corrupted("Document Header (0xFE) is only allowed once, before the root value (§7.3)");
-            case TypeBytes.Kind.VectorElement:
-                throw Corrupted($"Type byte 0x{typeByte:X2} is a Vector element type, not valid as a value (§4.5)");
             case TypeBytes.Kind.Reserved:
                 throw Corrupted($"Reserved type byte 0x{typeByte:X2} (§4.5)");
         }

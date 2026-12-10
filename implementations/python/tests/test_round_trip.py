@@ -810,7 +810,7 @@ class TestForwardCompat:
         assert abs(result - 2.71828) < 1e-10
 
     def test_unknown_binary_subtype(self):
-        # 0x94 is an unknown varuint Binary subtype (Vector, not implemented) → decoded as bytes
+        # 0x94 is an unknown varuint Binary subtype (set aside for Vector, 0.5) → decoded as bytes
         payload = b"hello"
         data = wire("94") + snowed_varuint(len(payload)) + payload
         assert self._decode_raw(data) == payload

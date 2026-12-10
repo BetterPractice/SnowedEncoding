@@ -243,7 +243,7 @@ type onlyA struct {
 	A int `snowed:"a"`
 }
 
-func TestReservedAndVectorElementBytesRejected(t *testing.T) {
+func TestReservedBytesRejected(t *testing.T) {
 	for _, tb := range []byte{0xB0, 0xC0, 0xDF, 0xE0, 0xE8, 0xEF, 0xF0, 0xFD} {
 		// A plausible payload after the byte, so the failure is the byte.
 		for ctx, data := range valueContexts([]byte{tb, 0x00}) {

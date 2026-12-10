@@ -115,7 +115,7 @@ internal class SnowedReader(
 
     /**
      * A Binary-family value, either form (§5.7.1): [subtype] 0 Binary, 1 String, 2 Decimal,
-     * 3 UUID; any other is an unknown subtype (0x94 Vector among them), read as Binary.
+     * 3 UUID; any other is an unknown subtype (0x94, set aside for Vector in 0.5, among them), read as Binary.
      */
     private fun readBlob(subtype: Int, length: ULong): SnowedValue = when (subtype) {
         1 -> SnowedValue.Str(decodeUtf8(readPayload(length), "String"))
@@ -231,8 +231,8 @@ internal class SnowedReader(
         /**
          * The type-byte classification (§4.3–§4.5). Rounds a byte below 0xB0 down to its base
          * type: 0x00, 0x04, 0x08, 0x10 (fixed-length Binary), 0x40, 0x80, 0x90 (varuint
-         * Binary); 0xFF is the Sentinel. Every other byte (reserved 0xB0–0xDF and 0xF0–0xFD,
-         * Vector element types 0xE0–0xEF, the Document Header 0xFE) gives [NO_BASE_TYPE]: it's
+         * Binary); 0xFF is the Sentinel. Every other byte (reserved 0xB0–0xFD, the Document
+         * Header 0xFE) gives [NO_BASE_TYPE]: it's
          * a decode error wherever a value is expected, never rounded down.
          */
         fun baseType(b: Int): Int = when {
@@ -251,7 +251,6 @@ internal class SnowedReader(
             val hex = "0x" + b.toString(16).uppercase().padStart(2, '0')
             return when {
                 b == DOCUMENT_HEADER -> "Document Header (0xFE) is only valid before the root value (§7.3)"
-                b in 0xE0..0xEF -> "Type byte $hex is a Vector element type, not valid as a value (§4.5)"
                 else -> "Reserved type byte $hex (§4.5)"
             }
         }

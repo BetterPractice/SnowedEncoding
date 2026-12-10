@@ -10,8 +10,8 @@ import kotlinx.serialization.encoding.Encoder
 /**
  * A type-erased value in the Snowed binary format.
  *
- * Covers every type defined in the Snowed spec v0.4.0-draft except Vector (0x94), which is
- * still a draft and decodes as [Binary] for now. Use [SnowedFormat] to encode and decode typed
+ * Covers every type defined in the Snowed spec v0.4.0-draft. 0x94, set aside for Vector (planned for
+ * 0.5), decodes as [Binary]. Use [SnowedFormat] to encode and decode typed
  * values; use this class when the document structure is not known at compile time.
  *
  * The Binary-family types each have two wire forms (§5.7.1): 0x90–0x93 with a varuint length

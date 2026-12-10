@@ -38,7 +38,7 @@ Byte sequences in this document are written as space-separated hexadecimal value
 
 ### 3.3 Variable-Length Integers (ULEB128)
 
-The length field of the varuint Binary family (0x90–0xAF, §5.7), the Vector element count (§5.14) and the Document Header revision (§7.3) are **unsigned LEB128** integers, written `varuint` in this document.
+The length field of the varuint Binary family (0x90–0xAF, §5.7) and the Document Header revision (§7.3) are **unsigned LEB128** integers, written `varuint` in this document.
 
 The value is split into 7-bit groups, least significant group first. Each group is written as one byte: the low 7 bits hold the group, and the high bit (`0x80`) is set on every byte except the last.
 
@@ -105,10 +105,8 @@ Every Snowed value begins with a single **type indicator byte** that identifies 
 | 145     | 0x91 | String        | Subtype of Binary  |
 | 146     | 0x92 | Decimal       | Subtype of Binary  |
 | 147     | 0x93 | UUID          | Subtype of Binary  |
-| 148     | 0x94 | Vector        | Subtype of Binary (§5.14) |
-| 176–223 | 0xB0–0xDF | *Reserved* | Decode error (§4.5) |
-| 224–239 | 0xE0–0xEF | *Vector element types* | Valid only as a Vector's element type; none defined yet (§4.5, §5.14) |
-| 240–253 | 0xF0–0xFD | *Reserved* | Decode error (§4.5) |
+| 148     | 0x94 | *Vector*      | Set aside for 0.5 (§5.14); read as Binary in 0.4 |
+| 176–253 | 0xB0–0xFD | *Reserved* | Decode error (§4.5) |
 | 254     | 0xFE | Document Header | Metadata before the root value only; decode error elsewhere (§7.3) |
 | 255     | 0xFF | Sentinel      | Base type          |
 
@@ -127,7 +125,7 @@ A **base type** defines a **parsing layout** — how many bytes to read and how 
 | Binary    | 0x90 | 0x90–0xAF     | 1-byte indicator + varuint length + N bytes |
 | Sentinel  | 0xFF | 0xFF          | 1 byte (type indicator only)               |
 
-The remaining bytes belong to no base type: 0xB0–0xDF and 0xF0–0xFD are reserved, 0xE0–0xEF are Vector element types (§4.5), and 0xFE is the Document Header (§7.3).
+The remaining bytes belong to no base type: 0xB0–0xFD are reserved (§4.5), and 0xFE is the Document Header (§7.3).
 
 > **Note on Booleans:** Boolean False (0x02) and Boolean True (0x03) fall within the Null base range (0x00–0x03) but are fully specified single-byte values. A compliant parser handles them explicitly before applying the base-type round-down rule.
 
@@ -150,21 +148,16 @@ When a parser encounters a type indicator byte below 0xB0 that is **not** in the
 | 0x95 | Binary (0x90) | Read varuint length, then that many bytes; return as Binary |
 | 0xC0 | *None* — reserved | Decode error (§4.5) |
 
-**Defined subtypes and older parsers:** A parser that does not implement UInt64 (0x05) will parse it as Int64 — values ≤ Int64 max are preserved correctly; larger values will appear as negative numbers. A parser that does not implement DateTime (0x09) will parse it as Float64 — the raw millisecond value is preserved. A parser that does not implement String, Decimal, UUID or Vector will parse them as Binary — the raw bytes are preserved and remain decodeable.
+**Defined subtypes and older parsers:** A parser that does not implement UInt64 (0x05) will parse it as Int64 — values ≤ Int64 max are preserved correctly; larger values will appear as negative numbers. A parser that does not implement DateTime (0x09) will parse it as Float64 — the raw millisecond value is preserved. A parser that does not implement String, Decimal or UUID will parse them as Binary — the raw bytes are preserved and remain decodeable.
 
 **Parsers for 0.3 and earlier.** Those drafts had no varuint Binary family, no reserved bytes and no Document Header. They round every byte from 0x80 to 0xFE down to Object, so they can't read a document written for 0.4: it fails with a misleading error or, in the worst case, decodes to the wrong value. Write for such parsers by targeting 0.3 (§7.4).
 
-### 4.5 Reserved and Vector-Only Type Bytes
+### 4.5 Reserved Type Bytes
 
-These bytes belong to no base type and are never rounded down:
+Type bytes **0xB0–0xFD** are reserved for future types whose layout doesn't match any base type. They belong to no base type and are never rounded down.
 
-| Range | Meaning |
-|---|---|
-| 0xB0–0xDF, 0xF0–0xFD | **Reserved** for future types whose layout doesn't match any base type |
-| 0xE0–0xEF | **Vector element types** (§5.14). None are defined yet; the list will be set before 0.4 is released |
-
-- **Encoders** must never write a reserved byte, and must write a Vector element type byte only in a Vector's `element_type` field.
-- **Decoders** must fail with a decode error when they read one of these bytes wherever a value is expected: the root, an Array element, an Object value, or a Key-Value Array key or value.
+- **Encoders** must never write a reserved byte.
+- **Decoders** must fail with a decode error when they read a reserved byte wherever a value is expected: the root, an Array element, an Object value, or a Key-Value Array key or value.
 - **0xFE**, the Document Header marker, is valid only immediately before the root value (§7.3). Anywhere else a value is expected, it is a decode error, exactly like a reserved byte.
 - **Key-length position is not affected.** A byte from 0x90 to 0xFF read where an Object key length is expected is a key length (144–255 bytes), as in §6.
 
@@ -307,7 +300,7 @@ Drafts 0.3 and earlier wrote the Binary family with a fixed 8-byte length: an **
 0x10  [len: 8 bytes LE uint64]  [payload: len bytes]
 ```
 
-Each type in the varuint range 0x90–0xAF has a fixed-length counterpart 0x80 lower, and the two decode **identically**: 0x10 is Binary, 0x11 String, 0x12 Decimal and 0x13 UUID, with exactly the same payload rules as 0x90–0x93. Vector (0x94) has no fixed-length form.
+Each type in the varuint range 0x90–0xAF has a fixed-length counterpart 0x80 lower, and the two decode **identically**: 0x10 is Binary, 0x11 String, 0x12 Decimal and 0x13 UUID, with exactly the same payload rules as 0x90–0x93.
 
 | Fixed length | Varuint length | Type |
 |---|---|---|
@@ -315,7 +308,7 @@ Each type in the varuint range 0x90–0xAF has a fixed-length counterpart 0x80 l
 | 0x11 | 0x91 | String |
 | 0x12 | 0x92 | Decimal |
 | 0x13 | 0x93 | UUID |
-| 0x14–0x3F | 0x94–0xAF | unknown subtypes round down to 0x10 and 0x90 respectively (0x94 is Vector) |
+| 0x14–0x3F | 0x94–0xAF | unknown subtypes round down to 0x10 and 0x90 respectively |
 
 - **Decoders** must accept both forms, in any mix within one document.
 - **Encoders** write the varuint form, except when targeting 0.3 (§7.4), when they write the fixed-length form.
@@ -541,54 +534,11 @@ An associative collection of key-value pairs. Keys use a compact string encoding
 
 A single-byte structural marker used exclusively to terminate Arrays (§5.11) and Objects in value position (§5.12). The Sentinel is not a value type. It must not appear as a standalone root value, as a storable element within an Array, or as a storable value within an Object.
 
-### 5.14 Vector
+### 5.14 Vector (planned for 0.5)
 
-**Type byte:** `0x94` — subtype of Binary
+Type byte `0x94` is set aside for a **Vector**: a packed sequence of fixed-width elements, such as the Float32 embeddings of a text model, written without a type byte per element. Its layout, element types and language mappings will be specified in 0.5.
 
-> **Draft.** The Vector element types (0xE0–0xEF) and the mappings to each language's native types will be settled before 0.4 is released.
-
-A packed sequence of fixed-width scalars that all have the same type. The type is written once, so elements carry no type byte of their own, and elements narrower than a byte are bit-packed.
-
-```
-0x94  [byte_length: varuint]  [element_type: 1 byte]  [element_count: varuint]  [elements]
-```
-
-- `byte_length` is the number of bytes that follow it: the element type, the element count and the elements. It's the Binary length, so a parser without Vector support reads the whole Vector as Binary (§4.4).
-- `element_type` is the type byte of the elements. It must be a **fixed-width scalar type**:
-  - Int64 (0x04), UInt64 (0x05), Float64 (0x08) and DateTime (0x09), each 64 bits wide. Unknown bytes in 0x06–0x07 and 0x0A–0x0F are 64-bit elements of their base type, rounded down as in §4.4.
-  - A Vector element type, 0xE0–0xEF (§4.5). None are defined yet.
-
-  Any other byte is a decode error: Null, Booleans, the Binary families, Array, Key-Value Array, Object, reserved bytes, the Document Header and the Sentinel. Variable-length and structured values can never be Vector elements.
-- `element_count` is the number of elements, as a minimal `varuint` (§3.3). It's needed because the byte length alone can't say how many elements narrower than a byte the last byte holds.
-- `elements` are the packed element values.
-
-**Packing.** If each element is *w* bits wide, the elements take ⌈count × *w* / 8⌉ bytes.
-- **Whole bytes** (*w* a multiple of 8): elements follow one another, each in little-endian byte order, exactly as its standalone payload would be written (§5.3–5.6).
-- **Narrower than a byte, or not a multiple of 8:** the elements form one bit stream, least significant bit first. Element *i* occupies bits *i·w* to *i·w + w − 1*, where bit *k* of the stream is bit *k* mod 8 of byte ⌊*k* / 8⌋. An element may cross a byte boundary.
-- The unused high bits of the last byte must be zero.
-
-**Decoding.**
-- When the decoder knows the element type, `byte_length` must equal exactly 1 + the size of the `element_count` varuint + ⌈count × *w* / 8⌉. Each of these is a decode error:
-  - leftover bytes after the last element, or too few bytes for `element_count` elements;
-  - any non-zero padding bit in the last byte;
-  - a count whose size computation overflows.
-- When the element type is in 0xE0–0xEF but the decoder doesn't know it, it can't know the width. The decoder returns the Vector as Binary holding the bytes after `byte_length`, as a parser without Vector support would.
-- Dynamic value types keep a Vector distinct from an Array, with its element type, so that re-encoding writes 0x94 again.
-- A Vector is a scalar for nesting depth (§7.2).
-
-**Empty vector:** `0x94 0x02 [element_type] 0x00`.
-
-**Example** — Float64 vector `[1.0, 2.5]`:
-```
-0x94
-0x12                                     (byte_length = 18: 1 + 1 + 16)
-0x08                                     (element_type: Float64)
-0x02                                     (element_count = 2)
-0x00 0x00 0x00 0x00 0x00 0x00 0xF0 0x3F  (1.0)
-0x00 0x00 0x00 0x00 0x00 0x00 0x04 0x40  (2.5)
-```
-
-A Vector has no fixed-length form. Encoders targeting 0.3 (§7.4) must fail with an encode error rather than write one.
+In 0.4, 0x94 is an unassigned Binary subtype. Decoders read it as Binary (§4.4), and encoders must not write it. Because it's a Binary subtype, a Vector written by a 0.5 encoder will still decode as Binary in a 0.4 decoder.
 
 ---
 
@@ -653,7 +603,7 @@ The header is 2 bytes for any revision below 128. It's metadata, not a value, an
 | Revision | Format |
 |---|---|
 | 0 | Not assigned |
-| 1 | 0.4: varuint Binary family (0x90–0xAF), Vector, reserved bytes, Document Header |
+| 1 | 0.4: varuint Binary family (0x90–0xAF), reserved bytes, Document Header |
 
 Drafts 0.3 and earlier have no revision and never carry a header. The revision increases with each release that changes what encoders write.
 
@@ -682,10 +632,10 @@ Drafts 0.3 and earlier have no revision and never carry a header. The revision i
 
 An encoder can write for an earlier version of this specification, so that its output can be read by parsers that only know that version. Encoders should provide an option to choose the target.
 
-| Target | Binary family | Vector | Document Header |
-|---|---|---|---|
-| **0.4** (default) | varuint form, 0x90–0x93 | 0x94 | Written, revision 1, unless suppressed |
-| **0.3** | fixed-length form, 0x10–0x13 (§5.7.1) | Encode error | Never written |
+| Target | Binary family | Document Header |
+|---|---|---|
+| **0.4** (default) | varuint form, 0x90–0x93 | Written, revision 1, unless suppressed |
+| **0.3** | fixed-length form, 0x10–0x13 (§5.7.1) | Never written |
 
 Every other type is written identically for both targets.
 
@@ -704,7 +654,7 @@ A conformant Snowed implementation must:
 2. Use **little-endian** byte order for all fixed-width multi-byte values: Int64, UInt64, Float64, DateTime, and fixed-length Binary-family lengths (§5.7.1).
 3. Write varuint Binary-family lengths as minimal `varuint`s, and reject non-minimal, overflowing or truncated `varuint`s when decoding (§3.3).
 4. Decode both Binary-family forms, fixed-length (0x10–0x3F) and varuint (0x90–0xAF), identically (§5.7.1).
-5. When encountering an **unknown type indicator byte** below 0xB0, round down to the nearest base type per §4.4 and parse using that base type's layout. Fail on **reserved** and **Vector element type** bytes wherever a value is expected (§4.5).
+5. When encountering an **unknown type indicator byte** below 0xB0, round down to the nearest base type per §4.4 and parse using that base type's layout. Fail on **reserved** bytes wherever a value is expected (§4.5).
 6. Accept a **Document Header** before the root value, whatever revision it names, and fail on 0xFE anywhere else a value is expected (§7.3).
 7. Encode for target 0.4 by default, writing a Document Header unless asked not to, and support target 0.3 (§7.4).
 8. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
@@ -742,11 +692,9 @@ A conformant Snowed implementation must:
 0x91        String
 0x92        Decimal
 0x93        UUID
-0x94        Vector
+0x94        (Vector, planned for 0.5 — parse as Binary in 0.4, §5.14)
 0x95–0xAF   (unknown — Binary range, parse as Binary)
-0xB0–0xDF   (reserved — decode error, §4.5)
-0xE0–0xEF   (Vector element types — valid only inside a Vector, §4.5)
-0xF0–0xFD   (reserved — decode error, §4.5)
+0xB0–0xFD   (reserved — decode error, §4.5)
 0xFE        Document Header (before the root value only; decode error elsewhere, §7.3)
 0xFF        Sentinel
 ```
@@ -767,7 +715,6 @@ A conformant Snowed implementation must:
 | String   | 1 + V + N           | `[0x91][len varuint][utf-8 bytes]` |
 | Decimal  | 1 + V + N           | `[0x92][len varuint][utf-8 bytes]` |
 | UUID     | 18                  | `[0x93][0x10][16 bytes RFC 4122]` |
-| Vector   | 1 + V + L           | `[0x94][byte_length varuint][element_type][element_count varuint][elements]` |
 | Binary-family, fixed length (legacy) | 9 + N | `[0x10–0x13][l0..l7][payload]` |
 | Array    | 2 + Σ(elements)     | `[TY][elem]...[0xFF]` |
 | Key-Value Array | 2 + Σ(pairs) | `[0x41][0x80 0x01 'k' key 0x01 'v' value 0x00]...[0xFF]` |
@@ -775,4 +722,4 @@ A conformant Snowed implementation must:
 | Sentinel | 1                   | `[0xFF]` |
 | Document Header | 1 + V (2 for revision < 128) | `[0xFE][revision varuint]`, before the root value only |
 
-`[TY]` is the type indicator byte. `V` is the size of a `varuint` (§3.3): 1 byte for values ≤ 127, 2 bytes for values ≤ 16,383, up to 10 bytes. `l0..l7` is an unsigned 64-bit little-endian length. `L` is a Vector's `byte_length`.
+`[TY]` is the type indicator byte. `V` is the size of a `varuint` (§3.3): 1 byte for values ≤ 127, 2 bytes for values ≤ 16,383, up to 10 bytes. `l0..l7` is an unsigned 64-bit little-endian length.

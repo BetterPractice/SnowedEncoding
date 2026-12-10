@@ -288,7 +288,7 @@ Binary, String, Decimal and UUID each have two forms, and decoding accepts both,
 - **0x90–0x93** (and unknown 0x94–0xAF): a minimal unsigned LEB128 `varuint` length (spec §3.3), 1 byte for lengths up to 127, at most 10. Decoding raises `SnowedDecodeError` for a non-minimal length (such as `85 00` for 5), one above 2⁶⁴ − 1, or one cut off by the end of input.
 - **0x10–0x13** (and unknown 0x14–0x3F): the legacy fixed 8-byte little-endian length (spec §5.7.1), written only for target 0.3.
 
-In both forms a length longer than the remaining input is a decode error. Vector (0x94) is a draft type and isn't implemented: it decodes as Binary.
+In both forms a length longer than the remaining input is a decode error. 0x94 is set aside for Vector, planned for 0.5; in 0.4 it decodes as Binary.
 
 ## Forward Compatibility and reserved bytes
 
@@ -304,7 +304,7 @@ Unknown type bytes below 0xB0 are rounded down to the nearest base type per §4.
 | 0x81–0x8F | Object |
 | 0x94–0xAF | Binary (varuint length) |
 
-Bytes from 0xB0 up are never rounded down (§4.5). Reserved bytes (0xB0–0xDF, 0xF0–0xFD), Vector element types (0xE0–0xEF) and the Document Header marker (0xFE) raise `SnowedDecodeError` wherever a value is expected, including in a dataclass field that isn't declared and would otherwise be ignored. The encoder never writes them. In an Object's key-length position, these bytes are ordinary key lengths (144–255 bytes).
+Bytes from 0xB0 up are never rounded down (§4.5). Reserved bytes (0xB0–0xFD) and the Document Header marker (0xFE) raise `SnowedDecodeError` wherever a value is expected, including in a dataclass field that isn't declared and would otherwise be ignored. The encoder never writes them. In an Object's key-length position, these bytes are ordinary key lengths (144–255 bytes).
 
 ---
 

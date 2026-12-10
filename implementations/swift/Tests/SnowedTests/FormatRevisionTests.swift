@@ -209,12 +209,12 @@ struct FormatRevisionTests {
         }
     }
 
-    // MARK: - Reserved and Vector-only bytes (§4.5)
+    // MARK: - Reserved bytes (§4.5)
 
     static let forbidden: [UInt8] = [0xB0, 0xC0, 0xDF, 0xE0, 0xE7, 0xEF, 0xF0, 0xFD]
 
     @Test(arguments: forbidden)
-    func reservedAndVectorOnlyBytesAreRejected(_ b: UInt8) {
+    func reservedBytesAreRejected(_ b: UInt8) {
         let t = String(format: "%02X", b)
         for bad in [
             "\(t)",                                   // root

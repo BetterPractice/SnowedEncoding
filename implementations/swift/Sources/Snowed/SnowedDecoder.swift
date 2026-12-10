@@ -19,8 +19,7 @@ import Foundation
 /// Every revision of the format is read the same way: documents with or without
 /// a Document Header (spec §7.3), and Binary, String, Decimal and UUID in either
 /// the varuint form (0x90–0x93) or the fixed-length form of 0.3 (0x10–0x13), in
-/// any mix. Reserved type bytes (0xB0–0xDF, 0xF0–0xFD), Vector element types
-/// (0xE0–0xEF) and a Document Header anywhere but before the root value are
+/// any mix. Reserved type bytes (0xB0–0xFD) and a Document Header anywhere but before the root value are
 /// decoding errors (§4.5). Use ``documentRevision(of:)`` to read the header.
 public final class SnowedDecoder {
 
@@ -195,15 +194,13 @@ private struct _SnowedParser {
             return .object(try readObjectPairs())
 
         // ── Binary family, varuint form (0x90–0xAF, §5.7) ────────────────────
-        // 0x94 is Vector (§5.14), still a draft: like any unknown subtype it reads as Binary.
+        // 0x94 is set aside for Vector (§5.14, planned for 0.5): in 0.4 it reads as Binary.
         case 0x90 ... 0xAF:
             return try binaryFamily(subtype: typeByte - 0x90, payload: try readVaruintPayload())
 
-        // ── Reserved, Vector element types and Document Header (§4.5, §7.3) ──
-        case 0xB0 ... 0xDF, 0xF0 ... 0xFD:
+        // ── Reserved and Document Header (§4.5, §7.3) ──
+        case 0xB0 ... 0xFD:
             throw corrupted("Reserved type byte \(hexByte(typeByte)) (§4.5)")
-        case 0xE0 ... 0xEF:
-            throw corrupted("Vector element type byte \(hexByte(typeByte)) outside a Vector (§4.5)")
         case 0xFE:
             throw corrupted("Document Header (0xFE) is only allowed once, before the root value (§7.3)")
 

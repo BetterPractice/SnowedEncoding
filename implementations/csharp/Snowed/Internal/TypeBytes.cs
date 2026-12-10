@@ -23,10 +23,8 @@ internal static class TypeBytes
         Object,
         /// <summary>0x90–0xAF: Binary family with a minimal varuint length (§5.7).</summary>
         VarBinary,
-        /// <summary>0xB0–0xDF and 0xF0–0xFD: reserved, a decode error wherever a value is expected (§4.5).</summary>
+        /// <summary>0xB0–0xFD: reserved, a decode error wherever a value is expected (§4.5).</summary>
         Reserved,
-        /// <summary>0xE0–0xEF: Vector element types, never valid as a value (§4.5).</summary>
-        VectorElement,
         /// <summary>0xFE: Document Header, valid only before the root value (§7.3).</summary>
         DocumentHeader,
         /// <summary>0xFF: Sentinel, valid only as a terminator.</summary>
@@ -55,8 +53,6 @@ internal static class TypeBytes
         <= 0x7F => Kind.Array,
         <= 0x8F => Kind.Object,
         <= 0xAF => Kind.VarBinary,
-        <= 0xDF => Kind.Reserved,
-        <= 0xEF => Kind.VectorElement,
         <= 0xFD => Kind.Reserved,
         0xFE    => Kind.DocumentHeader,
         _       => Kind.Sentinel,

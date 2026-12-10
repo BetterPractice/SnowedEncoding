@@ -1,5 +1,5 @@
 //! Spec 0.4 format features: the two Binary-family forms (§5.7.1), reserved
-//! and Vector element type bytes (§4.5), the Document Header (§7.3) and
+//! type bytes (§4.5), the Document Header (§7.3) and
 //! encoding targets (§7.4).
 
 use std::collections::BTreeMap;
@@ -106,7 +106,7 @@ fn empty_payloads_in_both_forms() {
 
 #[test]
 fn unknown_subtypes_round_down_in_both_forms() {
-    // 0x94 is Vector, still a draft and not implemented: it rounds down too.
+    // 0x94 is set aside for Vector (0.5): in 0.4 it rounds down too.
     for ty in [0x14u8, 0x3F] {
         assert_eq!(decode(&fixed(ty, b"ab")).unwrap(), SnowedValue::Binary(b"ab".to_vec()), "0x{ty:02X}");
     }
@@ -272,7 +272,7 @@ fn header_is_written_once_however_deep() {
     assert_eq!(decode(&with).unwrap(), value);
 }
 
-// ── Reserved and Vector element type bytes (§4.5) ───────────────────────────
+// ── Reserved type bytes (§4.5) ──────────────────────────────────────────────
 
 const INVALID: [u8; 9] = [0xB0, 0xC0, 0xDF, 0xE0, 0xE7, 0xEF, 0xF0, 0xFA, 0xFD];
 
@@ -295,7 +295,7 @@ fn value_positions(b: u8) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn reserved_and_vector_element_types_are_rejected_everywhere() {
+fn reserved_types_are_rejected_everywhere() {
     for b in INVALID {
         for doc in value_positions(b) {
             assert_eq!(decode(&doc), Err(DecodeError::ReservedType(b)), "{doc:02X?}");

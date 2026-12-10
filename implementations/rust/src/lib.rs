@@ -8,7 +8,7 @@
 //! Snowed type system. Use [`encode`] to serialize and [`decode`] to
 //! deserialize.
 //!
-//! Implements spec v0.4.0-draft, except the draft Vector type (0x94), which
+//! Implements spec v0.4.0-draft, except Vector (0x94, planned for 0.5), which
 //! decodes as Binary for now.
 //!
 //! # Encoding targets and the Document Header (§7.3, §7.4)
@@ -56,7 +56,7 @@
 //! | 0x11 | 0x91 | String |
 //! | 0x12 | 0x92 | Decimal |
 //! | 0x13 | 0x93 | UUID |
-//! | 0x14–0x3F | 0x94–0xAF | unknown subtypes, read as Binary (0x94 Vector included, for now) |
+//! | 0x14–0x3F | 0x94–0xAF | unknown subtypes, read as Binary (0x94, set aside for Vector, included) |
 //!
 //! The fixed-length form has an 8-byte little-endian length. The `varuint`
 //! form's length is a minimal unsigned LEB128 (§3.3); a non-minimal,
@@ -65,8 +65,7 @@
 //! [`DecodeError::UnexpectedEof`]. Both forms validate the same way (UTF-8
 //! Strings, plain-notation Decimals, 16-byte UUIDs).
 //!
-//! Objects are 0x80–0x8F. Reserved type bytes (0xB0–0xDF, 0xF0–0xFD) and
-//! Vector element types (0xE0–0xEF) never round down: anywhere a value is
+//! Objects are 0x80–0x8F. Reserved type bytes (0xB0–0xFD) never round down: anywhere a value is
 //! expected they're [`DecodeError::ReservedType`] (§4.5). In an Object's
 //! key-length position, every byte from 0x01 to 0xFF is still a key length.
 //!

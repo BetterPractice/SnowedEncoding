@@ -38,14 +38,14 @@
       "error": true
     },
     {
-      "name": "vector_element_type_E0",
-      "description": "Vector element type 0xE0 as a standalone value (§4.5)",
+      "name": "reserved_E0",
+      "description": "Reserved type byte 0xE0 at the root (§4.5)",
       "hex": "E0 00",
       "error": true
     },
     {
-      "name": "vector_element_type_EF",
-      "description": "Vector element type 0xEF as a standalone value (§4.5)",
+      "name": "reserved_EF",
+      "description": "Reserved type byte 0xEF at the root (§4.5)",
       "hex": "EF 00",
       "error": true
     },
@@ -63,7 +63,7 @@
     },
     {
       "name": "reserved_kvarray_key",
-      "description": "Vector element type as a Key-Value Array key (§4.5)",
+      "description": "Reserved type byte as a Key-Value Array key (§4.5)",
       "hex": "41 80 01 6B E5",
       "error": true
     },

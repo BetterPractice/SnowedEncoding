@@ -1,6 +1,6 @@
 """
 Spec 0.4 format revision: the two Binary-family forms (§5.7, §5.7.1),
-reserved and Vector element type bytes (§4.5), the Document Header (§7.3)
+reserved bytes (§4.5), the Document Header (§7.3)
 and encoding targets (§7.4).
 """
 from __future__ import annotations
@@ -63,7 +63,7 @@ class TestBothForms:
             assert snowed.load(io.BytesIO(data)) == native
 
     def test_vector_byte_is_binary_for_now(self):
-        # 0x94 (Vector) is draft and not implemented: it rounds down to Binary.
+        # 0x94 is set aside for Vector (0.5); in 0.4 it rounds down to Binary.
         data = wire("94 03 08 00 00")
         assert snowed.loads(data) == b"\x08\x00\x00"
         assert snowed.loads_value(data) == SnowedValue.Binary(b"\x08\x00\x00")
@@ -126,7 +126,7 @@ class TestBothForms:
         assert snowed.loads(wire("90 00")) == b""
 
 
-# ── Reserved and Vector element type bytes (§4.5) ────────────────────────────
+# ── Reserved bytes (§4.5) ─────────────────────────────────────────────────────
 
 def _record_with_field(value: bytes, name: bytes = b"zz") -> bytes:
     return wire("80") + bytes([len(name)]) + name + value + wire("00")
