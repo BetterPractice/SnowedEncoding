@@ -254,7 +254,9 @@ Unknown type bytes are rounded down to the nearest base type per §4.4 of the sp
 | 0x0A–0x0F | Float64 |
 | 0x14–0x3F | Binary |
 | 0x42–0x7F | Array (sentinel still terminates) |
-| 0x81–0xFE | Object |
+| 0x81–0x8F | Object |
+
+Type bytes 0x90–0xFE are reserved (§4.5): they are never rounded down, and decoding raises `SnowedDecodeError` when one appears where a value is expected (root, Array element, Object value, Key-Value Array key or value, including `loads_dataclass` fields that are otherwise ignored). In an Object's key-length position they are ordinary key lengths (144–254 bytes). The encoder never writes them.
 
 ## Length Fields
 

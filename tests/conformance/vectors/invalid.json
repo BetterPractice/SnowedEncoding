@@ -8,6 +8,42 @@
       "error": true
     },
     {
+      "name": "reserved_root_first",
+      "description": "Reserved type byte 0x90 at the root (§4.5)",
+      "hex": "90",
+      "error": true
+    },
+    {
+      "name": "reserved_root_object_layout",
+      "description": "0xC0 followed by an empty-object terminator: reserved, not rounded down to Object (§4.5)",
+      "hex": "C0 00",
+      "error": true
+    },
+    {
+      "name": "reserved_root_last",
+      "description": "Reserved type byte 0xFE at the root (§4.5)",
+      "hex": "FE 00",
+      "error": true
+    },
+    {
+      "name": "reserved_array_element",
+      "description": "Reserved type byte as an Array element (§4.5)",
+      "hex": "40 03 A0 FF",
+      "error": true
+    },
+    {
+      "name": "reserved_object_value",
+      "description": "Reserved type byte as an Object value (§4.5)",
+      "hex": "80 01 78 90 00",
+      "error": true
+    },
+    {
+      "name": "reserved_kvarray_key",
+      "description": "Reserved type byte as a Key-Value Array key (§4.5)",
+      "hex": "41 80 01 6B B0",
+      "error": true
+    },
+    {
       "name": "sentinel_root",
       "description": "Sentinel is not a value (§5.13)",
       "hex": "FF",

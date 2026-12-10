@@ -166,11 +166,15 @@ private struct _SnowedParser {
             defer { depth -= 1 }
             return .array(try readArrayElements())
 
-        // ── Object family (0x80–0xFE) ────────────────────────────────────────
-        case 0x80 ... 0xFE:
+        // ── Object family (0x80–0x8F) ────────────────────────────────────────
+        case 0x80 ... 0x8F:
             try enterContainer()
             defer { depth -= 1 }
             return .object(try readObjectPairs())
+
+        // ── Reserved (0x90–0xFE): no base type, never rounded down (§4.5) ────
+        case 0x90 ... 0xFE:
+            throw corrupted("Reserved type byte 0x\(String(typeByte, radix: 16, uppercase: true)) in value position (§4.5)")
 
         // ── Sentinel (0xFF) ──────────────────────────────────────────────────
         case 0xFF:

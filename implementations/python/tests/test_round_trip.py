@@ -816,6 +816,84 @@ class TestForwardCompat:
         result = self._decode_raw(data)
         assert result == {}
 
+    @pytest.mark.parametrize("tb", ["81", "8f"])
+    def test_unknown_object_subtype(self, tb):
+        # 0x81–0x8F are unknown Object subtypes → decoded as Object
+        data = wire(tb) + b"\x01a" + wire("04") + struct.pack("<q", 7) + wire("00")
+        assert self._decode_raw(data) == {"a": 7}
+        assert snowed.loads_value(data) == SnowedValue.Object(
+            {"a": SnowedValue.Int64(7)}
+        )
+
+    def test_key_length_in_reserved_range(self):
+        # 0xC0 in key-length position is a 192-byte key, not a reserved type
+        key = "k" * 192
+        data = wire("80 c0") + key.encode() + wire("00") + wire("00")
+        assert self._decode_raw(data) == {key: None}
+        assert snowed.dumps({key: None}) == data
+
+
+# ── Reserved type bytes (§4.5) ────────────────────────────────────────────────
+
+RESERVED = ["90", "c0", "fe"]
+
+
+@dataclass
+class _Small:
+    a: int = 0
+
+
+class TestReservedTypeBytes:
+
+    def _all_decoders_fail(self, data: bytes):
+        with pytest.raises(SnowedDecodeError, match="[Rr]eserved"):
+            snowed.loads(data)
+        with pytest.raises(SnowedDecodeError, match="[Rr]eserved"):
+            snowed.loads_value(data)
+        with pytest.raises(SnowedDecodeError, match="[Rr]eserved"):
+            snowed.load(io.BytesIO(data))
+
+    @pytest.mark.parametrize("tb", RESERVED)
+    def test_at_root(self, tb):
+        self._all_decoders_fail(wire(tb))
+        # 0xC0 00 used to parse as an empty Object
+        self._all_decoders_fail(wire(tb + " 00"))
+
+    @pytest.mark.parametrize("tb", RESERVED)
+    def test_in_array(self, tb):
+        self._all_decoders_fail(wire("40 04") + struct.pack("<q", 1) + wire(tb + " 00 ff"))
+
+    @pytest.mark.parametrize("tb", RESERVED)
+    def test_as_object_value(self, tb):
+        self._all_decoders_fail(wire("80 01") + b"x" + wire(tb + " 00 00"))
+
+    @pytest.mark.parametrize("tb", RESERVED)
+    def test_as_kvarray_key_and_value(self, tb):
+        # pair Object {k: <reserved>, v: null}
+        key_bad = wire("41 80 01") + b"k" + wire(tb + " 00 01") + b"v" + wire("00 00 ff")
+        val_bad = wire("41 80 01") + b"k" + wire("00 01") + b"v" + wire(tb + " 00 00 ff")
+        self._all_decoders_fail(key_bad)
+        self._all_decoders_fail(val_bad)
+
+    @pytest.mark.parametrize("tb", RESERVED)
+    def test_as_kvarray_element(self, tb):
+        # A reserved byte where a pair Object is expected
+        self._all_decoders_fail(wire("41 " + tb + " 00 ff"))
+
+    @pytest.mark.parametrize("tb", RESERVED)
+    def test_dataclass_unknown_field(self, tb):
+        # Field "zz" is unknown to _Small and would be ignored, but its value
+        # still can't be parsed.
+        data = wire("80 01") + b"a" + wire("04") + struct.pack("<q", 1)
+        data += wire("02") + b"zz" + wire(tb + " 00 00")
+        with pytest.raises(SnowedDecodeError, match="[Rr]eserved"):
+            snowed.loads_dataclass(data, _Small)
+
+    @pytest.mark.parametrize("tb", RESERVED)
+    def test_dataclass_root(self, tb):
+        with pytest.raises(SnowedDecodeError, match="[Rr]eserved"):
+            snowed.loads_dataclass(wire(tb + " 00"), _Small)
+
 
 # ── Error cases ───────────────────────────────────────────────────────────────
 

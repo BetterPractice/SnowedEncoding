@@ -78,16 +78,23 @@ class SnowedReader:
     @staticmethod
     def base_type(b: int) -> int:
         """
-        Round an unknown type byte down to the nearest base type, per §4.4.
+        Classify a type byte by its base type (parsing layout), per §4.3–§4.5.
 
-        Base type ranges:
+        Unknown bytes round down to the nearest base type (§4.4):
           0x00–0x01 → Null  (0x00)
-          0x02–0x07 → Int64 (0x04)
+          0x02–0x07 → Int64 (0x04)  (0x02/0x03 are Booleans, handled by callers)
           0x08–0x0F → Float64 (0x08)
           0x10–0x3F → Binary (0x10)
           0x40–0x7F → Array  (0x40)
-          0x80–0xFE → Object (0x80)
+          0x80–0x8F → Object (0x80)
           0xFF      → Sentinel
+
+        0x90–0xFE are reserved (§4.5): they belong to no base type and are
+        never rounded down, so this raises :class:`SnowedDecodeError`. Every
+        value-dispatch path goes through here, so a reserved byte anywhere a
+        value is expected is a decode error. (Object key lengths are read
+        with :meth:`read_byte` and never classified, so 0x90–0xFE stay valid
+        key lengths.)
         """
         if b <= 0x01:
             return 0x00
@@ -99,6 +106,10 @@ class SnowedReader:
             return 0x10
         if b <= 0x7F:
             return 0x40
-        if b <= 0xFE:
+        if b <= 0x8F:
             return 0x80
+        if b <= 0xFE:
+            raise SnowedDecodeError(
+                f"Reserved type byte 0x{b:02x} (0x90–0xFE are reserved, §4.5)"
+            )
         return 0xFF

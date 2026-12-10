@@ -42,7 +42,10 @@ if case .object(let obj) = value,
 
 Decoding rejects trailing bytes after the root value. Both directions reject
 Arrays/Objects nested more than `maxDepth` levels deep (default 64; the root
-container is depth 1 and scalars don't count). Because the encoder enforces the
+container is depth 1 and scalars don't count). An unknown type byte rounds
+down to its base type (an unknown Object subtype, 0x81–0x8F, reads as an
+Object), except the reserved bytes 0x90–0xFE, which are a `DecodingError`
+wherever a value is expected (spec §4.5). Because the encoder enforces the
 same limit, it never writes data that a default decoder can't read. Raise the
 limit on both sides together:
 

@@ -14,6 +14,12 @@
 //! truncated length with [`DecodeError::NonMinimalVarUint`],
 //! [`DecodeError::VarUintOverflow`] or [`DecodeError::UnexpectedEof`].
 //!
+//! Unknown type bytes round down to their base type (§4.4); the Object range
+//! is 0x80–0x8F. Bytes 0x90–0xFE are reserved (§4.5): wherever a value is
+//! expected they fail with [`DecodeError::ReservedType`] (and the serde
+//! deserializer fails likewise), while as an Object key length they are
+//! ordinary lengths (144–254 bytes).
+//!
 //! # Maps and records (§5.11.1)
 //!
 //! An Object (0x80) is a record, whose keys are field names. A Key-Value

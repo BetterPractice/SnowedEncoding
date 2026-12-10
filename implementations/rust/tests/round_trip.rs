@@ -404,20 +404,83 @@ fn forward_compat_unknown_array_subtype_0x42() {
 }
 
 #[test]
-fn forward_compat_unknown_object_subtype_0xc0() {
-    // 0xC0 → Object family → decode as Object
-    let mut bytes = vec![0xC0u8];
-    // key "x"
-    bytes.push(0x01);
-    bytes.push(b'x');
-    // value Int64(1)
-    bytes.push(0x04);
-    bytes.extend_from_slice(&1i64.to_le_bytes());
-    // terminate
-    bytes.push(0x00);
-    let mut expected = BTreeMap::new();
-    expected.insert("x".to_string(), SnowedValue::Int64(1));
-    assert_eq!(decode(&bytes).unwrap(), SnowedValue::Object(expected));
+fn forward_compat_unknown_object_subtypes_0x81_and_0x8f() {
+    // 0x81 and 0x8F, the ends of the Object range → decode as Object
+    for type_byte in [0x81u8, 0x8F] {
+        let mut bytes = vec![type_byte];
+        // key "x"
+        bytes.push(0x01);
+        bytes.push(b'x');
+        // value Int64(1)
+        bytes.push(0x04);
+        bytes.extend_from_slice(&1i64.to_le_bytes());
+        // terminate
+        bytes.push(0x00);
+        let mut expected = BTreeMap::new();
+        expected.insert("x".to_string(), SnowedValue::Int64(1));
+        assert_eq!(decode(&bytes).unwrap(), SnowedValue::Object(expected), "type byte 0x{type_byte:02X}");
+    }
+}
+
+// ── Reserved type bytes 0x90–0xFE (§4.5) ────────────────────────────────────
+
+#[test]
+fn reserved_type_at_root() {
+    for b in [0x90u8, 0xC0, 0xFE] {
+        assert_eq!(decode(&[b]), Err(DecodeError::ReservedType(b)));
+        // 0xC0 0x00 used to parse as an empty Object; it's never rounded down.
+        assert_eq!(decode(&[b, 0x00]), Err(DecodeError::ReservedType(b)));
+    }
+}
+
+#[test]
+fn reserved_type_in_array() {
+    for b in [0x90u8, 0xC0, 0xFE] {
+        assert_eq!(decode(&[0x40, b, 0x00, 0xFF]), Err(DecodeError::ReservedType(b)));
+        assert_eq!(decode(&[0x42, 0x03, b, 0x00, 0xFF]), Err(DecodeError::ReservedType(b)));
+    }
+}
+
+#[test]
+fn reserved_type_as_object_value() {
+    for b in [0x90u8, 0xC0, 0xFE] {
+        assert_eq!(decode(&[0x80, 0x01, b'x', b, 0x00, 0x00]), Err(DecodeError::ReservedType(b)));
+    }
+}
+
+#[test]
+fn reserved_type_in_key_value_array() {
+    for b in [0x90u8, 0xC0, 0xFE] {
+        // As the pair element itself.
+        assert_eq!(decode(&[0x41, b, 0x00, 0xFF]), Err(DecodeError::ReservedType(b)));
+        // As the key.
+        assert_eq!(
+            decode(&[0x41, 0x80, 0x01, b'k', b, 0x00, 0x01, b'v', 0x00, 0x00, 0xFF]),
+            Err(DecodeError::ReservedType(b))
+        );
+        // As the value.
+        assert_eq!(
+            decode(&[0x41, 0x80, 0x01, b'k', 0x00, 0x01, b'v', b, 0x00, 0x00, 0xFF]),
+            Err(DecodeError::ReservedType(b))
+        );
+    }
+}
+
+#[test]
+fn reserved_range_key_length_is_an_ordinary_length() {
+    // A key length of 0xC0 (192 bytes) is a key length, not a type byte.
+    for len in [0x90usize, 0xC0, 0xFE] {
+        let key = "k".repeat(len);
+        let mut bytes = vec![0x80u8, len as u8];
+        bytes.extend_from_slice(key.as_bytes());
+        bytes.push(0x03);
+        bytes.push(0x00);
+        let mut expected = BTreeMap::new();
+        expected.insert(key.clone(), SnowedValue::Bool(true));
+        let value = SnowedValue::Object(expected);
+        assert_eq!(decode(&bytes).unwrap(), value);
+        assert_eq!(encode(&value).unwrap(), bytes);
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────

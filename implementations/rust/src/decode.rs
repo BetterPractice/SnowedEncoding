@@ -22,6 +22,11 @@ pub enum DecodeError {
     InvalidUuidLength(u64),
     /// A Sentinel byte (0xFF) appeared where a value was expected.
     UnexpectedSentinel,
+    /// A reserved type byte (0x90–0xFE) appeared where a value was expected.
+    /// Reserved bytes belong to no base type and are never rounded down
+    /// (§4.5); holds the byte. (In key-length position they are ordinary
+    /// key lengths.)
+    ReservedType(u8),
     /// A value's length field doesn't fit in `usize` on this target.
     LengthOverflow,
     /// A Binary-family length `varuint` was not in its shortest form: a
@@ -99,6 +104,21 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<SnowedVal
         return Err(DecodeError::TrailingBytes);
     }
     Ok(value)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Returns true if `b` is a reserved type byte (0x90–0xFE, §4.5): one that
+/// belongs to no base type, so a decoder fails rather than rounding it down.
+/// Only meaningful in value-type position; in key-length position these
+/// bytes are ordinary lengths (144–254).
+pub(crate) const fn is_reserved_type(b: u8) -> bool {
+    matches!(b, 0x90..=0xFE)
+}
+
+/// Returns true if `b` is in the Object base type's range (0x80–0x8F, §4.3).
+pub(crate) const fn is_object_type(b: u8) -> bool {
+    matches!(b, 0x80..=0x8F)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -298,8 +318,8 @@ impl<'a> Reader<'a> {
                 Ok(SnowedValue::Array(elements))
             }
 
-            // ── Object family (0x80–0xFE) ────────────────────────────────────
-            0x80..=0xFE => {
+            // ── Object family (0x80–0x8F) ────────────────────────────────────
+            0x80..=0x8F => {
                 self.enter()?;
                 let mut map: BTreeMap<String, SnowedValue> = BTreeMap::new();
                 // Raw bytes of the keys that normalization changed, by
@@ -340,6 +360,9 @@ impl<'a> Reader<'a> {
                 Ok(SnowedValue::Object(map))
             }
 
+            // ── Reserved (0x90–0xFE): no base type, never rounded down (§4.5) ─
+            0x90..=0xFE => Err(DecodeError::ReservedType(type_byte)),
+
             // ── Sentinel (0xFF) ──────────────────────────────────────────────
             0xFF => Err(DecodeError::UnexpectedSentinel),
         }
@@ -349,7 +372,10 @@ impl<'a> Reader<'a> {
     /// `type_byte` was already read: exactly the keys `k` and `v`, in
     /// either order. The pair counts as a nesting level (§7.2).
     fn read_pair(&mut self, type_byte: u8) -> Result<(SnowedValue, SnowedValue), DecodeError> {
-        if !(0x80..=0xFE).contains(&type_byte) {
+        if is_reserved_type(type_byte) {
+            return Err(DecodeError::ReservedType(type_byte));
+        }
+        if !is_object_type(type_byte) {
             return Err(DecodeError::InvalidKeyValuePair);
         }
         self.enter()?;

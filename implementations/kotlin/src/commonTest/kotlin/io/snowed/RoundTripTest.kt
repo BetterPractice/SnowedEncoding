@@ -170,9 +170,70 @@ class ForwardCompatTest {
         // 0x42 [true] 0xFF — 0x41 is the Key-Value Array, so 0x42 is the first unassigned subtype
         assertEquals(SnowedValue.Array(listOf(SnowedValue.Bool(true))), decode(0x42, 0x03, 0xFF))
     }
-    @Test fun unknownObjectSubtype0xC0() {
-        val bytes = intArrayOf(0xC0, 0x01, 'x'.code, 0x04, 1, 0, 0, 0, 0, 0, 0, 0, 0x00)
+    @Test fun unknownObjectSubtype0x81() {
+        val bytes = intArrayOf(0x81, 0x01, 'x'.code, 0x04, 1, 0, 0, 0, 0, 0, 0, 0, 0x00)
         assertEquals(SnowedValue.Object(mapOf("x" to SnowedValue.Int64(1))), decode(*bytes))
+    }
+    @Test fun unknownObjectSubtype0x8F() {
+        // The top of the Object range (§4.3); 0x90 is the first reserved byte.
+        assertEquals(SnowedValue.Object(emptyMap()), decode(0x8F, 0x00))
+    }
+    @Test fun baseTypeClassification() {
+        assertEquals(0x80, SnowedReader.baseType(0x8F))
+        for (b in 0x90..0xFE) assertEquals(SnowedReader.RESERVED, SnowedReader.baseType(b), "0x${b.toString(16)}")
+        assertEquals(0xFF, SnowedReader.baseType(0xFF))
+    }
+}
+
+// ── Reserved type bytes (§4.5) ────────────────────────────────────────────────
+
+@Serializable
+data class PointWithExtra(val x: Long)
+
+class ReservedTypeByteTest {
+    private fun decode(vararg bytes: Int): SnowedValue =
+        SnowedReader(bytes.map { it.toByte() }.toByteArray()).readRoot()
+
+    private fun assertReserved(vararg bytes: Int) {
+        val e = assertFailsWith<SnowedDecodeException> { decode(*bytes) }
+        assertTrue("Reserved" in (e.message ?: ""), e.message)
+    }
+
+    @Test fun atRoot() {
+        assertReserved(0x90)
+        assertReserved(0xC0, 0x00) // used to parse as an empty Object
+        assertReserved(0xFE)
+    }
+    @Test fun asArrayElement() {
+        assertReserved(0x40, 0x90, 0xFF)
+        assertReserved(0x40, 0x03, 0xC0, 0x00, 0xFF)
+        assertReserved(0x40, 0xFE, 0xFF)
+    }
+    @Test fun asObjectValue() {
+        assertReserved(0x80, 0x01, 'x'.code, 0x90, 0x00)
+        assertReserved(0x80, 0x01, 'x'.code, 0xC0, 0x00, 0x00)
+        assertReserved(0x80, 0x01, 'x'.code, 0xFE, 0x00)
+    }
+    @Test fun inKeyValueArrayPair() {
+        // 0x41 [ {k: <reserved>, v: true} ] and [ {k: true, v: <reserved>} ]
+        assertReserved(0x41, 0x80, 0x01, 'k'.code, 0xC0, 0x00, 0x01, 'v'.code, 0x03, 0x00, 0xFF)
+        assertReserved(0x41, 0x80, 0x01, 'k'.code, 0x03, 0x01, 'v'.code, 0xFE, 0x00, 0xFF)
+    }
+    @Test fun inIgnoredFieldOfTypedDecode() {
+        // {x: 1, y: 0xC0 0x00}: y is not a property, and unknown keys are ignored by default,
+        // but the reserved byte still fails the decode.
+        val bytes = intArrayOf(0x80, 0x01, 'x'.code, 0x04, 1, 0, 0, 0, 0, 0, 0, 0,
+            0x01, 'y'.code, 0xC0, 0x00, 0x00).map { it.toByte() }.toByteArray()
+        val f = SnowedFormat { unknownKeys = UnknownKeyHandling.Ignore }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<PointWithExtra>(bytes) }
+        // Same document without the extra field decodes.
+        assertEquals(PointWithExtra(1), f.decodeFromByteArray<PointWithExtra>(bytes.copyOfRange(0, 12) + byteArrayOf(0)))
+    }
+    @Test fun reservedRangeKeyLengthIsStillAKeyLength() {
+        // 0xC0 in key-length position: a 192-byte key (§4.5, §6).
+        val key = "k".repeat(192)
+        val bytes = intArrayOf(0x80, 0xC0) + key.map { it.code }.toIntArray() + intArrayOf(0x03, 0x00)
+        assertEquals(SnowedValue.Object(mapOf(key to SnowedValue.Bool(true))), decode(*bytes))
     }
 }
 

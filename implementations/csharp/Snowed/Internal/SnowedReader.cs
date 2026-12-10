@@ -131,6 +131,7 @@ internal sealed class SnowedReader
         {
             byte next = ReadByte();
             if (next == 0xFF) break;                                    // Sentinel
+            if (IsReserved(next)) throw ReservedTypeByte(next);
             if (next < 0x80)
                 throw Corrupted($"Key-Value Array element must be a pair Object, found type byte 0x{next:X2} (§5.11.1)");
             var (key, value) = ReadPair();
@@ -182,7 +183,19 @@ internal sealed class SnowedReader
         return $"{v.GetType().Name} {(text.Length <= 40 ? text : text[..40] + "…")}";
     }
 
-    // Dispatch on an already-consumed type byte.
+    /// <summary>
+    /// Type bytes 0x90–0xFE are reserved (§4.5): they belong to no base type and are never rounded
+    /// down, so a reserved byte in value position is a decode error. Key-length position is not
+    /// a type byte and is unaffected.
+    /// </summary>
+    internal static bool IsReserved(byte typeByte) => typeByte is >= 0x90 and <= 0xFE;
+
+    private static SnowedException ReservedTypeByte(byte typeByte)
+        => Corrupted($"Reserved type byte 0x{typeByte:X2} (0x90–0xFE are reserved, §4.5)");
+
+    // Dispatch on an already-consumed type byte. Unknown bytes round down to their base type
+    // (§4.4): 0x00–0x03 Null, 0x04–0x07 Int64, 0x08–0x0F Float64, 0x10–0x3F Binary,
+    // 0x40–0x7F Array, 0x80–0x8F Object. 0x90–0xFE are reserved (§4.5); 0xFF is the Sentinel.
     private SnowedValue ReadValueWithTypeByte(byte typeByte)
     {
         if (typeByte <= 0x01) return SnowedNull.Instance;
@@ -216,10 +229,11 @@ internal sealed class SnowedReader
             };
         }
 
-        if (typeByte == 0xFF) throw Corrupted("Unexpected Sentinel (0xFF) in value position");
         if (typeByte == 0x41) return ReadKeyValueArray();
         if (typeByte <= 0x7F) return ReadArray();                       // Array (incl. unknown subtypes)
-        return ReadObject();
+        if (typeByte <= 0x8F) return ReadObject();                      // Object (incl. unknown subtypes)
+        if (typeByte == 0xFF) throw Corrupted("Unexpected Sentinel (0xFF) in value position");
+        throw ReservedTypeByte(typeByte);                               // 0x90–0xFE (§4.5)
     }
 
     // ── Primitives ────────────────────────────────────────────────────────

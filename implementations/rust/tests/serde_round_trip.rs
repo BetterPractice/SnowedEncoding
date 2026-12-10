@@ -765,6 +765,64 @@ fn ignored_field_skipped() {
     assert_eq!(back, Partial { x: 1, y: 2 });
 }
 
+// ── Reserved type bytes 0x90–0xFE (§4.5) ─────────────────────────────────────
+
+#[test]
+fn reserved_type_is_rejected_by_typed_decoder() {
+    use std::collections::BTreeMap;
+    for b in [0x90u8, 0xC0, 0xFE] {
+        // At the root, whatever the target type.
+        assert!(from_bytes::<i64>(&[b, 0x00]).is_err());
+        assert!(from_bytes::<Partial>(&[b, 0x00]).is_err());
+        assert!(from_bytes::<BTreeMap<String, i64>>(&[b, 0x00]).is_err());
+        assert!(from_bytes::<Option<i64>>(&[b, 0x00]).is_err());
+        // Inside an Array.
+        assert!(from_bytes::<Vec<i64>>(&[0x40, b, 0x00, 0xFF]).is_err());
+        // As a known field's value.
+        let mut bytes = vec![0x80u8, 0x01, b'x', b, 0x00];
+        bytes.extend_from_slice(&[0x01, b'y', 0x04]);
+        bytes.extend_from_slice(&2i64.to_le_bytes());
+        bytes.push(0x00);
+        assert!(from_bytes::<Partial>(&bytes).is_err());
+    }
+}
+
+#[test]
+fn reserved_type_in_skipped_field_is_rejected() {
+    // {"x": 1, "y": 2, "extra": <0xC0 0x00>}: "extra" is unknown to Partial
+    // and skipped, but the reserved byte isn't rounded down to an Object.
+    for b in [0x90u8, 0xC0, 0xFE] {
+        let mut bytes = vec![0x80u8, 0x01, b'x', 0x04];
+        bytes.extend_from_slice(&1i64.to_le_bytes());
+        bytes.extend_from_slice(&[0x01, b'y', 0x04]);
+        bytes.extend_from_slice(&2i64.to_le_bytes());
+        bytes.push(5);
+        bytes.extend_from_slice(b"extra");
+        bytes.extend_from_slice(&[b, 0x00]);
+        bytes.push(0x00);
+        let err = from_bytes::<Partial>(&bytes).unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
+    }
+}
+
+#[test]
+fn reserved_range_key_length_in_typed_decoder() {
+    // A 192-byte (0xC0) key decodes, as a map key and as a skipped field.
+    use std::collections::BTreeMap;
+    let key = "k".repeat(0xC0);
+    let mut bytes = vec![0x80u8, 0xC0];
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.push(0x04);
+    bytes.extend_from_slice(&7i64.to_le_bytes());
+    bytes.push(0x00);
+    let map: BTreeMap<String, i64> = from_bytes(&bytes).unwrap();
+    assert_eq!(map, BTreeMap::from([(key.clone(), 7)]));
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Empty {}
+    assert_eq!(from_bytes::<Empty>(&bytes).unwrap(), Empty {});
+}
+
 // ── Interop: serde output matches SnowedValue encode output ───────────────────
 
 #[test]

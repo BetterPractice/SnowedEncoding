@@ -98,8 +98,8 @@
     },
     {
       "name": "unknown_object_range",
-      "description": "0xC0 rounds down to Object",
-      "hex": "C0 01 78 04 01 00 00 00 00 00 00 00 00",
+      "description": "0x81 rounds down to Object",
+      "hex": "81 01 78 04 01 00 00 00 00 00 00 00 00",
       "decoded": {
         "type": "object",
         "value": {
@@ -113,8 +113,8 @@
     },
     {
       "name": "unknown_object_range_top",
-      "description": "0xFE rounds down to Object",
-      "hex": "FE 00",
+      "description": "0x8F rounds down to Object",
+      "hex": "8F 00",
       "decoded": {
         "type": "object",
         "value": {}

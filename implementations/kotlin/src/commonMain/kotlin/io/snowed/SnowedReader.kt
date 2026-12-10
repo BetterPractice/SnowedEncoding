@@ -64,7 +64,9 @@ internal class SnowedReader(
     fun readValue(): SnowedValue = readValueWithType(source.readByte())
 
     // 0x41 (Key-Value Array) is a defined Array subtype with its own rules, so it's matched
-    // before rounding down to the base type.
+    // before rounding down to the base type. Every value-type byte (root, Array element,
+    // Object value, Key-Value Array pair) comes through here, so this is where reserved
+    // bytes (0x90–0xFE, §4.5) are rejected.
     private fun readValueWithType(typeByte: Int): SnowedValue = when (if (typeByte == 0x41) 0x41 else baseType(typeByte)) {
         0x00 -> when (typeByte) {
             0x02 -> SnowedValue.Bool(false)
@@ -158,6 +160,9 @@ internal class SnowedReader(
             }
             SnowedValue.Object(entries)
         }
+        RESERVED -> throw SnowedDecodeException(
+            "Reserved type byte 0x${typeByte.toString(16).uppercase()} (0x90–0xFE are reserved, §4.5)"
+        )
         else -> throw SnowedDecodeException("Unexpected Sentinel (0xFF) in value position")
     }
 
@@ -186,14 +191,22 @@ internal class SnowedReader(
     private fun readLengthPrefixedString(what: String): String = decodeUtf8(readLengthPrefixedBytes(), what)
 
     companion object {
-        /** §4.4 — round down to nearest base type. */
+        /** [baseType]'s result for a reserved type byte (0x90–0xFE, §4.5): no base type. */
+        const val RESERVED = -1
+
+        /**
+         * §4.3–§4.5: the base type whose range holds type byte [b] (an unknown subtype rounds
+         * down to it), [RESERVED] for 0x90–0xFE, which are never rounded down, or 0xFF for the
+         * Sentinel. Only for value-type position: a key length (§6) is a plain byte count.
+         */
         fun baseType(b: Int): Int = when {
             b <= 0x03 -> 0x00
             b <= 0x07 -> 0x04
             b <= 0x0F -> 0x08
             b <= 0x3F -> 0x10
             b <= 0x7F -> 0x40
-            b <= 0xFE -> 0x80
+            b <= 0x8F -> 0x80
+            b <= 0xFE -> RESERVED
             else      -> 0xFF
         }
     }

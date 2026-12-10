@@ -94,6 +94,13 @@ class StreamingTest {
         assertEquals(p, f.decodeFrom<Packet>(ByteArrayInputStream(f.encodeToByteArray(p))))
     }
 
+    @Test fun reservedTypeByteFromStream() {
+        fun decode(vararg b: Int) = f.decodeFrom<SnowedValue>(ByteArrayInputStream(ByteArray(b.size) { b[it].toByte() }))
+        assertFailsWith<SnowedDecodeException> { decode(0xC0, 0x00) }       // §4.5; once an empty Object
+        assertFailsWith<SnowedDecodeException> { decode(0x40, 0x90, 0xFF) } // in an Array
+        assertFailsWith<SnowedDecodeException> { decode(0x80, 0x01, 'x'.code, 0xFE, 0x00) } // Object value
+    }
+
     @Test fun badLengthsFromStream() {
         fun decode(vararg b: Int) = f.decodeFrom<SnowedValue>(ByteArrayInputStream(ByteArray(b.size) { b[it].toByte() }))
         // Hostile length (Int.MAX_VALUE) with 3 bytes behind it: EOF, not a 2 GB allocation.

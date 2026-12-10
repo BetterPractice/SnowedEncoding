@@ -15,7 +15,7 @@ When adding new features or types, prefer writing spec/documentation first, then
 
 ## Type System
 
-Base types define the parsing layout. Unknown type bytes round down to the nearest **base type** — not the nearest known type. Example: 0x0A → Float64 (0x08), not DateTime (0x09).
+Base types define the parsing layout. Unknown type bytes round down to the nearest **base type** — not the nearest known type. Example: 0x0A → Float64 (0x08), not DateTime (0x09). Reserved bytes 0x90–0xFE never round down: they are a decode error (§4.5).
 
 | Byte | Type | Notes |
 |------|------|-------|
@@ -32,7 +32,8 @@ Base types define the parsing layout. Unknown type bytes round down to the neare
 | 0x13 | UUID | Binary subtype — length byte 0x10 + 16 bytes, RFC 4122 byte order (big-endian throughout) |
 | 0x40 | Array | Base type — terminated by Sentinel (0xFF) |
 | 0x41 | Key-Value Array | Array subtype — maps: elements are `{k, v}` pair Objects; keys keep their type; duplicate keys are a decode error. Every map/dictionary is written as this (Python: only non-`str`-keyed dicts and `snowed.Map`) |
-| 0x80 | Object | Base type — records (structs/classes); terminated by zero-length key or Sentinel in value position. Map decoders also read Objects; record decoders also read String-keyed Key-Value Arrays |
+| 0x80 | Object | Base type (range 0x80–0x8F) — records (structs/classes); terminated by zero-length key or Sentinel in value position. Map decoders also read Objects; record decoders also read String-keyed Key-Value Arrays |
+| 0x90–0xFE | Reserved | Decode error wherever a value is expected; encoders never write them; in key-length position they are ordinary key lengths (§4.5) |
 | 0xFF | Sentinel | Only appears in value position; 0xFF in key-length position = valid 255-byte key |
 
 ## Object Key Encoding
@@ -120,7 +121,7 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `snowed.UUID` type ([16]byte); `ParseUUID` accepts hyphenated and unhyphenated forms
 - `time.Time` maps to DateTime (0x09); always encoded/decoded as UTC
 - Map/object keys sorted deterministically before writing
-- Forward compatibility: unknown subtype bytes round down to base type (per §4.4)
+- Forward compatibility: unknown subtype bytes round down to base type (per §4.4); reserved 0x90–0xFE is a decode error (§4.5)
 
 ### Kotlin
 - KMP (Kotlin Multiplatform) — `commonMain` / `commonTest` + `jvmMain` / `jvmTest`; Kotlin 2.4.21, kotlinx-serialization 1.13.0, Gradle 9.9.3 (matches NoteBlock Android)

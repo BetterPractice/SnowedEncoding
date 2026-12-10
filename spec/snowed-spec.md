@@ -16,7 +16,7 @@ Snowed is a self-describing binary data serialization format designed for encodi
 - **Self-describing** — No external schema is required. Type information is embedded in the encoding.
 - **Native DateTime** — A dedicated DateTime type eliminates the fragile convention of encoding dates as strings.
 - **Streaming-friendly** — A complete value can be read from a stream without prior knowledge of total document length.
-- **Forward-compatible** — Parsers encountering unknown type bytes degrade gracefully by treating them as their nearest known base type.
+- **Forward-compatible** — Parsers encountering unknown type bytes degrade gracefully by treating them as their nearest known base type. A reserved block of type bytes is kept for future layouts (§4.5).
 - **Zero dependencies** — Implementations require only the host language's standard library.
 
 ---
@@ -100,11 +100,12 @@ Every Snowed value begins with a single **type indicator byte** that identifies 
 | 64      | 0x40 | Array         | Base type          |
 | 65      | 0x41 | Key-Value Array | Subtype of Array |
 | 128     | 0x80 | Object        | Base type          |
+| 144–254 | 0x90–0xFE | *Reserved* | Decode error (§4.5) |
 | 255     | 0xFF | Sentinel      | Base type          |
 
 ### 4.3 Base Types and Subtype Ranges
 
-A **base type** defines a **parsing layout** — how many bytes to read and how to interpret them. Every type indicator byte belongs to exactly one base type's range. Defined subtypes (such as DateTime and String) share their base type's binary layout; they extend or constrain its semantics.
+A **base type** defines a **parsing layout** — how many bytes to read and how to interpret them. Every type indicator byte outside the reserved range (§4.5) belongs to exactly one base type's range. Defined subtypes (such as DateTime and String) share their base type's binary layout; they extend or constrain its semantics.
 
 | Base Type | Hex  | Range         | Layout                                     |
 |-----------|------|---------------|--------------------------------------------|
@@ -113,16 +114,17 @@ A **base type** defines a **parsing layout** — how many bytes to read and how 
 | Float64   | 0x08 | 0x08–0x0F     | 1-byte indicator + 8 bytes (IEEE 754)      |
 | Binary    | 0x10 | 0x10–0x3F     | 1-byte indicator + varuint length + N bytes |
 | Array     | 0x40 | 0x40–0x7F     | 1-byte indicator + elements + Sentinel     |
-| Object    | 0x80 | 0x80–0xFE     | 1-byte indicator + key-value pairs + terminator |
+| Object    | 0x80 | 0x80–0x8F     | 1-byte indicator + key-value pairs + terminator |
+| *Reserved* | —   | 0x90–0xFE     | None; decode error (§4.5)                  |
 | Sentinel  | 0xFF | 0xFF          | 1 byte (type indicator only)               |
 
 > **Note on Booleans:** Boolean False (0x02) and Boolean True (0x03) fall within the Null base range (0x00–0x03) but are fully specified single-byte values. A compliant parser handles them explicitly before applying the base-type round-down rule.
 
 ### 4.4 Forward Compatibility
 
-When a parser encounters a type indicator byte that is **not** in the defined type table (§4.2), it **rounds down to the nearest base type** and parses the value using that base type's layout. The value is returned typed as the base type.
+When a parser encounters a type indicator byte that is **not** in the defined type table (§4.2) and is not reserved (§4.5), it **rounds down to the nearest base type** and parses the value using that base type's layout. The value is returned typed as the base type.
 
-**Algorithm:** Given an unknown type byte X, the applicable base type B is the largest value in `{0x00, 0x04, 0x08, 0x10, 0x40, 0x80, 0xFF}` such that B ≤ X.
+**Algorithm:** Given an unknown type byte X outside 0x90–0xFE, the applicable base type B is the largest value in `{0x00, 0x04, 0x08, 0x10, 0x40, 0x80}` such that B ≤ X. (0xFF is the Sentinel, which is defined, so it never reaches this rule.)
 
 **Examples:**
 
@@ -133,9 +135,20 @@ When a parser encounters a type indicator byte that is **not** in the defined ty
 | 0x0A | Float64 (0x08) | Read 8 bytes; return as Float64 |
 | 0x14 | Binary (0x10) | Read varuint length, then that many bytes; return as Binary |
 | 0x42 | Array (0x40) | Read elements until Sentinel; return as Array |
-| 0xC0 | Object (0x80) | Read key-value pairs until terminator; return as Object |
+| 0x81 | Object (0x80) | Read key-value pairs until terminator; return as Object |
+| 0xC0 | *None* — reserved | Decode error (§4.5) |
 
 **Defined subtypes and older parsers:** A parser that does not implement UInt64 (0x05) will parse it as Int64 — values ≤ Int64 max are preserved correctly; larger values will appear as negative numbers. A parser that does not implement DateTime (0x09) will parse it as Float64 — the raw millisecond value is preserved. A parser that does not implement String (0x11), Decimal (0x12), or UUID (0x13) will parse them as Binary — the raw bytes are preserved and remain decodeable.
+
+### 4.5 Reserved Type Bytes
+
+Type bytes **0x90–0xFE** are reserved for future types whose layout doesn't match any base type. They belong to no base type and are never rounded down.
+
+- **Encoders** must never write a reserved type byte.
+- **Decoders** must fail with a decode error when they read a reserved type byte wherever a value is expected: the root, an Array element, an Object value, or a Key-Value Array key or value.
+- **Key-length position is not affected.** A byte from 0x90 to 0xFE read where an Object key length is expected is a key length (144–254 bytes), as in §6.
+
+> **Rationale:** A future type in this range would have a layout that no current parser knows, so a parser can't tell where the value ends and can't skip it. Failing is the only safe behavior. A future type that shares an existing layout goes in that base type's subtype range instead, where older parsers degrade gracefully (§4.4). The Binary range (0x14–0x3F) holds any future type that can be written as a length and a payload.
 
 ---
 
@@ -537,7 +550,7 @@ A conformant Snowed implementation must:
 1. Correctly encode and decode all types defined in §4.2, including writing maps as Key-Value Arrays and records as Objects (§5.11.1).
 2. Use **little-endian** byte order for all fixed-width multi-byte values: Int64, UInt64, Float64 and DateTime.
 3. Write Binary-family lengths as minimal `varuint`s, and reject non-minimal, overflowing or truncated `varuint`s when decoding (§3.3).
-4. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout.
+4. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout. Fail on a **reserved type byte** (0x90–0xFE, §4.5).
 5. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
 6. Validate that **String values** (0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
 7. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
@@ -568,7 +581,8 @@ A conformant Snowed implementation must:
 0x41        Key-Value Array
 0x42–0x7F   (unknown — Array range, parse as Array)
 0x80        Object
-0x81–0xFE   (unknown — Object range, parse as Object)
+0x81–0x8F   (unknown — Object range, parse as Object)
+0x90–0xFE   (reserved — decode error, §4.5)
 0xFF        Sentinel
 ```
 

@@ -2,6 +2,7 @@ package snowed_test
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
@@ -725,6 +726,120 @@ func TestForwardCompatUnknownBinarySubtype(t *testing.T) {
 	mustUnmarshal(t, data, &v)
 	if v.Type != snowed.TypeBinary || string(v.Binary) != "test" {
 		t.Errorf("unexpected value: %+v", v)
+	}
+}
+
+func TestForwardCompatUnknownArraySubtype(t *testing.T) {
+	// 0x42 → Array
+	var v snowed.Value
+	mustUnmarshal(t, []byte{0x42, 0x00, 0xFF}, &v)
+	if v.Type != snowed.TypeArray || len(v.Array) != 1 || v.Array[0].Type != snowed.TypeNull {
+		t.Errorf("unexpected value: %+v", v)
+	}
+}
+
+func TestForwardCompatUnknownObjectSubtype(t *testing.T) {
+	// 0x81 and 0x8F → Object (the top of the Object range, §4.3)
+	for _, tb := range []byte{0x81, 0x8F} {
+		var v snowed.Value
+		mustUnmarshal(t, []byte{tb, 0x01, 'a', 0x00, 0x00}, &v)
+		if v.Type != snowed.TypeObject || len(v.Object) != 1 || v.Object["a"].Type != snowed.TypeNull {
+			t.Errorf("0x%02X: unexpected value: %+v", tb, v)
+		}
+	}
+}
+
+// ── Reserved type bytes (§4.5) ───────────────────────────────────────────────
+
+var reservedTypeBytes = []byte{0x90, 0xC0, 0xFE}
+
+func expectUnmarshalError(t *testing.T, name string, data []byte, dst any) {
+	t.Helper()
+	if err := snowed.Unmarshal(data, dst); err == nil {
+		t.Errorf("%s (% X): expected a decode error, got none", name, data)
+	} else if !strings.Contains(err.Error(), "reserved type byte") {
+		t.Errorf("%s (% X): expected a reserved type byte error, got %v", name, data, err)
+	}
+}
+
+func TestReservedTypeByteIsDecodeError(t *testing.T) {
+	for _, tb := range reservedTypeBytes {
+		// An 0x00 after the reserved byte would have parsed as an empty
+		// Object when 0x90–0xFE were Object subtypes.
+		cases := map[string][]byte{
+			"root":                          {tb, 0x00},
+			"array element":                 {0x40, tb, 0x00, 0xFF},
+			"object value":                  {0x80, 0x01, 'a', tb, 0x00, 0x00},
+			"kv array key":                  {0x41, 0x80, 0x01, 'k', tb, 0x00, 0x01, 'v', 0x00, 0x00, 0xFF},
+			"kv array value":                {0x41, 0x80, 0x01, 'k', 0x00, 0x01, 'v', tb, 0x00, 0x00, 0xFF},
+			"kv array element":              {0x41, tb, 0x00, 0xFF},
+			"unknown array subtype element": {0x42, tb, 0x00, 0xFF},
+		}
+		for name, data := range cases {
+			var v snowed.Value
+			expectUnmarshalError(t, name, data, &v)
+			var a any
+			expectUnmarshalError(t, name+" (any)", data, &a)
+		}
+	}
+}
+
+func TestReservedTypeByteInSkippedStructField(t *testing.T) {
+	type rec struct {
+		A int64 `snowed:"a"`
+	}
+	for _, tb := range reservedTypeBytes {
+		// Field "b" is unknown to rec, so a typed decoder skips it; the
+		// reserved byte still has no layout, so it is an error.
+		data := []byte{0x80,
+			0x01, 'a', 0x04, 1, 0, 0, 0, 0, 0, 0, 0,
+			0x01, 'b', tb, 0x00,
+			0x00}
+		var r rec
+		expectUnmarshalError(t, "skipped field", data, &r)
+		var s []rec
+		expectUnmarshalError(t, "skipped field in slice", append(append([]byte{0x40}, data...), 0xFF), &s)
+	}
+}
+
+func TestReservedTypeByteStreamingDecoder(t *testing.T) {
+	dec := snowed.NewDecoder(bytes.NewReader([]byte{0x40, 0xC0, 0x00, 0xFF}))
+	var v snowed.Value
+	if err := dec.Decode(&v); err == nil {
+		t.Error("expected a decode error from the streaming Decoder")
+	}
+}
+
+func TestReservedRangeKeyLengthStillDecodes(t *testing.T) {
+	// 0x90–0xFE in key-length position are key lengths (§4.5, §6).
+	for _, n := range []int{0x90, 0xC0, 0xFE} {
+		key := strings.Repeat("k", n)
+		data := append([]byte{0x80, byte(n)}, key...)
+		data = append(data, 0x03, 0x00)
+		var v snowed.Value
+		mustUnmarshal(t, data, &v)
+		if v.Type != snowed.TypeObject || len(v.Object) != 1 || !v.Object[key].Bool {
+			t.Errorf("%d-byte key: unexpected value: %+v", n, v)
+		}
+		var m map[string]bool
+		mustUnmarshal(t, data, &m)
+		if !m[key] {
+			t.Errorf("%d-byte key into map: %v", n, m)
+		}
+	}
+}
+
+func TestEncoderRejectsReservedValueType(t *testing.T) {
+	for _, tb := range reservedTypeBytes {
+		if _, err := snowed.Marshal(snowed.Value{Type: snowed.ValueType(tb)}); err == nil {
+			t.Errorf("Value with Type 0x%02X: expected an encode error", tb)
+		}
+		if _, err := snowed.Marshal(&rawMarshaler{[]byte{tb, 0x00}}); err == nil {
+			t.Errorf("Marshaler writing 0x%02X: expected an encode error", tb)
+		}
+		if _, err := snowed.Marshal([]rawMarshaler{{[]byte{0x40, tb, 0x00, 0xFF}}}); err == nil {
+			t.Errorf("Marshaler writing nested 0x%02X: expected an encode error", tb)
+		}
 	}
 }
 

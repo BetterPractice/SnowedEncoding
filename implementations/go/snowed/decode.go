@@ -222,8 +222,8 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 		}
 		return ArrayValue(elems), nil
 
-	// ── Object family (0x80–0xFE) ────────────────────────────────────────────
-	case tb >= 0x80 && tb <= 0xFE:
+	// ── Object family (0x80–0x8F) ────────────────────────────────────────────
+	case isObjectType(tb):
 		if err := r.enter(); err != nil {
 			return Value{}, err
 		}
@@ -292,6 +292,10 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 		}
 		return ObjectValue(m), nil
 
+	// ── Reserved (0x90–0xFE) ─────────────────────────────────────────────────
+	case isReservedType(tb):
+		return Value{}, &unmarshalError{fmt.Sprintf("reserved type byte 0x%02X", tb)}
+
 	// ── Sentinel (0xFF) ──────────────────────────────────────────────────────
 	case tb == 0xFF:
 		return Value{}, &unmarshalError{"unexpected sentinel (0xFF) in value position"}
@@ -299,6 +303,17 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 
 	return Value{}, &unmarshalError{fmt.Sprintf("unhandled type byte 0x%02X", tb)}
 }
+
+// isObjectType reports whether tb is in the Object base type's range
+// (0x80–0x8F, §4.3); unknown subtypes 0x81–0x8F round down to Object.
+func isObjectType(tb byte) bool { return tb >= 0x80 && tb <= 0x8F }
+
+// isReservedType reports whether tb is a reserved type byte (0x90–0xFE,
+// §4.5). Reserved bytes belong to no base type and are never rounded down:
+// one in value position is a decode error. In key-length position the same
+// bytes are ordinary key lengths, which is why only value-dispatch paths
+// call this.
+func isReservedType(tb byte) bool { return tb >= 0x90 && tb <= 0xFE }
 
 // decodeKeyValueArray reads the pairs of a Key-Value Array (§5.11.1) after
 // its 0x41 type byte. Every element must be a pair Object with exactly the
@@ -319,7 +334,10 @@ func decodeKeyValueArray(r *reader) (Value, error) {
 		if next == 0xFF {
 			break
 		}
-		if next < 0x80 || next > 0xFE {
+		if isReservedType(next) {
+			return Value{}, &unmarshalError{fmt.Sprintf("Key-Value Array element %d has reserved type byte 0x%02X", len(pairs), next)}
+		}
+		if !isObjectType(next) {
 			return Value{}, &unmarshalError{fmt.Sprintf("Key-Value Array element %d is not an Object (type byte 0x%02X)", len(pairs), next)}
 		}
 		p, err := decodePair(r)

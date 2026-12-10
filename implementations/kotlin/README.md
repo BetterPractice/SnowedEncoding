@@ -501,7 +501,7 @@ decode the `"type"` key first and switch on it.
 | Exception | Thrown when |
 |---|---|
 | `SnowedEncodeException` | Encoding fails, e.g. an empty key or one over 255 bytes, a lone surrogate in a string, a custom serializer that writes no value |
-| `SnowedDecodeException` | Decoding fails, e.g. invalid UTF-8, unexpected EOF, trailing bytes, a type mismatch or out-of-range number, an invalid decimal, an unknown key with `Error` handling, depth exceeded |
+| `SnowedDecodeException` | Decoding fails, e.g. invalid UTF-8, unexpected EOF, trailing bytes, a type mismatch or out-of-range number, an invalid decimal, a reserved type byte (0x90–0xFE), an unknown key with `Error` handling, depth exceeded |
 
 Both extend `SnowedException`, which extends kotlinx's `SerializationException`.
 `catch (e: SerializationException)` therefore catches every failure, including

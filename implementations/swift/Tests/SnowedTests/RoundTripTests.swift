@@ -482,6 +482,62 @@ struct RoundTripTests {
         #expect(try decoder.decode(from: Data(bytes)) == .binary(Data([0xAB, 0xCD])))
     }
 
+    @Test(arguments: [UInt8(0x81), 0x8F])
+    func unknownObjectSubtypeParsedAsObject(typeByte: UInt8) throws {
+        let bytes: [UInt8] = [typeByte, 0x01, 0x61, 0x03, 0x00]
+        #expect(try decoder.decode(from: Data(bytes)) == .object(["a": .bool(true)]))
+    }
+
+    // MARK: - Reserved type bytes (§4.5)
+
+    @Test(arguments: [UInt8(0x90), 0xC0, 0xFE])
+    func reservedTypeByteAtRootFails(typeByte: UInt8) {
+        // 0xC0 0x00 used to round down to an empty Object.
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data([typeByte, 0x00])) }
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data([typeByte])) }
+    }
+
+    @Test(arguments: [UInt8(0x90), 0xC0, 0xFE])
+    func reservedTypeByteInArrayFails(typeByte: UInt8) {
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(from: Data([0x40, 0x00, typeByte, 0x00, 0xFF]))
+        }
+    }
+
+    @Test(arguments: [UInt8(0x90), 0xC0, 0xFE])
+    func reservedTypeByteAsObjectValueFails(typeByte: UInt8) {
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(from: Data([0x80, 0x01, 0x61, typeByte, 0x00, 0x00]))
+        }
+    }
+
+    @Test(arguments: [UInt8(0x90), 0xC0, 0xFE])
+    func reservedTypeByteInKeyValueArrayFails(typeByte: UInt8) {
+        // {k: <reserved>, v: null}
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(from: Data([0x41, 0x80, 0x01, 0x6B, typeByte, 0x00, 0x01, 0x76, 0x00, 0x00, 0xFF]))
+        }
+    }
+
+    struct OnlyA: Codable, Equatable { var a: Int }
+
+    @Test(arguments: [UInt8(0x90), 0xC0, 0xFE])
+    func reservedTypeByteInSkippedFieldFails(typeByte: UInt8) {
+        // Field "z" is unknown to OnlyA, but its value still has to be parsed.
+        var bytes: [UInt8] = [0x80, 0x01, 0x61, 0x04]
+        bytes += withUnsafeBytes(of: Int64(1).littleEndian) { Array($0) }
+        bytes += [0x01, 0x7A, typeByte, 0x00, 0x00]
+        #expect(throws: DecodingError.self) { try decoder.decode(OnlyA.self, from: Data(bytes)) }
+    }
+
+    @Test func keyLengthInReservedRangeStillDecodes() throws {
+        // 0xC0 in key-length position is a 192-byte key, not a type byte.
+        let key = String(repeating: "k", count: 192)
+        let bytes: [UInt8] = [0x80, 0xC0] + Array(key.utf8) + [0x03, 0x00]
+        #expect(try decoder.decode(from: Data(bytes)) == .object([key: .bool(true)]))
+        #expect([UInt8](try encoder.encode(SnowedValue.object([key: .bool(true)]))) == bytes)
+    }
+
     // MARK: - Object termination
 
     @Test func objectTerminatedByZeroLengthKey() throws {
