@@ -126,8 +126,26 @@ impl<'de> Deserializer<'de> {
         Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
     }
 
+    /// Reads a Binary-family length (`varuint`, §3.3), rejecting
+    /// non-minimal, overflowing and truncated encodings.
+    fn take_varuint(&mut self) -> Result<u64, DeError> {
+        use crate::varuint::VarUintError;
+        let (value, used) = crate::varuint::read(self.buf).map_err(|e| {
+            DeError(
+                match e {
+                    VarUintError::Truncated => "unexpected EOF",
+                    VarUintError::NonMinimal => "non-minimal varuint length",
+                    VarUintError::Overflow => "varuint length overflows u64",
+                }
+                .to_string(),
+            )
+        })?;
+        self.buf = &self.buf[used..];
+        Ok(value)
+    }
+
     fn take_bytes(&mut self) -> Result<&'de [u8], DeError> {
-        let len = self.take_le64()?;
+        let len = self.take_varuint()?;
         let len = usize::try_from(len)
             .map_err(|_| DeError("length overflow".to_string()))?;
         self.take(len)
@@ -335,10 +353,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 if b != 0x13 {
                     return Err(DeError(format!("expected UUID (0x13), got 0x{:02X}", b)));
                 }
-                let bytes = self.take_bytes()?;
-                if bytes.len() != 16 {
-                    return Err(DeError(format!("UUID must be 16 bytes, got {}", bytes.len())));
+                let len = self.take_varuint()?;
+                if len != 16 {
+                    return Err(DeError(format!("UUID must be 16 bytes, got {}", len)));
                 }
+                let bytes = self.take(16)?;
                 visitor.visit_borrowed_bytes(bytes)
             }
             DATETIME_TOKEN => {

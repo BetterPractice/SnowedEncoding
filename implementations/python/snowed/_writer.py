@@ -15,6 +15,7 @@ from ._types import (
     _SVBinary, _SVStr, _SVDecimal, _SVUuid, _SVArray, _SVObject,
     _SVKeyValueArray,
 )
+from ._varuint import encode_varuint
 
 
 def _check_depth(depth: int, max_depth: int) -> None:
@@ -73,13 +74,13 @@ class SnowedWriter:
 
     def write_binary(self, data: bytes) -> None:
         self._buf.append(0x10)
-        self._buf += struct.pack("<Q", len(data))
+        self._buf += encode_varuint(len(data))
         self._buf += data
 
     def write_string(self, value: str) -> None:
         encoded = value.encode("utf-8")
         self._buf.append(0x11)
-        self._buf += struct.pack("<Q", len(encoded))
+        self._buf += encode_varuint(len(encoded))
         self._buf += encoded
 
     def write_decimal(self, value: str) -> None:
@@ -96,14 +97,14 @@ class SnowedWriter:
             )
         encoded = canonical.encode("utf-8")
         self._buf.append(0x12)
-        self._buf += struct.pack("<Q", len(encoded))
+        self._buf += encode_varuint(len(encoded))
         self._buf += encoded
 
     def write_uuid(self, data: bytes) -> None:
         if len(data) != 16:
             raise SnowedEncodeError(f"UUID must be exactly 16 bytes, got {len(data)}")
         self._buf.append(0x13)
-        self._buf += struct.pack("<Q", 16)
+        self._buf += encode_varuint(16)
         self._buf += data
 
     # ── Structures ────────────────────────────────────────────────────────────

@@ -94,6 +94,15 @@ class StreamingTest {
         assertEquals(p, f.decodeFrom<Packet>(ByteArrayInputStream(f.encodeToByteArray(p))))
     }
 
+    @Test fun badLengthsFromStream() {
+        fun decode(vararg b: Int) = f.decodeFrom<SnowedValue>(ByteArrayInputStream(ByteArray(b.size) { b[it].toByte() }))
+        // Hostile length (Int.MAX_VALUE) with 3 bytes behind it: EOF, not a 2 GB allocation.
+        assertFailsWith<SnowedDecodeException> { decode(0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 1, 2, 3) }
+        assertFailsWith<SnowedDecodeException> { decode(0x10, 0x80) }       // truncated varuint
+        assertFailsWith<SnowedDecodeException> { decode(0x13, 0x90, 0x00) } // non-minimal
+        assertEquals(SnowedValue.Str("hi"), decode(0x11, 0x02, 'h'.code, 'i'.code))
+    }
+
     @Test fun ioExceptionsPropagateUnchanged() {
         val failingOut = object : OutputStream() {
             override fun write(b: Int) = throw IOException("connection reset")

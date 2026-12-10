@@ -71,8 +71,44 @@ func (r *reader) readBytes(n int) ([]byte, error) {
 	return b, nil
 }
 
+// readVaruint reads a minimal unsigned LEB128 integer (§3.3). It rejects
+// truncated input, encodings longer than 10 bytes or holding more than 64
+// bits, and non-minimal encodings (a final 0x00 byte after the first).
+// encoding/binary.Uvarint accepts non-minimal input, so it isn't used here.
+func (r *reader) readVaruint() (uint64, error) {
+	v, n, err := parseVaruint(r.data[r.pos:])
+	if err != nil {
+		return 0, err
+	}
+	r.pos += n
+	return v, nil
+}
+
+// parseVaruint decodes a varuint from the start of b, returning the value and
+// the number of bytes it occupies.
+func parseVaruint(b []byte) (uint64, int, error) {
+	var v uint64
+	for i := 0; i < binary.MaxVarintLen64; i++ {
+		if i >= len(b) {
+			return 0, 0, &unmarshalError{"unexpected end of input in varuint length"}
+		}
+		c := b[i]
+		if i == binary.MaxVarintLen64-1 && c > 0x01 {
+			return 0, 0, &unmarshalError{"varuint length overflows 64 bits"}
+		}
+		v |= uint64(c&0x7F) << (7 * i)
+		if c&0x80 == 0 {
+			if c == 0 && i > 0 {
+				return 0, 0, &unmarshalError{"non-minimal varuint length"}
+			}
+			return v, i + 1, nil
+		}
+	}
+	return 0, 0, &unmarshalError{"varuint length longer than 10 bytes"}
+}
+
 func (r *reader) readLengthPrefixed() ([]byte, error) {
-	lenVal, err := r.readLE64()
+	lenVal, err := r.readVaruint()
 	if err != nil {
 		return nil, err
 	}

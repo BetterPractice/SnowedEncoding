@@ -1,6 +1,6 @@
 # Snowed for Python
 
-A Python implementation of the [Snowed binary serialization format](../../spec/snowed-spec.md).
+A Python implementation of the [Snowed binary serialization format](../../spec/snowed-spec.md) (spec 0.4.0-draft).
 
 Requires Python 3.10+. No external dependencies.
 
@@ -255,6 +255,10 @@ Unknown type bytes are rounded down to the nearest base type per §4.4 of the sp
 | 0x14–0x3F | Binary |
 | 0x42–0x7F | Array (sentinel still terminates) |
 | 0x81–0xFE | Object |
+
+## Length Fields
+
+Binary, String, Decimal, UUID and unknown 0x14–0x3F values carry their payload length as a minimal unsigned LEB128 `varuint` (spec §3.3): 1 byte for lengths up to 127, 2 up to 16,383, at most 10. Encoding always writes the shortest form. Decoding raises `SnowedDecodeError` for a non-minimal length (such as `85 00` for 5), one above 2⁶⁴ − 1, one cut off by the end of input, or one longer than the remaining input. A UUID's length must be the single byte `0x10`.
 
 ---
 

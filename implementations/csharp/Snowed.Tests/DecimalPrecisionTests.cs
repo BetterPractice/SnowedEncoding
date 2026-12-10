@@ -1,5 +1,6 @@
 using System.Text;
 using Snowed;
+using Snowed.Internal;
 using Xunit;
 
 namespace Snowed.Tests;
@@ -126,7 +127,8 @@ public class DecimalPrecisionTests
     private static byte[] DecimalBytes(string payload)
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(payload);
-        return [0x12, .. BitConverter.GetBytes((ulong)utf8.Length), .. utf8];
+        Span<byte> len = stackalloc byte[VarUInt.MaxLength];
+        return [0x12, .. len[..VarUInt.Encode((ulong)utf8.Length, len)], .. utf8];
     }
 
     private static byte[] ObjectWithDecimal(string key, string payload)

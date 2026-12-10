@@ -8,6 +8,12 @@
 //! Snowed type system. Use [`encode`] to serialize and [`decode`] to
 //! deserialize.
 //!
+//! Implements spec v0.4.0-draft. Binary-family lengths (Binary, String,
+//! Decimal, UUID, and unknown 0x14–0x3F) are minimal unsigned LEB128
+//! `varuint`s (§3.3); decoding rejects a non-minimal, overflowing or
+//! truncated length with [`DecodeError::NonMinimalVarUint`],
+//! [`DecodeError::VarUintOverflow`] or [`DecodeError::UnexpectedEof`].
+//!
 //! # Maps and records (§5.11.1)
 //!
 //! An Object (0x80) is a record, whose keys are field names. A Key-Value
@@ -76,6 +82,7 @@ mod decode;
 mod encode;
 mod keys;
 mod value;
+mod varuint;
 
 pub use decode::{decode, decode_with_max_depth, DecodeError, DEFAULT_MAX_DEPTH};
 pub use encode::{encode, encode_with_max_depth, EncodeError};

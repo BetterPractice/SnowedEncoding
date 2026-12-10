@@ -53,8 +53,18 @@ func writeLE64(w io.Writer, v uint64) error {
 	return err
 }
 
+// writeVaruint writes v as a minimal unsigned LEB128 integer (§3.3), the
+// length field of the Binary family.
+func writeVaruint(w io.Writer, v uint64) error {
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], v)
+	_, err := w.Write(buf[:n])
+	return err
+}
+
+// writeBytesWithLength writes a varuint length followed by b (§5.7).
 func writeBytesWithLength(w io.Writer, b []byte) error {
-	if err := writeLE64(w, uint64(len(b))); err != nil {
+	if err := writeVaruint(w, uint64(len(b))); err != nil {
 		return err
 	}
 	_, err := w.Write(b)
@@ -125,7 +135,7 @@ func encodeValue(w *encodeState, v Value) error {
 		if err := writeByte(w, 0x13); err != nil {
 			return err
 		}
-		if err := writeLE64(w, 16); err != nil {
+		if err := writeVaruint(w, 16); err != nil {
 			return err
 		}
 		_, err := w.Write(v.UUID[:])
@@ -308,7 +318,7 @@ func encodeUUID(w io.Writer, u UUID) error {
 	if err := writeByte(w, 0x13); err != nil {
 		return err
 	}
-	if err := writeLE64(w, 16); err != nil {
+	if err := writeVaruint(w, 16); err != nil {
 		return err
 	}
 	_, err := w.Write(u[:])

@@ -123,15 +123,15 @@ class WireFormatTest {
     @Test fun wireUInt64Max() = assertWire("05 FF FF FF FF FF FF FF FF", SnowedValue.UInt64(ULong.MAX_VALUE))
     @Test fun wireFloat64_314() = assertWire("08 1F 85 EB 51 B8 1E 09 40", SnowedValue.Float64(3.14))
     @Test fun wireBinaryDeadBeef() = assertWire(
-        "10 04 00 00 00 00 00 00 00 DE AD BE EF",
+        "10 04 DE AD BE EF",
         SnowedValue.Binary(byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte()))
     )
     @Test fun wireStringHello() = assertWire(
-        "11 05 00 00 00 00 00 00 00 68 65 6C 6C 6F",
+        "11 05 68 65 6C 6C 6F",
         SnowedValue.Str("hello")
     )
     @Test fun wireUuid() = assertWire(
-        "13 10 00 00 00 00 00 00 00 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
+        "13 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
         SnowedValue.Uuid(byteArrayOf(
             0x55, 0x0e, 0x84.toByte(), 0x00, 0xe2.toByte(), 0x9b.toByte(),
             0x41, 0xd4.toByte(), 0xa7.toByte(), 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
@@ -163,7 +163,7 @@ class ForwardCompatTest {
     }
     @Test fun unknownBinarySubtype0x14() {
         val payload = byteArrayOf(0x74, 0x65, 0x73, 0x74) // "test"
-        val bytes = intArrayOf(0x14, 4, 0, 0, 0, 0, 0, 0, 0) + payload.map { it.toInt() and 0xFF }.toIntArray()
+        val bytes = intArrayOf(0x14, 4) + payload.map { it.toInt() and 0xFF }.toIntArray()
         assertEquals(SnowedValue.Binary(payload), decode(*bytes))
     }
     @Test fun unknownArraySubtype0x42() {
@@ -192,8 +192,10 @@ class DecodeErrorTest {
         assertFailsWith<SnowedDecodeException> { decode(0xFF) }
     }
     @Test fun uuidWrongLength() {
-        val bytes = intArrayOf(0x13, 15, 0, 0, 0, 0, 0, 0, 0) + IntArray(15)
-        assertFailsWith<SnowedDecodeException> { decode(*bytes) }
+        assertFailsWith<SnowedDecodeException> { decode(*(intArrayOf(0x13, 15) + IntArray(15))) }
+        assertFailsWith<SnowedDecodeException> { decode(*(intArrayOf(0x13, 17) + IntArray(17))) }
+        // Length 16 padded to two bytes is non-minimal (§3.3).
+        assertFailsWith<SnowedDecodeException> { decode(*(intArrayOf(0x13, 0x90, 0x00) + IntArray(16))) }
     }
     @Test fun objectSentinelInValuePosition() {
         // Object with key "x" followed by Sentinel in value position → empty object

@@ -179,24 +179,24 @@ private func appendValue(
 
     case .binary(let data):
         out.append(0x10)
-        appendLE64(UInt64(data.count), to: &out)
+        Varuint.append(UInt64(data.count), to: &out)
         out.append(contentsOf: data)
 
     case .string(let s):
         let utf8 = Array(s.utf8)
         out.append(0x11)
-        appendLE64(UInt64(utf8.count), to: &out)
+        Varuint.append(UInt64(utf8.count), to: &out)
         out.append(contentsOf: utf8)
 
     case .decimal(let d):
         let utf8 = Array(d.value.utf8)
         out.append(0x12)
-        appendLE64(UInt64(utf8.count), to: &out)
+        Varuint.append(UInt64(utf8.count), to: &out)
         out.append(contentsOf: utf8)
 
     case .uuid(let u):
         out.append(0x13)
-        appendLE64(16, to: &out)
+        Varuint.append(16, to: &out)
         withUnsafeBytes(of: u.uuid) { out.append(contentsOf: $0) }
 
     case .array(let elements):

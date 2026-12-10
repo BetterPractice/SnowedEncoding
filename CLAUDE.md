@@ -2,7 +2,7 @@
 
 ## What is Snowed?
 
-Snowed is a custom binary serialization format. Self-describing (no external schema), logically similar to JSON, optimized for nested structures with binary blob payloads and a native DateTime type. Wire format is little-endian throughout.
+Snowed is a custom binary serialization format. Self-describing (no external schema), logically similar to JSON, optimized for nested structures with binary blob payloads and a native DateTime type. Wire format is little-endian throughout; Binary-family lengths are ULEB128.
 
 ## Approach
 
@@ -10,7 +10,7 @@ When adding new features or types, prefer writing spec/documentation first, then
 
 ## Spec
 
-- `spec/snowed-spec.md` — canonical wire format spec (v0.3.0-draft)
+- `spec/snowed-spec.md` — canonical wire format spec (v0.4.0-draft)
 - `spec/platform-limitations.md` — per-platform notes (integer sizes, UUID byte order, decimal support, etc.)
 
 ## Type System
@@ -26,10 +26,10 @@ Base types define the parsing layout. Unknown type bytes round down to the neare
 | 0x05 | UInt64 | Int64 subtype — older parsers read large values as negative signed (acceptable) |
 | 0x08 | Float64 | Base type |
 | 0x09 | DateTime | Float64 subtype — ms since Unix epoch UTC |
-| 0x10 | Binary | Base type — 8-byte LE length prefix |
+| 0x10 | Binary | Base type — ULEB128 (`varuint`) length prefix; minimal form only, non-minimal/overflow/truncated is a decode error (§3.3) |
 | 0x11 | String | Binary subtype — UTF-8 |
 | 0x12 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0"; finite only (NaN/Infinity are encode errors); decoding into a limited native type (Swift `Decimal`, C# `decimal`) fails rather than rounds |
-| 0x13 | UUID | Binary subtype — 16 bytes, RFC 4122 byte order (big-endian throughout) |
+| 0x13 | UUID | Binary subtype — length byte 0x10 + 16 bytes, RFC 4122 byte order (big-endian throughout) |
 | 0x40 | Array | Base type — terminated by Sentinel (0xFF) |
 | 0x41 | Key-Value Array | Array subtype — maps: elements are `{k, v}` pair Objects; keys keep their type; duplicate keys are a decode error. Every map/dictionary is written as this (Python: only non-`str`-keyed dicts and `snowed.Map`) |
 | 0x80 | Object | Base type — records (structs/classes); terminated by zero-length key or Sentinel in value position. Map decoders also read Objects; record decoders also read String-keyed Key-Value Arrays |

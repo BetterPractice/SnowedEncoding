@@ -36,7 +36,7 @@ class StdlibTypesTest {
 
     @Test fun uuidIsTheNativeType() {
         assertEquals(
-            "13 10 00 00 00 00 00 00 00 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
+            "13 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
             f.encodeToByteArray(uuid).toHex(),
         )
         assertContentEquals(f.encodeToByteArray(SnowedUuid.parse(uuid.toString())), f.encodeToByteArray(uuid))

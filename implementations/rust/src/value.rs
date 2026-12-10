@@ -6,7 +6,7 @@ use alloc::{
 
 /// A type-erased value in the Snowed binary format.
 ///
-/// Covers every type defined in the Snowed spec v0.3.0-draft. Unknown type
+/// Covers every type defined in the Snowed spec v0.4.0-draft. Unknown type
 /// bytes are decoded to the nearest base type as required by §4.4.
 ///
 /// ## Decimal storage

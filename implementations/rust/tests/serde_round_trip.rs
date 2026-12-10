@@ -573,7 +573,7 @@ fn error_empty_field_key() {
 fn error_invalid_decimal() {
     for payload in ["abc", "1e5", ""] {
         let mut bytes = vec![0x12u8];
-        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.push(payload.len() as u8); // varuint: one byte below 128
         bytes.extend_from_slice(payload.as_bytes());
         assert!(from_bytes::<SnowedDecimal>(&bytes).is_err(), "payload {payload:?}");
     }
@@ -581,8 +581,42 @@ fn error_invalid_decimal() {
 
 #[test]
 fn error_length_near_int32_max() {
-    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00];
+    // varuint 0x7FFFFFFF, far more than the input holds.
+    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0xFF, 0x07];
     assert!(from_bytes::<serde_bytes::ByteBuf>(&bytes).is_err());
+}
+
+#[test]
+fn varuint_lengths() {
+    // Minimal varuint lengths on encode (§3.3).
+    assert_eq!(to_bytes(&"hello").unwrap(), [0x11, 0x05, b'h', b'e', b'l', b'l', b'o']);
+    let long = "x".repeat(200);
+    let bytes = to_bytes(&long).unwrap();
+    assert_eq!(&bytes[..3], &[0x11, 0xC8, 0x01]);
+    assert_eq!(from_bytes::<String>(&bytes).unwrap(), long);
+    let blob = serde_bytes::ByteBuf::from(vec![1u8; 16_384]);
+    let bytes = to_bytes(&blob).unwrap();
+    assert_eq!(&bytes[..4], &[0x10, 0x80, 0x80, 0x01]);
+    assert_eq!(from_bytes::<serde_bytes::ByteBuf>(&bytes).unwrap(), blob);
+}
+
+#[test]
+fn error_bad_varuint_lengths() {
+    // Non-minimal.
+    assert!(from_bytes::<String>(&[0x11, 0x81, 0x00, b'a']).is_err());
+    assert!(from_bytes::<String>(&[0x11, 0x80, 0x00]).is_err());
+    assert!(from_bytes::<serde_bytes::ByteBuf>(&[0x10, 0x80, 0x00]).is_err());
+    // Overflow.
+    let mut bytes = vec![0x10u8];
+    bytes.extend_from_slice(&[0xFF; 9]);
+    bytes.push(0x02);
+    assert!(from_bytes::<serde_bytes::ByteBuf>(&bytes).is_err());
+    // Truncated.
+    assert!(from_bytes::<String>(&[0x11, 0x80]).is_err());
+    // Skipped values are checked too.
+    #[derive(Debug, Deserialize)]
+    struct Empty {}
+    assert!(from_bytes::<Empty>(&[0x80, 0x01, b'x', 0x10, 0x80, 0x00, 0x00]).is_err());
 }
 
 fn nested_arrays(depth: usize) -> Vec<u8> {
@@ -1063,7 +1097,7 @@ mod kvarray {
 
     fn string(s: &str) -> Vec<u8> {
         let mut out = vec![0x11u8];
-        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.push(s.len() as u8); // varuint: one byte below 128
         out.extend_from_slice(s.as_bytes());
         out
     }
@@ -1104,8 +1138,8 @@ mod kvarray {
         let bytes = round_trip(&m);
         assert_eq!(
             bytes,
-            hex("41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 \
-                 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 FF")
+            hex("41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00 \
+                 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 FF")
         );
         // The dynamic decoder sees the same map.
         assert_eq!(

@@ -135,14 +135,14 @@ func TestWireFloat64_314(t *testing.T) {
 func TestWireBinaryDeadBeef(t *testing.T) {
 	assertBytes(t,
 		mustMarshal(t, snowed.BinaryValue([]byte{0xDE, 0xAD, 0xBE, 0xEF})),
-		"10 04 00 00 00 00 00 00 00 DE AD BE EF",
+		"10 04 DE AD BE EF",
 	)
 }
 
 func TestWireStringHello(t *testing.T) {
 	assertBytes(t,
 		mustMarshal(t, snowed.StringValue("hello")),
-		"11 05 00 00 00 00 00 00 00 68 65 6C 6C 6F",
+		"11 05 68 65 6C 6C 6F",
 	)
 }
 
@@ -150,7 +150,7 @@ func TestWireUUID(t *testing.T) {
 	u := snowed.UUID{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
 	assertBytes(t,
 		mustMarshal(t, snowed.UUIDValue(u)),
-		"13 10 00 00 00 00 00 00 00 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
+		"13 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
 	)
 }
 
@@ -467,7 +467,8 @@ func TestDecodeUnexpectedEOF(t *testing.T) {
 
 func TestDecodeLengthNearInt32Max(t *testing.T) {
 	var v snowed.Value
-	data := []byte{0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00}
+	// varuint 2^31-1 (FF FF FF FF 07) with no payload.
+	data := []byte{0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x07}
 	if err := snowed.Unmarshal(data, &v); err == nil {
 		t.Error("expected error for length near int32 max")
 	}
@@ -475,7 +476,7 @@ func TestDecodeLengthNearInt32Max(t *testing.T) {
 
 func TestDecodeInvalidDecimal(t *testing.T) {
 	for _, s := range []string{"abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3"} {
-		data := append([]byte{0x12, byte(len(s)), 0, 0, 0, 0, 0, 0, 0}, s...)
+		data := append([]byte{0x12, byte(len(s))}, s...)
 		var v snowed.Value
 		if err := snowed.Unmarshal(data, &v); err == nil {
 			t.Errorf("expected error for decimal payload %q", s)
@@ -483,7 +484,7 @@ func TestDecodeInvalidDecimal(t *testing.T) {
 	}
 	// Valid but non-canonical is accepted.
 	var v snowed.Value
-	mustUnmarshal(t, append([]byte{0x12, 4, 0, 0, 0, 0, 0, 0, 0}, "1.50"...), &v)
+	mustUnmarshal(t, append([]byte{0x12, 4}, "1.50"...), &v)
 	if v.Type != snowed.TypeDecimal || v.Decimal != "1.50" {
 		t.Errorf("got %+v, want Decimal 1.50", v)
 	}
@@ -718,7 +719,7 @@ func TestForwardCompatUnknownFloatSubtype(t *testing.T) {
 func TestForwardCompatUnknownBinarySubtype(t *testing.T) {
 	// 0x14 → Binary
 	payload := []byte("test")
-	data := []byte{0x14, byte(len(payload)), 0, 0, 0, 0, 0, 0, 0}
+	data := []byte{0x14, byte(len(payload))}
 	data = append(data, payload...)
 	var v snowed.Value
 	mustUnmarshal(t, data, &v)
@@ -763,7 +764,7 @@ func nestedArrayBytes(depth int) []byte {
 }
 
 func TestMarshalerOutputWrittenAsReturned(t *testing.T) {
-	inner := []byte{0x80, 0x01, 'x', 0x12, 3, 0, 0, 0, 0, 0, 0, 0, '1', '.', '5', 0x00}
+	inner := []byte{0x80, 0x01, 'x', 0x12, 3, '1', '.', '5', 0x00}
 	got := mustMarshal(t, []rawMarshaler{{inner}})
 	want := append(append([]byte{0x40}, inner...), 0xFF)
 	if !bytes.Equal(got, want) {
@@ -796,9 +797,9 @@ func TestMarshalerInvalidOutputErrors(t *testing.T) {
 		"trailing bytes":    {0x00, 0x00},
 		"two values":        {0x03, 0x02},
 		"bare sentinel":     {0xFF},
-		"invalid UTF-8":     {0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0xC3},
-		"invalid decimal":   {0x12, 3, 0, 0, 0, 0, 0, 0, 0, 'a', 'b', 'c'},
-		"non-canonical dec": {0x12, 4, 0, 0, 0, 0, 0, 0, 0, '1', '.', '5', '0'},
+		"invalid UTF-8":     {0x11, 1, 0xC3},
+		"invalid decimal":   {0x12, 3, 'a', 'b', 'c'},
+		"non-canonical dec": {0x12, 4, '1', '.', '5', '0'},
 		"non-NFC key":       objectBytes(keyNFD),
 		"NFC collision":     objectBytes(keyNFC, keyNFD),
 		"duplicate key":     objectBytes("a", "a"),

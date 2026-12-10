@@ -204,7 +204,7 @@ internal sealed class SnowedReader
 
         if (typeByte <= 0x3F)
         {
-            ulong len = ReadLE64();
+            ulong len = VarUInt.Read(_data, ref _pos);           // varuint length (§3.3)
             if (len > int.MaxValue) throw Corrupted($"Binary length {len} exceeds platform maximum");
             byte[] payload = ReadBytes((int)len);
             return typeByte switch

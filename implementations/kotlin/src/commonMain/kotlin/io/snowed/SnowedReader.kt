@@ -32,7 +32,8 @@ internal class ArraySource(private val data: ByteArray) : ByteSource {
 }
 
 /**
- * Parses Snowed wire bytes into [SnowedValue]s. All multi-byte values are little-endian.
+ * Parses Snowed wire bytes into [SnowedValue]s. Fixed-width values are little-endian;
+ * Binary-family lengths are minimal varuints (§3.3).
  *
  * Enforces [maxDepth] for Arrays and Objects (the root container is depth 1; scalars don't
  * count), applies [duplicateKeys], and validates UTF-8 and Decimal syntax.
@@ -87,7 +88,7 @@ internal class SnowedReader(
                 SnowedValue.Decimal(canonical)
             }
             0x13 -> {
-                val len = readLE64()
+                val len = Varuint.read(source)
                 if (len != 16uL) throw SnowedDecodeException("UUID length must be 16, got $len")
                 SnowedValue.Uuid(SnowedUuid(source.readBytes(16)))
             }
@@ -177,7 +178,7 @@ internal class SnowedReader(
     }
 
     private fun readLengthPrefixedBytes(): ByteArray {
-        val len = readLE64()
+        val len = Varuint.read(source)
         if (len > Int.MAX_VALUE.toULong()) throw SnowedDecodeException("Length $len exceeds platform maximum")
         return source.readBytes(len.toInt())
     }

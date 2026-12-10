@@ -54,7 +54,7 @@
     {
       "name": "unknown_binary_range",
       "description": "0x14 rounds down to Binary, not UUID",
-      "hex": "14 02 00 00 00 00 00 00 00 01 02",
+      "hex": "14 02 01 02",
       "decoded": {
         "type": "binary",
         "value": "AQI="
@@ -64,7 +64,7 @@
     {
       "name": "unknown_binary_range_top",
       "description": "0x3F rounds down to Binary",
-      "hex": "3F 03 00 00 00 00 00 00 00 78 79 7A",
+      "hex": "3F 03 78 79 7A",
       "decoded": {
         "type": "binary",
         "value": "eHl6"
@@ -124,7 +124,7 @@
     {
       "name": "unknown_nested",
       "description": "Unknown type bytes inside a container are rounded down too",
-      "hex": "40 0B 00 00 00 00 00 00 04 40 80 01 6B 20 01 00 00 00 00 00 00 00 AA 00 01 FF",
+      "hex": "40 0B 00 00 00 00 00 00 04 40 80 01 6B 20 01 AA 00 01 FF",
       "decoded": {
         "type": "array",
         "value": [

@@ -1,6 +1,6 @@
 # Snowed Binary Encoding Specification
 
-**Version:** 0.3.0-draft
+**Version:** 0.4.0-draft
 
 ---
 
@@ -25,7 +25,7 @@ Snowed is a self-describing binary data serialization format designed for encodi
 
 ### 3.1 Byte Order
 
-All multi-byte integer and floating-point values are encoded in **little-endian** byte order.
+All fixed-width multi-byte integer and floating-point values are encoded in **little-endian** byte order. Variable-length integers (§3.3) also put the least significant bits first.
 
 ### 3.2 Notation
 
@@ -34,6 +34,45 @@ Byte sequences in this document are written as space-separated hexadecimal value
 ```
 0x04 0x2A 0x00 0x00 0x00 0x00 0x00 0x00 0x00
 ```
+
+### 3.3 Variable-Length Integers (ULEB128)
+
+Length fields of the Binary family (§5.7–5.10) are **unsigned LEB128** integers, written `varuint` in this document.
+
+The value is split into 7-bit groups, least significant group first. Each group is written as one byte: the low 7 bits hold the group, and the high bit (`0x80`) is set on every byte except the last.
+
+**Encoding:**
+```
+repeat:
+    byte = value & 0x7F
+    value = value >> 7
+    if value != 0: byte = byte | 0x80
+    write byte
+until value == 0
+```
+
+**Examples:**
+
+| Value | Bytes |
+|---|---|
+| 0 | `0x00` |
+| 5 | `0x05` |
+| 127 | `0x7F` |
+| 128 | `0x80 0x01` |
+| 300 | `0xAC 0x02` |
+| 16,383 | `0xFF 0x7F` |
+| 16,384 | `0x80 0x80 0x01` |
+| 2⁶⁴ − 1 | `0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0x01` |
+
+**Range.** A `varuint` holds an unsigned 64-bit value, so it is 1 to 10 bytes long.
+
+**Exactly one encoding per value.** Encoders must write the shortest form, as the algorithm above does. Decoders must fail with a decode error on:
+
+1. **A non-minimal encoding**: a final byte of `0x00` in an encoding longer than one byte. For example, `0x85 0x00` for the value 5 is an error. The only valid encoding of 0 is the single byte `0x00`.
+2. **Overflow**: an encoding longer than 10 bytes, or a 10th byte greater than `0x01`. Either would hold a value above 2⁶⁴ − 1.
+3. **Truncation**: input that ends while the high bit of the last byte read is still set.
+
+> **Note:** Because padding is not allowed, an encoder must know a payload's length before it writes the length field. It can't reserve a fixed-width field and fill it in afterwards.
 
 ---
 
@@ -72,7 +111,7 @@ A **base type** defines a **parsing layout** — how many bytes to read and how 
 | Null      | 0x00 | 0x00–0x03     | 1 byte (type indicator only)               |
 | Int64     | 0x04 | 0x04–0x07     | 1-byte indicator + 8 bytes (integer)       |
 | Float64   | 0x08 | 0x08–0x0F     | 1-byte indicator + 8 bytes (IEEE 754)      |
-| Binary    | 0x10 | 0x10–0x3F     | 1-byte indicator + 8-byte length + N bytes |
+| Binary    | 0x10 | 0x10–0x3F     | 1-byte indicator + varuint length + N bytes |
 | Array     | 0x40 | 0x40–0x7F     | 1-byte indicator + elements + Sentinel     |
 | Object    | 0x80 | 0x80–0xFE     | 1-byte indicator + key-value pairs + terminator |
 | Sentinel  | 0xFF | 0xFF          | 1 byte (type indicator only)               |
@@ -92,7 +131,7 @@ When a parser encounters a type indicator byte that is **not** in the defined ty
 | 0x01 | Null (0x00) | Single byte; return Null |
 | 0x06 | Int64 (0x04) | Read 8 bytes; return as Int64 |
 | 0x0A | Float64 (0x08) | Read 8 bytes; return as Float64 |
-| 0x14 | Binary (0x10) | Read 8-byte length, then that many bytes; return as Binary |
+| 0x14 | Binary (0x10) | Read varuint length, then that many bytes; return as Binary |
 | 0x42 | Array (0x40) | Read elements until Sentinel; return as Array |
 | 0xC0 | Object (0x80) | Read key-value pairs until terminator; return as Object |
 
@@ -206,30 +245,35 @@ A parser without DateTime support will parse 0x09 as Float64, preserving the raw
 
 **Type byte:** `0x10`
 
-The 8 bytes following the type indicator are an **unsigned 64-bit integer** in little-endian byte order specifying the payload length in bytes. The payload follows immediately with no padding or alignment.
+The type indicator is followed by the payload length in bytes, as a `varuint` (§3.3). The payload follows immediately with no padding or alignment.
 
 ```
-0x10  [len: 8 bytes LE uint64]  [payload: len bytes]
+0x10  [len: varuint]  [payload: len bytes]
 ```
 
 **Example** — bytes `[0xDE, 0xAD, 0xBE, 0xEF]`:
 ```
-0x10  0x04 0x00 0x00 0x00 0x00 0x00 0x00 0x00  0xDE 0xAD 0xBE 0xEF
+0x10  0x04  0xDE 0xAD 0xBE 0xEF
+```
+
+**Example** — 200 bytes (length 200 is `0xC8 0x01`):
+```
+0x10  0xC8 0x01  [200 bytes]
 ```
 
 **Empty binary** is valid:
 ```
-0x10  0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00
+0x10  0x00
 ```
 
 ### 5.8 String
 
 **Type byte:** `0x11` — subtype of Binary
 
-Encodes a Unicode string as a UTF-8 byte sequence. The wire layout is identical to Binary: an 8-byte little-endian unsigned integer specifying the byte length, followed by the UTF-8-encoded bytes. No null terminator is included.
+Encodes a Unicode string as a UTF-8 byte sequence. The wire layout is identical to Binary: a `varuint` byte length, followed by the UTF-8-encoded bytes. No null terminator is included.
 
 ```
-0x11  [len: 8 bytes LE uint64]  [utf-8 bytes: len bytes]
+0x11  [len: varuint]  [utf-8 bytes: len bytes]
 ```
 
 - `len` is the number of **encoded bytes**, not Unicode code points or characters.
@@ -239,17 +283,17 @@ Encodes a Unicode string as a UTF-8 byte sequence. The wire layout is identical 
 
 **Example** — string `"hello"` (5 bytes: `0x68 0x65 0x6C 0x6C 0x6F`):
 ```
-0x11  0x05 0x00 0x00 0x00 0x00 0x00 0x00 0x00  0x68 0x65 0x6C 0x6C 0x6F
+0x11  0x05  0x68 0x65 0x6C 0x6C 0x6F
 ```
 
 ### 5.9 Decimal
 
 **Type byte:** `0x12` — subtype of Binary
 
-Encodes an arbitrary-precision decimal number as a UTF-8 string in canonical form. The wire layout is identical to Binary and String: an 8-byte little-endian unsigned integer specifying the byte length, followed by the UTF-8 bytes of the canonical string. No null terminator is included.
+Encodes an arbitrary-precision decimal number as a UTF-8 string in canonical form. The wire layout is identical to Binary and String: a `varuint` byte length, followed by the UTF-8 bytes of the canonical string. No null terminator is included.
 
 ```
-0x12  [len: 8 bytes LE uint64]  [utf-8 bytes: len bytes]
+0x12  [len: varuint]  [utf-8 bytes: len bytes]
 ```
 
 **Canonical form rules:**
@@ -297,7 +341,7 @@ A parser without Decimal support parses `0x12` as Binary — the raw UTF-8 bytes
 Encodes a UUID (Universally Unique Identifier, also called GUID) as exactly **16 bytes** in RFC 4122 byte order. The wire layout is identical to Binary with a fixed length of 16.
 
 ```
-0x13  [len: 8 bytes LE uint64 = 16]  [16 bytes RFC 4122]
+0x13  [len: varuint = 16, the byte 0x10]  [16 bytes RFC 4122]
 ```
 
 **RFC 4122 byte order** is big-endian throughout: the 16 bytes correspond directly to the canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` string representation read left to right, with hyphens removed.
@@ -305,12 +349,12 @@ Encodes a UUID (Universally Unique Identifier, also called GUID) as exactly **16
 **Example** — UUID `550e8400-e29b-41d4-a716-446655440000`:
 ```
 0x13
-0x10 0x00 0x00 0x00 0x00 0x00 0x00 0x00   (length = 16)
+0x10                                      (length = 16)
 0x55 0x0e 0x84 0x00 0xe2 0x9b 0x41 0xd4
 0xa7 0x16 0x44 0x66 0x55 0x44 0x00 0x00
 ```
 
-The length field is always `16`. Encoders must always write exactly 16 bytes. Decoders must reject UUID values where the length field is not exactly 16.
+The length field is always `16`, which is the single byte `0x10`. Encoders must always write exactly 16 bytes. Decoders must reject UUID values where the length field is not exactly 16.
 
 A parser without UUID support parses `0x13` as Binary — the 16 raw bytes are preserved.
 
@@ -388,10 +432,10 @@ Map keys are data, not field names, so they keep their own type and exact value:
 ```
 0x41
   0x80  0x01 'k'  0x04 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 1)
-        0x01 'v'  0x11 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00 'o' 'n' 'e'
+        0x01 'v'  0x11 0x03 'o' 'n' 'e'                              (v: String "one")
   0x00
   0x80  0x01 'k'  0x04 0x02 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 2)
-        0x01 'v'  0x11 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00 't' 'w' 'o'
+        0x01 'v'  0x11 0x03 't' 'w' 'o'                              (v: String "two")
   0x00
 0xFF
 ```
@@ -462,7 +506,7 @@ Object keys are compared in Unicode **Normalization Form C** (NFC). Without this
 
 A key that is entirely ASCII is already in NFC, so implementations can skip normalization for it.
 
-> **Rationale:** Object keys are always strings. The compact single-byte length prefix avoids the 8-byte overhead of the general Binary encoding for what are typically short keys.
+> **Rationale:** Object keys are always strings. A single-byte length lets `0x00` terminate the object and keeps keys to a bounded size. Keys don't use the `varuint` length of the Binary family.
 
 ---
 
@@ -491,13 +535,14 @@ Encoders must enforce the same limit, with the same default. Exceeding it is an 
 A conformant Snowed implementation must:
 
 1. Correctly encode and decode all types defined in §4.2, including writing maps as Key-Value Arrays and records as Objects (§5.11.1).
-2. Use **little-endian** byte order for all multi-byte values: Int64, UInt64, Float64, DateTime, and the length fields of Binary and String.
-3. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout.
-4. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
-5. Validate that **String values** (0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
-6. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
-7. **Not** require a document envelope; the first byte of any input is the root type indicator.
-8. Have **no runtime dependencies** beyond the host language's standard library, with one exception: where the standard library has no Unicode normalization (§6.1), an implementation may depend on its platform's established normalization package. See [platform-limitations.md](platform-limitations.md).
+2. Use **little-endian** byte order for all fixed-width multi-byte values: Int64, UInt64, Float64 and DateTime.
+3. Write Binary-family lengths as minimal `varuint`s, and reject non-minimal, overflowing or truncated `varuint`s when decoding (§3.3).
+4. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout.
+5. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
+6. Validate that **String values** (0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
+7. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
+8. **Not** require a document envelope; the first byte of any input is the root type indicator.
+9. Have **no runtime dependencies** beyond the host language's standard library, with one exception: where the standard library has no Unicode normalization (§6.1), an implementation may depend on its platform's established normalization package. See [platform-limitations.md](platform-limitations.md).
 
 ---
 
@@ -539,13 +584,13 @@ A conformant Snowed implementation must:
 | UInt64   | 9                   | `[TY][i0][i1][i2][i3][i4][i5][i6][i7]` |
 | Float64  | 9                   | `[TY][f0][f1][f2][f3][f4][f5][f6][f7]` |
 | DateTime | 9                   | `[TY][f0][f1][f2][f3][f4][f5][f6][f7]` |
-| Binary   | 9 + N               | `[TY][l0..l7][payload]` |
-| String   | 9 + N               | `[TY][l0..l7][utf-8 bytes]` |
-| Decimal  | 9 + N               | `[TY][l0..l7][utf-8 bytes]` |
-| UUID     | 25                  | `[TY][0x10 0x00 * 7][16 bytes RFC 4122]` |
+| Binary   | 1 + V + N           | `[TY][len varuint][payload]` |
+| String   | 1 + V + N           | `[TY][len varuint][utf-8 bytes]` |
+| Decimal  | 1 + V + N           | `[TY][len varuint][utf-8 bytes]` |
+| UUID     | 18                  | `[TY][0x10][16 bytes RFC 4122]` |
 | Array    | 2 + Σ(elements)     | `[TY][elem]...[0xFF]` |
 | Key-Value Array | 2 + Σ(pairs) | `[0x41][0x80 0x01 'k' key 0x01 'v' value 0x00]...[0xFF]` |
 | Object   | 2 + Σ(key+value)    | `[TY][klen][kbytes][value]...[0x00]` |
 | Sentinel | 1                   | `[0xFF]` |
 
-All length fields (`l0..l7`) are unsigned 64-bit little-endian integers. `[TY]` is the type indicator byte.
+`[TY]` is the type indicator byte. `V` is the size of the `varuint` length (§3.3): 1 byte for N ≤ 127, 2 bytes for N ≤ 16,383, up to 10 bytes.

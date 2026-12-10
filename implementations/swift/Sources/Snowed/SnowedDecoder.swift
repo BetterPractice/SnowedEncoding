@@ -191,7 +191,16 @@ private struct _SnowedParser {
     }
 
     private mutating func readLengthPrefixed() throws -> Data {
-        let len = try readLE64()
+        let len: UInt64
+        do {
+            len = try Varuint.read(bytes, at: &offset)
+        } catch Varuint.ReadError.truncated {
+            throw unexpectedEnd()
+        } catch Varuint.ReadError.overflow {
+            throw corrupted("Binary length varuint overflows 64 bits")
+        } catch {
+            throw corrupted("Binary length varuint is not minimally encoded")
+        }
         guard len <= Int.max else { throw corrupted("Binary/String length exceeds platform maximum") }
         return try readBytes(Int(len))
     }

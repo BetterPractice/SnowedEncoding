@@ -77,7 +77,7 @@ internal sealed class SnowedWriter
     internal void WriteBinary(ReadOnlySpan<byte> payload)
     {
         _stream.WriteByte(0x10);
-        WriteLE64((ulong)payload.Length);
+        VarUInt.Write(_stream, (ulong)payload.Length);
         _stream.Write(payload);
     }
 
@@ -88,7 +88,7 @@ internal sealed class SnowedWriter
         try { utf8 = StrictUtf8.GetBytes(v); }
         catch (EncoderFallbackException ex) { throw new SnowedException("String value is not valid Unicode (unpaired surrogate)", ex); }
         _stream.WriteByte(0x11);
-        WriteLE64((ulong)utf8.Length);
+        VarUInt.Write(_stream, (ulong)utf8.Length);
         _stream.Write(utf8);
     }
 
@@ -97,7 +97,7 @@ internal sealed class SnowedWriter
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(canonical);
         _stream.WriteByte(0x12);
-        WriteLE64((ulong)utf8.Length);
+        VarUInt.Write(_stream, (ulong)utf8.Length);
         _stream.Write(utf8);
     }
 
@@ -105,7 +105,7 @@ internal sealed class SnowedWriter
     {
         byte[] rfc4122 = u.ToRfc4122Bytes();
         _stream.WriteByte(0x13);
-        WriteLE64(16);
+        VarUInt.Write(_stream, 16);
         _stream.Write(rfc4122);
     }
 

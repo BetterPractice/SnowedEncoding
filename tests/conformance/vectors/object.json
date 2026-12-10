@@ -109,7 +109,7 @@
     {
       "name": "multiple_keys",
       "description": "Several keys with different value types",
-      "hex": "80 01 61 04 01 00 00 00 00 00 00 00 01 62 11 03 00 00 00 00 00 00 00 74 77 6F 01 63 02 00",
+      "hex": "80 01 61 04 01 00 00 00 00 00 00 00 01 62 11 03 74 77 6F 01 63 02 00",
       "decoded": {
         "type": "object",
         "value": {
