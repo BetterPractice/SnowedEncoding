@@ -7,6 +7,8 @@ namespace Snowed.Tests;
 /// <summary>NFC normalization of object keys (spec §6.1).</summary>
 public class KeyNormalizationTests
 {
+    private static readonly SnowedSerializerOptions NoHeader = new() { SuppressDocumentHeader = true };
+
     private const string Nfc = "é";        // é, precomposed
     private const string Nfd = "é";       // e + combining acute accent
 
@@ -109,13 +111,13 @@ public class KeyNormalizationTests
     {
         var obj = SnowedValue.CreateObject();
         obj[Nfd] = SnowedValue.Create(1L);
-        Assert.Equal(ObjectBytes((Nfc, 1)), SnowedSerializer.Encode(obj));
+        Assert.Equal(ObjectBytes((Nfc, 1)), SnowedSerializer.Encode(obj, NoHeader));
     }
 
     [Fact]
     public void Encode_NfdPropertyName_WrittenAsNfc()
     {
-        byte[] bytes = SnowedSerializer.Serialize(new NfdNamed { Cafe = 7 });
+        byte[] bytes = SnowedSerializer.Serialize(new NfdNamed { Cafe = 7 }, NoHeader);
         Assert.Equal(ObjectBytes(("café", 7)), bytes);
     }
 
@@ -173,7 +175,7 @@ public class KeyNormalizationTests
     public void Encode_DictionaryKeysEqualAfterNfc_AreDistinctMapKeys(string first, string second)
     {
         var dict = new Dictionary<string, int> { [first] = 1, [second] = 2 };
-        byte[] bytes = SnowedSerializer.Serialize(dict);
+        byte[] bytes = SnowedSerializer.Serialize(dict, NoHeader);
         Assert.Equal(0x41, bytes[0]);
         var rt = SnowedSerializer.Deserialize<Dictionary<string, int>>(bytes)!;
         Assert.Equal(2, rt.Count);
@@ -200,7 +202,7 @@ public class KeyNormalizationTests
         var obj = SnowedValue.CreateObject();
         obj[raw] = SnowedValue.Create(1L);
 
-        byte[] bytes = SnowedSerializer.Encode(obj);
+        byte[] bytes = SnowedSerializer.Encode(obj, NoHeader);
         Assert.Equal(255, bytes[1]);
         var rt = (SnowedObject)SnowedSerializer.DeserializeValue(bytes);
         Assert.Equal(string.Concat(Enumerable.Repeat(Nfc, 127)) + "a", Assert.Single(rt.Keys));

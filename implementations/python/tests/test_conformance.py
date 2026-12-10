@@ -8,7 +8,8 @@ against the Python implementation, as described in
 Decoding uses :func:`snowed.loads_value`, which returns the type-preserving
 :class:`snowed.SnowedValue` tree (distinguishes Int64/UInt64, Binary/String/
 Decimal/UUID, Float64/DateTime). Re-encoding uses :func:`snowed.dumps` on that
-tree.
+tree, with the case's ``target`` (default ``"0.4"``) and with the Document
+Header suppressed unless the case sets ``header``.
 """
 from __future__ import annotations
 
@@ -208,8 +209,11 @@ def test_conformance(suite: str, case: dict[str, Any]) -> None:
     except AssertionError as e:
         raise AssertionError(f"{label} decode: {e}") from None
 
-    # 2. Semantic round-trip.
-    reencoded = snowed.dumps(decoded)
+    # 2. Semantic round-trip, re-encoding with the case's target and header
+    #    setting (header suppressed unless the case asks for one).
+    reencoded = snowed.dumps(
+        decoded, target=case.get("target", "0.4"), header=case.get("header", False)
+    )
     redecoded = snowed.loads_value(reencoded)
     try:
         _assert_matches(redecoded, expected)

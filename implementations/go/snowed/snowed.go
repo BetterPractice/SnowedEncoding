@@ -7,6 +7,32 @@
 //
 //	data, err := snowed.Marshal(myStruct)
 //
+// # Encoding targets and the Document Header
+//
+// An Encoder writes format 0.4 by default ([TargetV04]): each document starts
+// with a Document Header, 0xFE and the revision as a varuint (0xFE 0x01),
+// and Binary, String, Decimal and UUID are written as 0x90–0x93 with a
+// varuint length (§5.7, §7.3). [Encoder.SetSuppressHeader] leaves the header
+// out. [TargetV03] writes for readers that only know format 0.3: the
+// fixed-length form, 0x10–0x13 with an 8-byte little-endian length, and
+// never a header (§5.7.1, §7.4). Parsers for 0.3 misread 0.4 data, so keep
+// writing 0.3 until every reader is upgraded.
+//
+//	var buf bytes.Buffer
+//	enc := snowed.NewEncoder(&buf)
+//	if err := enc.SetTarget(snowed.TargetV03); err != nil { // or ParseTarget("0.3")
+//	    return err
+//	}
+//	err := enc.Encode(myStruct) // no header, 0x10–0x13
+//
+//	enc = snowed.NewEncoder(&buf)
+//	enc.SetSuppressHeader(true)
+//	err = enc.Encode(myStruct) // 0.4 without the FE 01 header
+//
+// Each call to [Encoder.Encode] writes one document with its own header.
+// Nothing else writes a header: nested values never get one, and a
+// [Marshaler]'s output must not start with one.
+//
 // # Decoding
 //
 // Use [Unmarshal] to decode Snowed bytes into a Go value, or [NewDecoder] to
@@ -15,19 +41,36 @@
 //	var out MyStruct
 //	err := snowed.Unmarshal(data, &out)
 //
+// Decoders accept both Binary-family forms, fixed-length (0x10–0x3F) and
+// varuint (0x90–0xAF), in any mix, and decode them identically. A document
+// may start with a Document Header; its revision never changes how the
+// document is parsed, and [Decoder.HeaderRevision] reports it. 0xFE anywhere
+// else a value is expected is an error, as is a header with no value after
+// it.
+//
+// Unknown type bytes below 0xB0 round down to their base type (§4.4): for
+// example 0x14 is read as fixed-length Binary, 0x95 as Binary, 0x81 as
+// Object. Vector (0x94) is a draft and isn't implemented; it is read as
+// Binary. The reserved bytes 0xB0–0xDF and 0xF0–0xFD and the Vector element
+// types 0xE0–0xEF are an error wherever a value is expected (§4.5), including
+// in a struct field the decoder would otherwise skip. In an Object's key
+// length position every byte is a length, so keys of 144–255 bytes are fine.
+//
 // # Struct tags
 //
 // Struct fields are mapped to Snowed object keys using the `snowed` tag:
 //
 //	type Record struct {
-//	    ID     string    `snowed:"id,uuid"`        // encode/decode as UUID (0x13)
-//	    Amount string    `snowed:"amount,decimal"` // encode/decode as Decimal (0x12)
-//	    Name   string    `snowed:"name"`           // encode/decode as String (0x11)
+//	    ID     string    `snowed:"id,uuid"`        // encode/decode as UUID (0x93)
+//	    Amount string    `snowed:"amount,decimal"` // encode/decode as Decimal (0x92)
+//	    Name   string    `snowed:"name"`           // encode/decode as String (0x91)
 //	    Note   string    `snowed:"note,omitempty"` // omit if empty string
 //	    Hidden string    `snowed:"-"`              // always skip
 //	}
 //
 // # Type mapping
+//
+// Binary-family bytes are those of target 0.4; target 0.3 writes 0x10–0x13.
 //
 //	Go type          → Snowed type
 //	bool             → Bool (0x02/0x03)
@@ -35,11 +78,11 @@
 //	uint*            → UInt64 (0x05)
 //	float32/float64  → Float64 (0x08)
 //	time.Time        → DateTime (0x09) — always UTC
-//	[]byte           → Binary (0x10)
-//	string           → String (0x11)
-//	string + decimal → Decimal (0x12)
-//	snowed.UUID      → UUID (0x13)
-//	string + uuid    → UUID (0x13)
+//	[]byte           → Binary (0x90)
+//	string           → String (0x91)
+//	string + decimal → Decimal (0x92)
+//	snowed.UUID      → UUID (0x93)
+//	string + uuid    → UUID (0x93)
 //	slice/array      → Array (0x40)
 //	map[K]V          → Key-Value Array (0x41)
 //	struct           → Object (0x80)
@@ -98,6 +141,7 @@ package snowed
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"reflect"
 )
@@ -105,22 +149,31 @@ import (
 // Marshaler is the interface implemented by types that can encode themselves
 // into Snowed binary format. The returned bytes must be exactly one complete,
 // valid Snowed value, written as this package would write it: keys in NFC
-// with no duplicates, and canonical decimals. The encoder checks this, and
-// that the value fits in the remaining nesting depth, and returns an error
-// otherwise. The bytes are written as returned, never rewritten.
+// with no duplicates, and canonical decimals. They must not start with a
+// Document Header (only the document's root has one), so a Marshaler that
+// calls this package to build its output must use an [Encoder] with
+// [Encoder.SetSuppressHeader]. Under [TargetV03] they must use the
+// fixed-length Binary family (0x10–0x13), not 0x90–0xAF; under [TargetV04]
+// either form is accepted, so a Marshaler that writes the fixed-length form
+// works for both targets. The encoder checks all of this, and that the value
+// fits in the remaining nesting depth, and returns an error otherwise. The
+// bytes are written as returned, never rewritten.
 type Marshaler interface {
 	MarshalSnowed() ([]byte, error)
 }
 
 // Unmarshaler is the interface implemented by types that can decode themselves
-// from Snowed binary format.
+// from Snowed binary format. It receives one value with no Document Header,
+// in the 0.4 form whichever form the document used.
 type Unmarshaler interface {
 	UnmarshalSnowed([]byte) error
 }
 
-// Marshal encodes v into Snowed binary format and returns the bytes.
-// Arrays and Objects nested deeper than [DefaultMaxDepth] are an error; use an
-// [Encoder] with [Encoder.SetMaxDepth] to change the limit.
+// Marshal encodes v into Snowed binary format for target 0.4 and returns the
+// bytes, starting with a Document Header (0xFE 0x01). Arrays and Objects
+// nested deeper than [DefaultMaxDepth] are an error. Use an [Encoder] to
+// change the target ([Encoder.SetTarget]), leave out the header
+// ([Encoder.SetSuppressHeader]) or change the depth limit.
 func Marshal(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := NewEncoder(&buf)
@@ -130,28 +183,57 @@ func Marshal(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Unmarshal decodes Snowed binary data into v, which must be a non-nil pointer.
-// Trailing bytes after the root value are rejected.
+// Unmarshal decodes one Snowed document, an optional Document Header and the
+// root value, into v, which must be a non-nil pointer. Trailing bytes after
+// the root value are rejected.
 func Unmarshal(data []byte, v any) error {
-	dec := NewDecoder(bytes.NewReader(data))
-	if err := dec.Decode(v); err != nil {
+	r := newReader(data)
+	if _, err := decodeDocument(r, v); err != nil {
 		return err
 	}
-	// Ensure no trailing bytes remain.
-	var probe [1]byte
-	if n, _ := dec.r.Read(probe[:]); n > 0 {
+	if r.remaining() > 0 {
 		return &unmarshalError{"trailing bytes after root value"}
 	}
 	return nil
 }
 
-// Encoder writes Snowed-encoded values to an output stream.
-type Encoder struct {
-	w        io.Writer
-	maxDepth int
+// docHeader is a decoded document's Document Header, if any.
+type docHeader struct {
+	revision uint64
+	present  bool
 }
 
-// NewEncoder returns a new Encoder that writes to w.
+// decodeDocument decodes one document from r into v, which must be a
+// non-nil pointer, and returns its Document Header.
+func decodeDocument(r *reader, v any) (docHeader, error) {
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Ptr || rv.IsNil() {
+		return docHeader{}, &unmarshalError{"Decode requires a non-nil pointer"}
+	}
+	val, rev, ok, err := decodeRoot(r)
+	if err != nil {
+		return docHeader{}, err
+	}
+	h := docHeader{revision: rev, present: ok}
+	if sv, isValue := v.(*Value); isValue {
+		*sv = val
+		return h, nil
+	}
+	return h, assignValue(val, rv.Elem())
+}
+
+// Encoder writes Snowed-encoded values to an output stream. Each call to
+// [Encoder.Encode] writes one document: for target 0.4, a Document Header
+// and then the value.
+type Encoder struct {
+	w              io.Writer
+	maxDepth       int
+	target         Target
+	suppressHeader bool
+}
+
+// NewEncoder returns a new Encoder that writes to w, for target 0.4 with a
+// Document Header.
 func NewEncoder(w io.Writer) *Encoder { return &Encoder{w: w, maxDepth: DefaultMaxDepth} }
 
 // SetMaxDepth sets the maximum nesting depth of Arrays and Objects (§7.2).
@@ -161,9 +243,35 @@ func NewEncoder(w io.Writer) *Encoder { return &Encoder{w: w, maxDepth: DefaultM
 // returns an error.
 func (e *Encoder) SetMaxDepth(n int) { e.maxDepth = n }
 
-// Encode encodes v and writes the Snowed encoding to the stream.
+// SetTarget sets the format version to write for (§7.4): [TargetV04], the
+// default, or [TargetV03]. Any other value is an error, and leaves the
+// target unchanged. Use [ParseTarget] to get a Target from a version string.
+func (e *Encoder) SetTarget(t Target) error {
+	if !t.valid() {
+		return fmt.Errorf("snowed: unknown encoding target %v", t)
+	}
+	e.target = t
+	return nil
+}
+
+// SetSuppressHeader sets whether to leave out the Document Header (§7.3)
+// that target 0.4 writes before each root value. The default is false: the
+// header is written. Target 0.3 never writes a header, whatever this says.
+func (e *Encoder) SetSuppressHeader(suppress bool) { e.suppressHeader = suppress }
+
+// Encode encodes v and writes it to the stream as one document: a Document
+// Header (for target 0.4, unless suppressed) and then the value. Calling
+// Encode several times writes several documents, each with its own header.
 func (e *Encoder) Encode(v any) error {
-	st := &encodeState{Writer: e.w, maxDepth: e.maxDepth}
+	if !e.target.valid() {
+		return fmt.Errorf("snowed: unknown encoding target %v", e.target)
+	}
+	st := &encodeState{Writer: e.w, maxDepth: e.maxDepth, target: e.target}
+	if e.target == TargetV04 && !e.suppressHeader {
+		if _, err := e.w.Write([]byte{headerByte, HeaderRevision}); err != nil {
+			return err
+		}
+	}
 	// snowed.Value goes through the value path directly.
 	if sv, ok := v.(Value); ok {
 		return encodeValue(st, sv)
@@ -175,9 +283,15 @@ func (e *Encoder) Encode(v any) error {
 type Decoder struct {
 	r        io.Reader
 	maxDepth int
+	header   docHeader
 }
 
-// NewDecoder returns a new Decoder that reads from r.
+// NewDecoder returns a new Decoder that reads from r. Each call to
+// [Decoder.Decode] reads exactly one document from r and nothing after it,
+// so r can carry further data. If r is an [io.ByteReader] (for example a
+// [bufio.Reader]), its ReadByte is used for single bytes; otherwise each is
+// a 1-byte Read, so wrap an unbuffered reader such as a network connection
+// in a bufio.Reader, and keep reading from that.
 func NewDecoder(r io.Reader) *Decoder { return &Decoder{r: r, maxDepth: DefaultMaxDepth} }
 
 // SetMaxDepth sets the maximum nesting depth of Arrays and Objects (§7.2).
@@ -185,37 +299,32 @@ func NewDecoder(r io.Reader) *Decoder { return &Decoder{r: r, maxDepth: DefaultM
 // DefaultMaxDepth (64).
 func (d *Decoder) SetMaxDepth(n int) { d.maxDepth = n }
 
-// Decode reads one Snowed-encoded value from the stream and stores the result
-// in v, which must be a non-nil pointer.
+// Decode reads one Snowed document from the stream, an optional Document
+// Header and the root value, and stores the value in v, which must be a
+// non-nil pointer. It reads no bytes after the root value. At the end of the
+// stream, before any byte of a document, it returns [io.EOF].
 func (d *Decoder) Decode(v any) error {
-	// Buffer the entire remaining input so we can use the slice-based reader.
-	// This matches the approach of encoding/json and keeps the decoder simple.
-	data, err := io.ReadAll(d.r)
+	d.header = docHeader{}
+	if rv := reflect.ValueOf(v); rv.Kind() != reflect.Ptr || rv.IsNil() {
+		return &unmarshalError{"Decode requires a non-nil pointer"}
+	}
+	data, err := readDocumentFrame(d.r, d.maxDepth)
 	if err != nil {
 		return err
 	}
-	// Wrap unread bytes back so the caller can detect trailing data.
 	r := newReader(data)
 	r.maxDepth = d.maxDepth
-
-	if sv, ok := v.(*Value); ok {
-		val, err := decodeValue(r)
-		if err != nil {
-			return err
-		}
-		*sv = val
-		// Wrap remaining bytes back into d.r.
-		d.r = bytes.NewReader(data[r.pos:])
-		return nil
-	}
-
-	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Ptr || rv.IsNil() {
-		return &unmarshalError{"Decode requires a non-nil pointer"}
-	}
-	if err := decodeInto(r, rv.Elem()); err != nil {
+	h, err := decodeDocument(r, v)
+	if err != nil {
 		return err
 	}
-	d.r = bytes.NewReader(data[r.pos:])
+	d.header = h
 	return nil
+}
+
+// HeaderRevision returns the Document Header revision (§7.3) of the document
+// the last successful [Decoder.Decode] read, and whether it had a header.
+// Documents written for 0.3, or with the header suppressed, have none.
+func (d *Decoder) HeaderRevision() (revision uint64, ok bool) {
+	return d.header.revision, d.header.present
 }

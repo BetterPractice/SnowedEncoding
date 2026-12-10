@@ -15,6 +15,13 @@ import Foundation
 /// `Date`, `Data`, `Decimal` and `UUID` are always decoded from their native
 /// Snowed types, at the root as well as inside containers, and are not subject
 /// to general numeric coercion.
+///
+/// Every revision of the format is read the same way: documents with or without
+/// a Document Header (spec §7.3), and Binary, String, Decimal and UUID in either
+/// the varuint form (0x90–0x93) or the fixed-length form of 0.3 (0x10–0x13), in
+/// any mix. Reserved type bytes (0xB0–0xDF, 0xF0–0xFD), Vector element types
+/// (0xE0–0xEF) and a Document Header anywhere but before the root value are
+/// decoding errors (§4.5). Use ``documentRevision(of:)`` to read the header.
 public final class SnowedDecoder {
 
     /// Contextual user info passed to decoding containers.
@@ -40,6 +47,23 @@ public final class SnowedDecoder {
         var parser = _SnowedParser(data: data, maxDepth: maxDepth)
         return try parser.parseRoot()
     }
+
+    /// The format revision named by the document's Document Header (spec §7.3), or `nil` if
+    /// the document has none (e.g. data written for target 0.3, or with the header suppressed).
+    ///
+    /// Only the header is read, not the root value; use it alongside ``decode(_:from:)`` to
+    /// decide, say, whether stored data should be rewritten. Revision 1 is format 0.4. The
+    /// revision never changes how a document is decoded: every revision is accepted.
+    ///
+    /// - Throws: `DecodingError` if the revision isn't a well-formed minimal varuint, or if
+    ///   no root value follows the header.
+    public func documentRevision(of data: Data) throws -> UInt64? {
+        // A header is at most 11 bytes (0xFE and a 10-byte varuint), plus 1 to see a root value.
+        var parser = _SnowedParser(data: data.prefix(12), maxDepth: maxDepth)
+        try parser.parseHeader()
+        try parser.requireRootValue()
+        return parser.revision
+    }
 }
 
 // MARK: - Parser
@@ -55,12 +79,34 @@ private struct _SnowedParser {
         self.maxDepth = maxDepth
     }
 
+    /// The revision named by the Document Header (§7.3), or `nil` if the document has none.
+    /// Set by ``parseHeader()``.
+    private(set) var revision: UInt64?
+
     mutating func parseRoot() throws -> SnowedValue {
+        try parseHeader()
+        try requireRootValue()
         let value = try parseNext()
         guard offset == bytes.count else {
             throw corrupted("Unexpected trailing bytes after the root value")
         }
         return value
+    }
+
+    /// Reads an optional Document Header (§7.3): `0xFE` and a minimal varuint revision. Any
+    /// revision is accepted and never changes how the root value is parsed. A header must be
+    /// followed by a root value; a second `0xFE` there is rejected by ``parseValue(typeByte:)``.
+    mutating func parseHeader() throws {
+        guard offset < bytes.count, bytes[offset] == 0xFE else { return }
+        offset += 1
+        revision = try readVaruint(what: "Document Header revision")
+    }
+
+    /// Throws if the input ends where the root value should start.
+    func requireRootValue() throws {
+        guard offset < bytes.count else {
+            throw corrupted(revision == nil ? "Empty input: no root value" : "Document Header is not followed by a root value")
+        }
     }
 
     // MARK: Read primitives
@@ -126,33 +172,9 @@ private struct _SnowedParser {
         case 0x0A ... 0x0F:                                 // unknown Float subtypes
             return .float64(Double(bitPattern: try readLE64()))
 
-        // ── Binary family (0x10–0x3F) ────────────────────────────────────────
-        case 0x10:
-            return .binary(try readLengthPrefixed())
-        case 0x11:
-            let data = try readLengthPrefixed()
-            guard let s = String(data: data, encoding: .utf8) else {
-                throw corrupted("Invalid UTF-8 in String value")
-            }
-            return .string(s)
-        case 0x12:
-            let data = try readLengthPrefixed()
-            guard let s = String(data: data, encoding: .utf8), let d = SnowedDecimal(s) else {
-                throw corrupted("Invalid Decimal string")
-            }
-            return .decimal(d)
-        case 0x13:
-            let data = try readLengthPrefixed()
-            guard data.count == 16 else {
-                throw corrupted("UUID payload must be exactly 16 bytes, got \(data.count)")
-            }
-            let uuid = data.withUnsafeBytes { ptr -> UUID in
-                var bytes = ptr.load(as: uuid_t.self)
-                return UUID(uuid: bytes)
-            }
-            return .uuid(uuid)
-        case 0x14 ... 0x3F:                                 // unknown Binary subtypes
-            return .binary(try readLengthPrefixed())
+        // ── Binary family, fixed-length form (0x10–0x3F, §5.7.1) ─────────────
+        case 0x10 ... 0x3F:
+            return try binaryFamily(subtype: typeByte - 0x10, payload: try readFixedLengthPayload())
 
         // ── Key-Value Array (0x41), a defined Array subtype ──────────────────
         case 0x41:
@@ -166,11 +188,24 @@ private struct _SnowedParser {
             defer { depth -= 1 }
             return .array(try readArrayElements())
 
-        // ── Object family (0x80–0xFE) ────────────────────────────────────────
-        case 0x80 ... 0xFE:
+        // ── Object family (0x80–0x8F) ────────────────────────────────────────
+        case 0x80 ... 0x8F:
             try enterContainer()
             defer { depth -= 1 }
             return .object(try readObjectPairs())
+
+        // ── Binary family, varuint form (0x90–0xAF, §5.7) ────────────────────
+        // 0x94 is Vector (§5.14), still a draft: like any unknown subtype it reads as Binary.
+        case 0x90 ... 0xAF:
+            return try binaryFamily(subtype: typeByte - 0x90, payload: try readVaruintPayload())
+
+        // ── Reserved, Vector element types and Document Header (§4.5, §7.3) ──
+        case 0xB0 ... 0xDF, 0xF0 ... 0xFD:
+            throw corrupted("Reserved type byte \(hexByte(typeByte)) (§4.5)")
+        case 0xE0 ... 0xEF:
+            throw corrupted("Vector element type byte \(hexByte(typeByte)) outside a Vector (§4.5)")
+        case 0xFE:
+            throw corrupted("Document Header (0xFE) is only allowed once, before the root value (§7.3)")
 
         // ── Sentinel (0xFF) ──────────────────────────────────────────────────
         case 0xFF:
@@ -179,7 +214,7 @@ private struct _SnowedParser {
         default:
             // UInt8 is fully covered above (0x00–0xFF), but the compiler requires
             // a default clause. This path is unreachable.
-            throw corrupted("Unhandled type byte 0x\(String(typeByte, radix: 16, uppercase: true))")
+            throw corrupted("Unhandled type byte \(hexByte(typeByte))")
         }
     }
 
@@ -190,17 +225,55 @@ private struct _SnowedParser {
         depth += 1
     }
 
-    private mutating func readLengthPrefixed() throws -> Data {
-        let len: UInt64
+    /// A Binary-family value (§5.7–§5.10) from its subtype (the type byte's offset from 0x10 or
+    /// 0x90) and payload. Both forms decode identically (§5.7.1); unknown subtypes are Binary.
+    private func binaryFamily(subtype: UInt8, payload data: Data) throws -> SnowedValue {
+        switch subtype {
+        case 1:
+            guard let s = String(data: data, encoding: .utf8) else {
+                throw corrupted("Invalid UTF-8 in String value")
+            }
+            return .string(s)
+        case 2:
+            guard let s = String(data: data, encoding: .utf8), let d = SnowedDecimal(s) else {
+                throw corrupted("Invalid Decimal string")
+            }
+            return .decimal(d)
+        case 3:
+            guard data.count == 16 else {
+                throw corrupted("UUID payload must be exactly 16 bytes, got \(data.count)")
+            }
+            let uuid = data.withUnsafeBytes { UUID(uuid: $0.load(as: uuid_t.self)) }
+            return .uuid(uuid)
+        default:
+            return .binary(data)
+        }
+    }
+
+    /// A minimal varuint (§3.3).
+    private mutating func readVaruint(what: String) throws -> UInt64 {
         do {
-            len = try Varuint.read(bytes, at: &offset)
+            return try Varuint.read(bytes, at: &offset)
         } catch Varuint.ReadError.truncated {
             throw unexpectedEnd()
         } catch Varuint.ReadError.overflow {
-            throw corrupted("Binary length varuint overflows 64 bits")
+            throw corrupted("\(what) varuint overflows 64 bits")
         } catch {
-            throw corrupted("Binary length varuint is not minimally encoded")
+            throw corrupted("\(what) varuint is not minimally encoded")
         }
+    }
+
+    /// Payload of the varuint Binary family (0x90–0xAF): a minimal varuint length, then the bytes.
+    private mutating func readVaruintPayload() throws -> Data {
+        try readPayload(length: try readVaruint(what: "Binary length"))
+    }
+
+    /// Payload of the fixed-length Binary family (0x10–0x3F): an 8-byte LE length, then the bytes.
+    private mutating func readFixedLengthPayload() throws -> Data {
+        try readPayload(length: try readLE64())
+    }
+
+    private mutating func readPayload(length len: UInt64) throws -> Data {
         guard len <= Int.max else { throw corrupted("Binary/String length exceeds platform maximum") }
         return try readBytes(Int(len))
     }
@@ -266,6 +339,10 @@ private struct _SnowedParser {
 
     // MARK: Error helpers
 
+    private func hexByte(_ b: UInt8) -> String {
+        "0x" + String(b, radix: 16, uppercase: true)
+    }
+
     private func unexpectedEnd() -> DecodingError {
         corrupted("Unexpected end of Snowed data")
     }
@@ -277,9 +354,11 @@ private struct _SnowedParser {
     }
 }
 
-/// Bytes that identify a key for duplicate detection: its canonical encoding.
+/// Bytes that identify a key for duplicate detection and map-entry ordering: its canonical
+/// 0.4 encoding without a header. Both Binary forms decode to the same value, so they share
+/// an identity, and output order doesn't depend on the encoding target.
 func keyIdentity(_ key: SnowedValue) throws -> [UInt8] {
-    Array(try SnowedEncoder().encode(key))
+    try serializeDocument(key, maxDepth: Int.max, target: .v0_4, header: false)
 }
 
 /// A record read from either form (§5.11.1): an Object, or a Key-Value Array whose keys are
@@ -655,7 +734,7 @@ private func decodeTyped<T: Decodable>(
     if type == Data.self {
         guard case .binary(let d) = value else {
             throw DecodingError.typeMismatch(Data.self, DecodingError.Context(
-                codingPath: codingPath, debugDescription: "Expected Binary (0x10)"
+                codingPath: codingPath, debugDescription: "Expected Binary (0x90 or 0x10)"
             ))
         }
         return d as! T
@@ -663,7 +742,7 @@ private func decodeTyped<T: Decodable>(
     if type == Decimal.self || type == SnowedDecimal.self {
         guard case .decimal(let d) = value else {
             throw DecodingError.typeMismatch(T.self, DecodingError.Context(
-                codingPath: codingPath, debugDescription: "Expected Decimal (0x12)"
+                codingPath: codingPath, debugDescription: "Expected Decimal (0x92 or 0x12)"
             ))
         }
         if type == SnowedDecimal.self { return d as! T }
@@ -679,7 +758,7 @@ private func decodeTyped<T: Decodable>(
     if type == UUID.self {
         guard case .uuid(let u) = value else {
             throw DecodingError.typeMismatch(UUID.self, DecodingError.Context(
-                codingPath: codingPath, debugDescription: "Expected UUID (0x13)"
+                codingPath: codingPath, debugDescription: "Expected UUID (0x93 or 0x13)"
             ))
         }
         return u as! T

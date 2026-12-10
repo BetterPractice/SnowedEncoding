@@ -6,7 +6,9 @@ import Foundation
 ///
 /// See `tests/conformance/README.md` for the vector format. For every case with an expected
 /// value, the runner checks the decoded value, a semantic re-encode round-trip, and (unless the
-/// case sets `"canonical": false`) that re-encoding reproduces the original bytes exactly.
+/// case sets `"canonical": false`) that re-encoding reproduces the original bytes exactly. The
+/// re-encode uses the case's `target` (default "0.4"), with the Document Header suppressed
+/// unless the case sets `"header": true`.
 /// Cases with `"error": true` must fail to decode.
 @Suite("Conformance Vectors")
 struct ConformanceTests {
@@ -41,7 +43,15 @@ struct ConformanceTests {
             return
         }
 
-        let reencoded = try SnowedEncoder().encode(decoded)
+        // Re-encode at the case's target, with the header suppressed unless the case asks for it.
+        let encoder = SnowedEncoder()
+        guard let target = SnowedEncoder.Target(rawValue: testCase.target ?? "0.4") else {
+            Issue.record("\(testCase): unknown target \(testCase.target ?? "")")
+            return
+        }
+        encoder.target = target
+        encoder.suppressDocumentHeader = !(testCase.header ?? false)
+        let reencoded = try encoder.encode(decoded)
         let redecoded = try SnowedDecoder().decode(from: reencoded)
         if let mismatch = mismatch(redecoded, expected, path: "$") {
             Issue.record("\(testCase): round-trip mismatch at \(mismatch)")
@@ -195,8 +205,10 @@ struct VectorCase: Decodable, Sendable, CustomTestStringConvertible, CustomStrin
     let decoded: ExpectedValue?
     let error: Bool?
     let canonical: Bool?
+    let target: String?
+    let header: Bool?
 
-    enum CodingKeys: String, CodingKey { case name, hex, decoded, error, canonical }
+    enum CodingKeys: String, CodingKey { case name, hex, decoded, error, canonical, target, header }
 
     var description: String { "[\(suite)] \(name)" }
     var testDescription: String { "\(suite)/\(name)" }

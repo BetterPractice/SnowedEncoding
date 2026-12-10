@@ -27,13 +27,13 @@ assert back == p
 
 ## API
 
-### `snowed.dumps(obj, *, max_depth=64) -> bytes`
+### `snowed.dumps(obj, *, max_depth=64, target=Target.V0_4, header=True) -> bytes`
 
-Encodes `obj` to Snowed wire bytes. Accepts any supported Python value (see type mapping below). Raises `SnowedEncodeError` if it can't be encoded.
+Encodes `obj` to Snowed wire bytes. Accepts any supported Python value (see type mapping below). Raises `SnowedEncodeError` if it can't be encoded. `target` and `header` are described in [Encoding target and Document Header](#encoding-target-and-document-header).
 
 ### `snowed.loads(data, *, max_depth=64) -> object`
 
-Decodes Snowed wire bytes (`bytes`, `bytearray` or `memoryview`) to native Python types. Objects decode as `dict`, Key-Value Arrays as `snowed.Map`, arrays as `list`. Raises `SnowedDecodeError` for invalid input, including trailing bytes after the root value.
+Decodes Snowed wire bytes (`bytes`, `bytearray` or `memoryview`) to native Python types. Objects decode as `dict`, Key-Value Arrays as `snowed.Map`, arrays as `list`. The data may start with a Document Header. Raises `SnowedDecodeError` for invalid input, including trailing bytes after the root value.
 
 ### `snowed.loads_value(data, *, max_depth=64) -> SnowedValue`
 
@@ -43,9 +43,22 @@ Decodes to a type-preserving `SnowedValue` tree. Use this when you need to disti
 
 Decodes a root Object (or a Key-Value Array with String keys) into an instance of the `@dataclass` `cls`. See [Dataclasses](#dataclasses).
 
-### `snowed.dump(obj, fp, *, max_depth=64)` / `snowed.load(fp, *, max_depth=64)`
+### `snowed.dump(obj, fp, *, max_depth=64, target=Target.V0_4, header=True)` / `snowed.load(fp, *, max_depth=64)`
 
-File-object equivalents of `dumps` / `loads`: `dump` calls `fp.write(bytes)`, and `load` calls `fp.read()` and decodes the whole result as exactly one value.
+Stream equivalents of `dumps` / `loads`. `dump` writes one complete document (with its own header, by default) with `fp.write(bytes)`. `load` reads one document from a binary stream with `fp.read(n)`: the optional header and the root value, and **nothing after them** (spec §7.1). A stream that carries several documents is read with one `load` call each; bytes after the value stay in the stream rather than raising. A stream that ends inside a value raises `SnowedDecodeError`.
+
+```python
+buf = io.BytesIO()
+snowed.dump({"seq": 1}, buf)
+snowed.dump({"seq": 2}, buf)
+buf.seek(0)
+snowed.load(buf)   # {'seq': 1}
+snowed.load(buf)   # {'seq': 2}
+```
+
+### `snowed.header_revision(data) -> int | None`
+
+Returns the revision named by the Document Header at the start of `data`, or `None` if there is none. Only the header is read. Raises `SnowedDecodeError` if the revision is a malformed varuint.
 
 ---
 
@@ -59,10 +72,10 @@ File-object equivalents of `dumps` / `loads`: `dump` calls `fp.write(bytes)`, an
 | `SnowedUInt64(n)` | UInt64 (0x05) | Explicit wrapper to force unsigned encoding |
 | `float` | Float64 (0x08) | |
 | `datetime.datetime` | DateTime (0x09) | Must be timezone-aware; encoded as UTC ms since epoch |
-| `bytes` / `bytearray` | Binary (0x10) | |
-| `str` | String (0x11) | |
-| `decimal.Decimal` | Decimal (0x12) | Canonicalised per §5.9, exactly at any precision; NaN, sNaN and ±Infinity raise `SnowedEncodeError` |
-| `uuid.UUID` | UUID (0x13) | `uuid.UUID.bytes` is RFC 4122 order; no swap needed |
+| `bytes` / `bytearray` | Binary (0x90) | 0x10 for target 0.3 |
+| `str` | String (0x91) | 0x11 for target 0.3 |
+| `decimal.Decimal` | Decimal (0x92) | 0x12 for target 0.3. Canonicalised per §5.9, exactly at any precision; NaN, sNaN and ±Infinity raise `SnowedEncodeError` |
+| `uuid.UUID` | UUID (0x93) | 0x13 for target 0.3. `uuid.UUID.bytes` is RFC 4122 order; no swap needed |
 | `list` / `tuple` | Array (0x40) | |
 | `dict` with only `str` keys | Object (0x80) | Keys exactly `str` (not subclasses such as `StrEnum`); `{}` counts. Normalized to NFC (see [Object keys](#object-keys)) |
 | any other `dict` | Key-Value Array (0x41) | Keys encoded as ordinary values; see [Maps and records](#maps-and-records) |
@@ -243,22 +256,55 @@ obj  = snowed.loads_dataclass(data, MyClass, max_depth=128)
 
 ---
 
-## Forward Compatibility
+## Encoding target and Document Header
 
-Unknown type bytes are rounded down to the nearest base type per §4.4 of the spec:
+`dumps` and `dump` take two options (spec §7.3, §7.4):
+
+- **`target`**: `snowed.Target.V0_4` (default) or `snowed.Target.V0_3`. The strings `"0.4"` and `"0.3"` are accepted too. Any other value raises `SnowedEncodeError`; there is no fallback.
+- **`header`**: `True` (default) writes a Document Header, `FE 01`, once at the start of each document. `False` suppresses it. Target 0.3 never writes one.
+
+| Target | Binary / String / Decimal / UUID | Document Header |
+|---|---|---|
+| `V0_4` (default) | 0x90 / 0x91 / 0x92 / 0x93, varuint length | `FE 01`, unless `header=False` |
+| `V0_3` | 0x10 / 0x11 / 0x12 / 0x13, 8-byte little-endian length | never |
+
+Every other type is written the same way for both targets. Use target 0.3 while some readers still only know 0.3: they misread 0.4 data.
+
+```python
+snowed.dumps("hi")                          # FE 01 91 02 68 69
+snowed.dumps("hi", header=False)            # 91 02 68 69
+snowed.dumps("hi", target=snowed.Target.V0_3)
+# 11 02 00 00 00 00 00 00 00 68 69
+```
+
+The header is written only by `dumps` / `dump`, before the root value. Nested values (dataclass fields, list elements, `SnowedValue` children) never get one.
+
+**Decoding** accepts a header before the root value, whatever revision it names (including 0 and revisions newer than 1); the revision never changes how the document is parsed. A malformed revision varuint, a header with no value after it, or 0xFE anywhere else a value is expected (a second header, an Array element, an Object value, a Key-Value Array key or value) raises `SnowedDecodeError`. Use `snowed.header_revision(data)` to read the revision.
+
+## Binary-family forms
+
+Binary, String, Decimal and UUID each have two forms, and decoding accepts both, in any mix within one document. They decode to the same value with the same checks (UTF-8 for String, plain decimal syntax for Decimal, exactly 16 bytes for UUID):
+
+- **0x90–0x93** (and unknown 0x94–0xAF): a minimal unsigned LEB128 `varuint` length (spec §3.3), 1 byte for lengths up to 127, at most 10. Decoding raises `SnowedDecodeError` for a non-minimal length (such as `85 00` for 5), one above 2⁶⁴ − 1, or one cut off by the end of input.
+- **0x10–0x13** (and unknown 0x14–0x3F): the legacy fixed 8-byte little-endian length (spec §5.7.1), written only for target 0.3.
+
+In both forms a length longer than the remaining input is a decode error. Vector (0x94) is a draft type and isn't implemented: it decodes as Binary.
+
+## Forward Compatibility and reserved bytes
+
+Unknown type bytes below 0xB0 are rounded down to the nearest base type per §4.4 of the spec:
 
 | Unknown byte range | Decoded as |
 |---|---|
 | 0x01 | Null |
 | 0x06–0x07 | Int64 |
 | 0x0A–0x0F | Float64 |
-| 0x14–0x3F | Binary |
+| 0x14–0x3F | Binary (fixed length) |
 | 0x42–0x7F | Array (sentinel still terminates) |
-| 0x81–0xFE | Object |
+| 0x81–0x8F | Object |
+| 0x94–0xAF | Binary (varuint length) |
 
-## Length Fields
-
-Binary, String, Decimal, UUID and unknown 0x14–0x3F values carry their payload length as a minimal unsigned LEB128 `varuint` (spec §3.3): 1 byte for lengths up to 127, 2 up to 16,383, at most 10. Encoding always writes the shortest form. Decoding raises `SnowedDecodeError` for a non-minimal length (such as `85 00` for 5), one above 2⁶⁴ − 1, one cut off by the end of input, or one longer than the remaining input. A UUID's length must be the single byte `0x10`.
+Bytes from 0xB0 up are never rounded down (§4.5). Reserved bytes (0xB0–0xDF, 0xF0–0xFD), Vector element types (0xE0–0xEF) and the Document Header marker (0xFE) raise `SnowedDecodeError` wherever a value is expected, including in a dataclass field that isn't declared and would otherwise be ignored. The encoder never writes them. In an Object's key-length position, these bytes are ordinary key lengths (144–255 bytes).
 
 ---
 

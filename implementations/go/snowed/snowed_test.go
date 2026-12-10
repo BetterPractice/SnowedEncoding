@@ -19,6 +19,27 @@ func mustMarshal(t *testing.T, v any) []byte {
 	return b
 }
 
+// marshalBare encodes v for target 0.4 with the Document Header suppressed,
+// for tests about a value's bytes rather than the document.
+func marshalBare(t *testing.T, v any) []byte {
+	t.Helper()
+	return marshalWith(t, v, snowed.TargetV04, true)
+}
+
+func marshalWith(t *testing.T, v any, target snowed.Target, suppressHeader bool) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc := snowed.NewEncoder(&buf)
+	if err := enc.SetTarget(target); err != nil {
+		t.Fatalf("SetTarget: %v", err)
+	}
+	enc.SetSuppressHeader(suppressHeader)
+	if err := enc.Encode(v); err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
 func mustUnmarshal(t *testing.T, data []byte, v any) {
 	t.Helper()
 	if err := snowed.Unmarshal(data, v); err != nil {
@@ -104,45 +125,48 @@ func (e *parseHexError) Error() string { return "invalid hex: " + e.s }
 
 // ── Wire-byte tests ───────────────────────────────────────────────────────────
 
+// Marshal writes target 0.4 by default: a Document Header (FE 01), then the
+// value with the varuint Binary family.
+
 func TestWireNull(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.NullValue()), "00")
+	assertBytes(t, mustMarshal(t, snowed.NullValue()), "FE 01 00")
 }
 
 func TestWireBoolFalse(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.BoolValue(false)), "02")
+	assertBytes(t, mustMarshal(t, snowed.BoolValue(false)), "FE 01 02")
 }
 
 func TestWireBoolTrue(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.BoolValue(true)), "03")
+	assertBytes(t, mustMarshal(t, snowed.BoolValue(true)), "FE 01 03")
 }
 
 func TestWireInt64_42(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.Int64Value(42)), "04 2A 00 00 00 00 00 00 00")
+	assertBytes(t, mustMarshal(t, snowed.Int64Value(42)), "FE 01 04 2A 00 00 00 00 00 00 00")
 }
 
 func TestWireInt64_Minus1(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.Int64Value(-1)), "04 FF FF FF FF FF FF FF FF")
+	assertBytes(t, mustMarshal(t, snowed.Int64Value(-1)), "FE 01 04 FF FF FF FF FF FF FF FF")
 }
 
 func TestWireUInt64Max(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.UInt64Value(^uint64(0))), "05 FF FF FF FF FF FF FF FF")
+	assertBytes(t, mustMarshal(t, snowed.UInt64Value(^uint64(0))), "FE 01 05 FF FF FF FF FF FF FF FF")
 }
 
 func TestWireFloat64_314(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.Float64Value(3.14)), "08 1F 85 EB 51 B8 1E 09 40")
+	assertBytes(t, mustMarshal(t, snowed.Float64Value(3.14)), "FE 01 08 1F 85 EB 51 B8 1E 09 40")
 }
 
 func TestWireBinaryDeadBeef(t *testing.T) {
 	assertBytes(t,
 		mustMarshal(t, snowed.BinaryValue([]byte{0xDE, 0xAD, 0xBE, 0xEF})),
-		"10 04 DE AD BE EF",
+		"FE 01 90 04 DE AD BE EF",
 	)
 }
 
 func TestWireStringHello(t *testing.T) {
 	assertBytes(t,
 		mustMarshal(t, snowed.StringValue("hello")),
-		"11 05 68 65 6C 6C 6F",
+		"FE 01 91 05 68 65 6C 6C 6F",
 	)
 }
 
@@ -150,26 +174,26 @@ func TestWireUUID(t *testing.T) {
 	u := snowed.UUID{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
 	assertBytes(t,
 		mustMarshal(t, snowed.UUIDValue(u)),
-		"13 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
+		"FE 01 93 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
 	)
 }
 
 func TestWireEmptyArray(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.ArrayValue(nil)), "40 FF")
+	assertBytes(t, mustMarshal(t, snowed.ArrayValue(nil)), "FE 01 40 FF")
 }
 
 func TestWireArrayTrueAnd42(t *testing.T) {
 	arr := snowed.ArrayValue([]snowed.Value{snowed.BoolValue(true), snowed.Int64Value(42)})
-	assertBytes(t, mustMarshal(t, arr), "40 03 04 2A 00 00 00 00 00 00 00 FF")
+	assertBytes(t, marshalBare(t, arr), "40 03 04 2A 00 00 00 00 00 00 00 FF")
 }
 
 func TestWireEmptyObject(t *testing.T) {
-	assertBytes(t, mustMarshal(t, snowed.ObjectValue(map[string]snowed.Value{})), "80 00")
+	assertBytes(t, mustMarshal(t, snowed.ObjectValue(map[string]snowed.Value{})), "FE 01 80 00")
 }
 
 func TestWireObjectX1(t *testing.T) {
 	obj := snowed.ObjectValue(map[string]snowed.Value{"x": snowed.Int64Value(1)})
-	assertBytes(t, mustMarshal(t, obj), "80 01 78 04 01 00 00 00 00 00 00 00 00")
+	assertBytes(t, marshalBare(t, obj), "80 01 78 04 01 00 00 00 00 00 00 00 00")
 }
 
 // ── Value round-trips ─────────────────────────────────────────────────────────
@@ -361,11 +385,11 @@ type uuidStructString struct {
 
 func TestRoundTripUUIDStringTag(t *testing.T) {
 	orig := uuidStructString{ID: "550e8400-e29b-41d4-a716-446655440000"}
-	b := mustMarshal(t, orig)
+	b := marshalBare(t, orig)
 	// Wire layout: 0x80 [key_len=2] 'i' 'd' [value_type] ...
 	// value type byte is at index 4.
-	if b[4] != 0x13 {
-		t.Errorf("expected type byte 0x13, got 0x%02X", b[4])
+	if b[4] != 0x93 {
+		t.Errorf("expected type byte 0x93, got 0x%02X", b[4])
 	}
 	var out uuidStructString
 	mustUnmarshal(t, b, &out)
@@ -468,25 +492,39 @@ func TestDecodeUnexpectedEOF(t *testing.T) {
 func TestDecodeLengthNearInt32Max(t *testing.T) {
 	var v snowed.Value
 	// varuint 2^31-1 (FF FF FF FF 07) with no payload.
-	data := []byte{0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x07}
+	data := []byte{0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0x07}
 	if err := snowed.Unmarshal(data, &v); err == nil {
 		t.Error("expected error for length near int32 max")
+	}
+	// The same length in the fixed-length form.
+	data = []byte{0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0}
+	if err := snowed.Unmarshal(data, &v); err == nil {
+		t.Error("expected error for fixed length near int32 max")
+	}
+	// A fixed length above 2^63.
+	data = []byte{0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	if err := snowed.Unmarshal(data, &v); err == nil {
+		t.Error("expected error for fixed length 2^64-1")
 	}
 }
 
 func TestDecodeInvalidDecimal(t *testing.T) {
 	for _, s := range []string{"abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3"} {
-		data := append([]byte{0x12, byte(len(s))}, s...)
 		var v snowed.Value
-		if err := snowed.Unmarshal(data, &v); err == nil {
+		if err := snowed.Unmarshal(binaryFamily(0x92, []byte(s)), &v); err == nil {
 			t.Errorf("expected error for decimal payload %q", s)
+		}
+		if err := snowed.Unmarshal(binaryFamily(0x12, []byte(s)), &v); err == nil {
+			t.Errorf("expected error for fixed-length decimal payload %q", s)
 		}
 	}
 	// Valid but non-canonical is accepted.
-	var v snowed.Value
-	mustUnmarshal(t, append([]byte{0x12, 4}, "1.50"...), &v)
-	if v.Type != snowed.TypeDecimal || v.Decimal != "1.50" {
-		t.Errorf("got %+v, want Decimal 1.50", v)
+	for _, tb := range []byte{0x92, 0x12} {
+		var v snowed.Value
+		mustUnmarshal(t, binaryFamily(tb, []byte("1.50")), &v)
+		if v.Type != snowed.TypeDecimal || v.Decimal != "1.50" {
+			t.Errorf("0x%02X: got %+v, want Decimal 1.50", tb, v)
+		}
 	}
 }
 
@@ -717,14 +755,25 @@ func TestForwardCompatUnknownFloatSubtype(t *testing.T) {
 }
 
 func TestForwardCompatUnknownBinarySubtype(t *testing.T) {
-	// 0x14 → Binary
-	payload := []byte("test")
-	data := []byte{0x14, byte(len(payload))}
-	data = append(data, payload...)
-	var v snowed.Value
-	mustUnmarshal(t, data, &v)
-	if v.Type != snowed.TypeBinary || string(v.Binary) != "test" {
-		t.Errorf("unexpected value: %+v", v)
+	// 0x14–0x3F → fixed-length Binary; 0x94–0xAF → varuint Binary. 0x94 is
+	// the draft Vector, not implemented, so it is Binary too.
+	for _, tb := range []byte{0x14, 0x3F, 0x94, 0x95, 0xAF} {
+		var v snowed.Value
+		mustUnmarshal(t, binaryFamily(tb, []byte("test")), &v)
+		if v.Type != snowed.TypeBinary || string(v.Binary) != "test" {
+			t.Errorf("0x%02X: unexpected value: %+v", tb, v)
+		}
+	}
+}
+
+func TestForwardCompatUnknownObjectSubtype(t *testing.T) {
+	// 0x81–0x8F → Object.
+	for _, tb := range []byte{0x81, 0x8F} {
+		var v snowed.Value
+		mustUnmarshal(t, []byte{tb, 0x01, 'a', 0x03, 0x00}, &v)
+		if v.Type != snowed.TypeObject || !v.Object["a"].Bool {
+			t.Errorf("0x%02X: unexpected value: %+v", tb, v)
+		}
 	}
 }
 
@@ -744,7 +793,11 @@ func floatBitsLE(f float64) []byte {
 
 func mathFloat64bits(f float64) uint64 {
 	// Avoid importing math in test file by reusing snowed's encoding.
-	b, _ := snowed.Marshal(snowed.Float64Value(f))
+	var buf bytes.Buffer
+	enc := snowed.NewEncoder(&buf)
+	enc.SetSuppressHeader(true)
+	_ = enc.Encode(snowed.Float64Value(f))
+	b := buf.Bytes()
 	// b = [0x08, b0..b7] — skip type byte.
 	return uint64(b[1]) | uint64(b[2])<<8 | uint64(b[3])<<16 | uint64(b[4])<<24 |
 		uint64(b[5])<<32 | uint64(b[6])<<40 | uint64(b[7])<<48 | uint64(b[8])<<56
@@ -764,9 +817,9 @@ func nestedArrayBytes(depth int) []byte {
 }
 
 func TestMarshalerOutputWrittenAsReturned(t *testing.T) {
-	inner := []byte{0x80, 0x01, 'x', 0x12, 3, '1', '.', '5', 0x00}
+	inner := []byte{0x80, 0x01, 'x', 0x92, 3, '1', '.', '5', 0x00}
 	got := mustMarshal(t, []rawMarshaler{{inner}})
-	want := append(append([]byte{0x40}, inner...), 0xFF)
+	want := append(append([]byte{0xFE, 0x01, 0x40}, inner...), 0xFF)
 	if !bytes.Equal(got, want) {
 		t.Errorf("got %X, want %X", got, want)
 	}
@@ -797,9 +850,15 @@ func TestMarshalerInvalidOutputErrors(t *testing.T) {
 		"trailing bytes":    {0x00, 0x00},
 		"two values":        {0x03, 0x02},
 		"bare sentinel":     {0xFF},
-		"invalid UTF-8":     {0x11, 1, 0xC3},
-		"invalid decimal":   {0x12, 3, 'a', 'b', 'c'},
-		"non-canonical dec": {0x12, 4, '1', '.', '5', '0'},
+		"invalid UTF-8":     {0x91, 1, 0xC3},
+		"invalid decimal":   {0x92, 3, 'a', 'b', 'c'},
+		"non-canonical dec": {0x92, 4, '1', '.', '5', '0'},
+		"fixed invalid dec": binaryFamily(0x12, []byte("1.50")),
+		"document header":   {0xFE, 0x01, 0x00},
+		"nested header":     {0x40, 0xFE, 0x01, 0x00, 0xFF},
+		"reserved byte":     {0xC0},
+		"vector elem type":  {0x40, 0xE0, 0xFF},
+		"vector":            {0x94, 0x02, 0x08, 0x00},
 		"non-NFC key":       objectBytes(keyNFD),
 		"NFC collision":     objectBytes(keyNFC, keyNFD),
 		"duplicate key":     objectBytes("a", "a"),

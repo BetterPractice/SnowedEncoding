@@ -13,7 +13,8 @@ from typing import Annotated, Any, Callable, Iterator, TypeVar, get_args, get_or
 from ._decimal_text import PLAIN_DECIMAL
 from ._keys import nfc_key
 from ._kv import canonical_key
-from ._reader import SnowedReader
+from . import _typebyte
+from ._reader import SnowedReader, _ReaderBase
 from ._types import (
     SnowedDecodeError,
     SnowedUInt64,
@@ -38,7 +39,7 @@ def _decimal_string(data: bytes) -> str:
 
 # ── Object keys (spec §6.1) ───────────────────────────────────────────────────
 
-def _read_key(reader: SnowedReader) -> tuple[str, bytes] | None:
+def _read_key(reader: _ReaderBase) -> tuple[str, bytes] | None:
     """Read one object key. Returns ``None`` at the object terminator,
     otherwise the NFC-normalized key and its raw bytes."""
     key_len = reader.read_byte()
@@ -75,7 +76,7 @@ def _check_key(key: str, key_bytes: bytes, raw_by_key: dict[str, bytes]) -> None
 
 # ── Key-Value Arrays (spec §5.11.1) ──────────────────────────────────────────
 
-def _check_container_depth(reader: SnowedReader, depth: int) -> None:
+def _check_container_depth(reader: _ReaderBase, depth: int) -> None:
     if depth >= reader.max_depth:
         raise SnowedDecodeError(
             f"Maximum nesting depth {reader.max_depth} exceeded"
@@ -83,10 +84,10 @@ def _check_container_depth(reader: SnowedReader, depth: int) -> None:
 
 
 def _iter_pairs(
-    reader: SnowedReader,
+    reader: _ReaderBase,
     depth: int,
-    read_key: Callable[[int, SnowedReader, int], Any],
-    read_value: Callable[[int, SnowedReader, int], Any],
+    read_key: Callable[[int, _ReaderBase, int], Any],
+    read_value: Callable[[int, _ReaderBase, int], Any],
 ) -> Iterator[tuple[Any, Any]]:
     """Read the pairs of a Key-Value Array whose 0x41 type byte has been
     consumed, yielding ``(key, value)`` for each pair Object. The callbacks
@@ -132,11 +133,11 @@ def _iter_pairs(
         yield key, value
 
 
-def _value_reader(type_byte: int, reader: SnowedReader, depth: int) -> SnowedValue:
+def _value_reader(type_byte: int, reader: _ReaderBase, depth: int) -> SnowedValue:
     return _decode_value_with_type(type_byte, reader, depth=depth)
 
 
-def _native_reader(type_byte: int, reader: SnowedReader, depth: int) -> Any:
+def _native_reader(type_byte: int, reader: _ReaderBase, depth: int) -> Any:
     return _decode_with_type(type_byte, reader, depth=depth)
 
 
@@ -144,7 +145,7 @@ def _duplicate_key_error(key: SnowedValue) -> SnowedDecodeError:
     return SnowedDecodeError(f"Duplicate key {key!r} in Key-Value Array")
 
 
-def _decode_kvarray_value(reader: SnowedReader, depth: int) -> _SVKeyValueArray:
+def _decode_kvarray_value(reader: _ReaderBase, depth: int) -> _SVKeyValueArray:
     pairs: list[tuple[SnowedValue, SnowedValue]] = []
     seen: set[object] = set()
     for key, value in _iter_pairs(reader, depth, _value_reader, _value_reader):
@@ -215,13 +216,22 @@ def _to_native_map(pairs: Any) -> Map:
 
 # ── Native decode (returns Python built-in types) ─────────────────────────────
 
-def decode(reader: SnowedReader, *, depth: int = 0) -> Any:
-    """Decode one value from *reader*, returning native Python types."""
+def decode(reader: _ReaderBase, *, depth: int = 0) -> Any:
+    """Decode one value from *reader*, returning native Python types.
+    A Document Header is not accepted here; see :func:`decode_root`."""
     type_byte = reader.read_type_byte()
     return _decode_with_type(type_byte, reader, depth=depth)
 
 
-def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> Any:
+def decode_root(reader: _ReaderBase) -> tuple[int | None, Any]:
+    """Decode a document's root value, after an optional Document Header
+    (spec §7.3). Returns ``(revision, value)``; *revision* is ``None``
+    without a header."""
+    revision, type_byte = reader.read_root_type_byte()
+    return revision, _decode_with_type(type_byte, reader, depth=0)
+
+
+def _decode_with_type(type_byte: int, reader: _ReaderBase, *, depth: int) -> Any:
     base = SnowedReader.base_type(type_byte)
 
     if base == 0x00:  # Null family
@@ -246,16 +256,17 @@ def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> An
             )
         return value
 
-    if base == 0x10:  # Binary family
-        data = reader.read_length_prefixed_bytes()
-        if type_byte == 0x11:  # String
+    if base == 0x10 or base == 0x90:  # Binary family, either length form
+        data = reader.read_binary_payload(base)
+        subtype = _typebyte.binary_subtype(type_byte)
+        if subtype == 0x11:  # String
             try:
                 return data.decode("utf-8")
             except UnicodeDecodeError as e:
                 raise SnowedDecodeError(f"Invalid UTF-8 in String value: {e}") from e
-        if type_byte == 0x12:  # Decimal
+        if subtype == 0x12:  # Decimal
             return decimal.Decimal(_decimal_string(data))
-        if type_byte == 0x13:  # UUID
+        if subtype == 0x13:  # UUID
             if len(data) != 16:
                 raise SnowedDecodeError(
                     f"UUID payload must be 16 bytes, got {len(data)}"
@@ -314,14 +325,21 @@ def _decode_with_type(type_byte: int, reader: SnowedReader, *, depth: int) -> An
 
 # ── SnowedValue decode (type-preserving) ─────────────────────────────────────
 
-def decode_value(reader: SnowedReader, *, depth: int = 0) -> SnowedValue:
-    """Decode one value from *reader*, returning a type-preserving :class:`SnowedValue`."""
+def decode_value(reader: _ReaderBase, *, depth: int = 0) -> SnowedValue:
+    """Decode one value from *reader*, returning a type-preserving :class:`SnowedValue`.
+    A Document Header is not accepted here; see :func:`decode_value_root`."""
     type_byte = reader.read_type_byte()
     return _decode_value_with_type(type_byte, reader, depth=depth)
 
 
+def decode_value_root(reader: _ReaderBase) -> tuple[int | None, SnowedValue]:
+    """Like :func:`decode_root`, returning a :class:`SnowedValue`."""
+    revision, type_byte = reader.read_root_type_byte()
+    return revision, _decode_value_with_type(type_byte, reader, depth=0)
+
+
 def _decode_value_with_type(
-    type_byte: int, reader: SnowedReader, *, depth: int
+    type_byte: int, reader: _ReaderBase, *, depth: int
 ) -> SnowedValue:
     base = SnowedReader.base_type(type_byte)
 
@@ -344,16 +362,17 @@ def _decode_value_with_type(
             return _SVDateTime(value)
         return _SVFloat64(value)
 
-    if base == 0x10:
-        data = reader.read_length_prefixed_bytes()
-        if type_byte == 0x11:
+    if base == 0x10 or base == 0x90:  # Binary family, either length form
+        data = reader.read_binary_payload(base)
+        subtype = _typebyte.binary_subtype(type_byte)
+        if subtype == 0x11:
             try:
                 return _SVStr(data.decode("utf-8"))
             except UnicodeDecodeError as e:
                 raise SnowedDecodeError(f"Invalid UTF-8 in String: {e}") from e
-        if type_byte == 0x12:
+        if subtype == 0x12:
             return _SVDecimal(_decimal_string(data))
-        if type_byte == 0x13:
+        if subtype == 0x13:
             if len(data) != 16:
                 raise SnowedDecodeError(
                     f"UUID payload must be 16 bytes, got {len(data)}"
@@ -405,9 +424,10 @@ def _decode_value_with_type(
 
 # ── Dataclass decode ──────────────────────────────────────────────────────────
 
-def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T:
+def decode_dataclass(reader: _ReaderBase, cls: type[T], *, depth: int = 0) -> T:
     """
-    Decode a Snowed Object into an instance of the ``@dataclass`` *cls*.
+    Decode a document's root Object (after an optional Document Header)
+    into an instance of the ``@dataclass`` *cls*.
 
     - Unknown keys in the wire data are ignored by default.
     - Fields absent in the wire data use their dataclass default values.
@@ -415,7 +435,7 @@ def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T
     if not dataclasses.is_dataclass(cls):
         raise SnowedDecodeError(f"{cls.__name__} is not a dataclass")
 
-    type_byte = reader.read_type_byte()
+    _revision, type_byte = reader.read_root_type_byte()
     if type_byte == 0x41:
         raw = _read_record_from_kvarray(reader, depth)
     elif SnowedReader.base_type(type_byte) == 0x80:
@@ -460,7 +480,7 @@ def decode_dataclass(reader: SnowedReader, cls: type[T], *, depth: int = 0) -> T
         ) from e
 
 
-def _read_record_from_object(reader: SnowedReader, depth: int) -> dict[str, Any]:
+def _read_record_from_object(reader: _ReaderBase, depth: int) -> dict[str, Any]:
     """Read an Object's fields into a dict (handles field reordering)."""
     _check_container_depth(reader, depth)
     raw: dict[str, Any] = {}
@@ -478,7 +498,7 @@ def _read_record_from_object(reader: SnowedReader, depth: int) -> dict[str, Any]
     return raw
 
 
-def _read_record_from_kvarray(reader: SnowedReader, depth: int) -> dict[str, Any]:
+def _read_record_from_kvarray(reader: _ReaderBase, depth: int) -> dict[str, Any]:
     """Read a record from a Key-Value Array whose keys are all Strings
     (spec §5.11.1). Keys are normalized to NFC; two keys equal after
     normalization, or a key that isn't a String, are decode errors."""

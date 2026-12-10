@@ -38,7 +38,7 @@ internal object SnowedDateTimeSerializer : KSerializer<SnowedDateTime> {
 
 /**
  * An arbitrary-precision decimal number stored as its canonical string (§5.9),
- * matching the Snowed Decimal wire type (0x12): plain notation, no exponent, no trailing
+ * matching the Snowed Decimal wire type (0x92, or 0x12 for target 0.3): plain notation, no exponent, no trailing
  * zeros, no leading zeros, negative zero normalised to `"0"`.
  *
  * The constructor requires canonical form, so `SnowedDecimal("1.50")` throws; use
@@ -82,7 +82,7 @@ internal object SnowedDecimalSerializer : KSerializer<SnowedDecimal> {
 // ── UUID ──────────────────────────────────────────────────────────────────────
 
 /**
- * A UUID, matching the Snowed UUID wire type (0x13): 16 bytes in RFC 4122 byte order.
+ * A UUID, matching the Snowed UUID wire type (0x93, or 0x13 for target 0.3): 16 bytes in RFC 4122 byte order.
  *
  * Immutable, with value equality. [toString] gives the lowercase hyphenated form.
  * On the JVM, convert to/from `java.util.UUID` with `toSnowedUuid()` / `toUuid()`.

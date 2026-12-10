@@ -67,7 +67,7 @@ extension SnowedValue: Equatable {
 // MARK: - SnowedDecimal
 
 /// An arbitrary-precision decimal held as its canonical string (spec §5.9), matching the
-/// Snowed Decimal type (0x12) exactly.
+/// Snowed Decimal type (0x92, or 0x12 in the fixed-length form) exactly.
 ///
 /// Foundation's `Decimal` holds 38 significant digits with an exponent of −128 to 127, so it
 /// can't represent every value another platform may send (Kotlin `BigDecimal`, Python

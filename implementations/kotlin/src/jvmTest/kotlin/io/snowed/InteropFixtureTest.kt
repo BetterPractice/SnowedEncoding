@@ -42,6 +42,9 @@ import kotlin.uuid.Uuid
 class InteropFixtureTest {
     private val snowed = SnowedFormat()
 
+    /** The writer's format for a fixture: its `target`, every other option at its default. */
+    private fun format(target: String) = SnowedFormat { this.target = EncodingTarget.of(target) }
+
     private val fixtures: List<JsonObject> by lazy {
         var dir: File? = File(System.getProperty("user.dir")).absoluteFile
         while (dir != null && !File(dir, "tests/interop/song.json").isFile) dir = dir.parentFile
@@ -58,13 +61,14 @@ class InteropFixtureTest {
 
     @Test fun dumpForFixtures() {
         if (System.getenv("SNOWED_DUMP_FIXTURES") == null) return
-        for (r in listOf<Byte?>(4, null)) println("FIXTURE kotlin rating=$r " +
-            snowed.encodeToByteArray(song(r)).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) })
+        for (target in EncodingTarget.entries) for (r in listOf<Byte?>(4, null)) println("FIXTURE kotlin target=$target rating=$r " +
+            format(target.version).encodeToByteArray(song(r)).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) })
     }
 
     private fun JsonObject.rating(): Byte? = this["rating"].let { if (it == null || it is JsonNull) null else it.jsonPrimitive.int.toByte() }
     private fun JsonObject.hex() = this["hex"]!!.jsonPrimitive.content
     private fun JsonObject.name() = this["name"]!!.jsonPrimitive.content
+    private fun JsonObject.target() = this["target"]!!.jsonPrimitive.content
 
     @Test fun decodesEveryFixture() {
         if (fixtures.isEmpty()) fail("no fixtures")
@@ -75,8 +79,11 @@ class InteropFixtureTest {
     }
 
     @Test fun encoderStillWritesKotlinFixtures() {
-        for (fx in fixtures.filter { it["writer"]!!.jsonPrimitive.content == "kotlin" }) {
-            val hex = snowed.encodeToByteArray(song(fx.rating())).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+        val mine = fixtures.filter { it["writer"]!!.jsonPrimitive.content == "kotlin" }
+        // Both targets must be covered, so a fixture file without them can't pass vacuously.
+        assertEquals(setOf("0.3", "0.4"), mine.map { it.target() }.toSet())
+        for (fx in mine) {
+            val hex = format(fx.target()).encodeToByteArray(song(fx.rating())).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
             assertEquals(fx.hex(), hex, "${fx.name()}: Kotlin's typed output changed; see tests/interop/README.md")
         }
     }

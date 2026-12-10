@@ -8,12 +8,27 @@ internal interface ByteSink {
 
 /**
  * Low-level writer that sends Snowed wire bytes to a [ByteSink] as they are produced.
- * Fixed-width values are little-endian; Binary-family lengths are minimal varuints (§3.3).
+ * Fixed-width values are little-endian. For [target] 0.4 the Binary family is 0x90–0x93 with
+ * minimal varuint lengths (§3.3, §5.7); for 0.3 it's 0x10–0x13 with 8-byte lengths (§5.7.1).
+ *
+ * One writer writes one document. The Document Header is written only by
+ * [writeDocumentHeader], once, before anything else; nested values never write one.
  */
-internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: Int = 64) {
+internal class SnowedWriter(
+    private val sink: ByteSink,
+    private val maxDepth: Int = 64,
+    private val target: EncodingTarget = EncodingTarget.V0_4,
+) {
 
     /** Writes to an in-memory buffer; read it back with [toByteArray]. */
-    constructor(maxDepth: Int = 64) : this(ByteArrayBuilder(), maxDepth)
+    constructor(maxDepth: Int = 64, target: EncodingTarget = EncodingTarget.V0_4) :
+        this(ByteArrayBuilder(), maxDepth, target)
+
+    /** Whether anything has been written yet: the header is only valid before the root value. */
+    private var started = false
+
+    /** Base of the Binary family for [target]: 0x90 (varuint length) or 0x10 (fixed length). */
+    private val blobBase = if (target == EncodingTarget.V0_3) 0x10 else 0x90
 
     /**
      * Current Array/Object nesting (§7.2). Checked here so typed values, [SnowedValue] trees
@@ -26,43 +41,53 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
     }
 
     /**
-     * Type byte plus an 8-byte scalar payload or a varuint length (up to 10 bytes), sent to
-     * the sink in one call.
+     * Type byte plus an 8-byte scalar, an 8-byte length (target 0.3) or a varuint length (up
+     * to 10 bytes), sent to the sink in one call.
      */
-    private val header = ByteArray(1 + Varuint.MAX_BYTES)
+    private val scratch = ByteArray(1 + Varuint.MAX_BYTES)
 
     /** The bytes written so far, when writing to the in-memory buffer. */
     fun toByteArray(): ByteArray =
         (sink as? ByteArrayBuilder)?.toByteArray() ?: error("SnowedWriter isn't writing to memory")
 
+    /**
+     * Writes the Document Header (§7.3) for [target] if it has one (0.4: `FE 01`; 0.3: none).
+     * Must be the first call: a header anywhere but before the root value is invalid.
+     */
+    fun writeDocumentHeader() {
+        check(!started) { "The Document Header must come before the root value" }
+        started = true
+        if (target == EncodingTarget.V0_4) sink.write(DOCUMENT_HEADER_V0_4)
+    }
+
     // ── Primitives ────────────────────────────────────────────────────────────
 
-    fun writeNull() { sink.write(0x00) }
-    fun writeBool(v: Boolean) { sink.write(if (v) 0x03 else 0x02) }
+    fun writeNull() { byte(0x00) }
+    fun writeBool(v: Boolean) { byte(if (v) 0x03 else 0x02) }
 
-    fun writeInt64(v: Long)       = writeHeader(0x04, v.toULong())
-    fun writeUInt64(v: ULong)     = writeHeader(0x05, v)
-    fun writeFloat64(v: Double)   = writeHeader(0x08, v.toBits().toULong())
-    fun writeDateTime(ms: Double) = writeHeader(0x09, ms.toBits().toULong())
+    fun writeInt64(v: Long)       = writeFixed(0x04, v.toULong())
+    fun writeUInt64(v: ULong)     = writeFixed(0x05, v)
+    fun writeFloat64(v: Double)   = writeFixed(0x08, v.toBits().toULong())
+    fun writeDateTime(ms: Double) = writeFixed(0x09, ms.toBits().toULong())
 
-    fun writeBinary(bytes: ByteArray) = writeBlob(0x10, bytes)
+    fun writeBinary(bytes: ByteArray) = writeBlob(0, bytes)
 
-    fun writeString(s: String) = writeBlob(0x11, utf8(s, "String"))
+    fun writeString(s: String) = writeBlob(1, utf8(s, "String"))
 
     /** Writes [s] in canonical form (§5.9). Throws if [s] isn't valid decimal syntax. */
     fun writeDecimal(s: String) {
         val canonical = DecimalText.canonicalize(s)
             ?: throw SnowedEncodeException("Invalid Decimal string \"${s.take(40)}\"")
-        writeBlob(0x12, canonical.encodeToByteArray())
+        writeBlob(2, canonical.encodeToByteArray())
     }
 
     fun writeUuid(bytes: ByteArray) {
         if (bytes.size != 16) throw SnowedEncodeException("UUID must be exactly 16 bytes, got ${bytes.size}")
-        writeBlob(0x13, bytes)
+        writeBlob(3, bytes)
     }
 
-    fun writeArrayBegin() { enter(); sink.write(0x40) }
-    fun writeKeyValueArrayBegin() { enter(); sink.write(0x41) }
+    fun writeArrayBegin() { enter(); byte(0x40) }
+    fun writeKeyValueArrayBegin() { enter(); byte(0x41) }
 
     /** Opens a pair Object of a Key-Value Array and writes its `k` key; the key value follows. */
     fun writePairKey() { writeObjectBegin(); writeKeyBytes(K) }
@@ -71,7 +96,7 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
     fun writePairValueKey() = writeKeyBytes(V)
     fun writeArrayEnd()   { sink.write(0xFF); depth-- }
 
-    fun writeObjectBegin() { enter(); sink.write(0x80) }
+    fun writeObjectBegin() { enter(); byte(0x80) }
 
     fun writeObjectEnd() {
         sink.write(0x00) // zero-length key terminates object
@@ -136,20 +161,36 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
 
     // ── Internal ──────────────────────────────────────────────────────────────
 
-    /** Type byte, varuint length (§3.3), payload. The length is known up front, so this streams. */
-    private fun writeBlob(type: Int, bytes: ByteArray) {
-        header[0] = type.toByte()
-        val n = Varuint.encode(bytes.size.toULong(), header, 1)
-        sink.write(header, 0, 1 + n)
+    /** A type byte that starts a value. */
+    private fun byte(type: Int) {
+        started = true
+        sink.write(type)
+    }
+
+    /**
+     * Binary-family value [subtype] (0 Binary, 1 String, 2 Decimal, 3 UUID): type byte, length,
+     * payload. 0.4: 0x90 + subtype, varuint length (§3.3). 0.3: 0x10 + subtype, 8-byte LE length
+     * (§5.7.1). The length is known up front, so this streams.
+     */
+    private fun writeBlob(subtype: Int, bytes: ByteArray) {
+        started = true
+        if (target == EncodingTarget.V0_3) return writeFixed(blobBase + subtype, bytes.size.toULong()).also { sink.write(bytes) }
+        scratch[0] = (blobBase + subtype).toByte()
+        val n = Varuint.encode(bytes.size.toULong(), scratch, 1)
+        sink.write(scratch, 0, 1 + n)
         sink.write(bytes)
     }
 
-    private fun writeHeader(type: Int, v: ULong) {
-        header[0] = type.toByte()
-        for (i in 0 until 8) header[i + 1] = (v shr (8 * i)).toByte()
-        sink.write(header, 0, 9)
+    private fun writeFixed(type: Int, v: ULong) {
+        started = true
+        scratch[0] = type.toByte()
+        for (i in 0 until 8) scratch[i + 1] = (v shr (8 * i)).toByte()
+        sink.write(scratch, 0, 9)
     }
 }
+
+/** Document Header for target 0.4: marker 0xFE, revision 1 as a varuint (§7.3). */
+private val DOCUMENT_HEADER_V0_4 = byteArrayOf(0xFE.toByte(), 0x01)
 
 private val K = byteArrayOf('k'.code.toByte())
 private val V = byteArrayOf('v'.code.toByte())

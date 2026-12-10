@@ -101,12 +101,14 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - Tests use **Swift Testing** (`@Suite`, `@Test`, `#expect`) — not XCTest
 - `SnowedValue` enum is not `@frozen` — use `@unknown default` in exhaustive switches
 - `SnowedDecimal` (string-backed) holds any decimal; `SnowedValue.decimal` uses it. Foundation `Decimal` (38 digits) throws on inexact decode
+- `SnowedEncoder.target` (`.v0_4` default / `.v0_3`) and `suppressDocumentHeader`; `SnowedDecoder.documentRevision(of:)` reads the root header. Type-byte dispatch is `_SnowedParser.parseValue(typeByte:)`; internal callers that encode a sub-value (e.g. map-key identity) must use the internal serializer, not `SnowedEncoder().encode`, or they'd get a header
 - Swift `String` equality is canonical equivalence, so NFC/NFD collisions must be detected by comparing raw UTF-8 bytes; keyed encoding containers record collisions in `_SnowedEncodingState` (via `userInfo`) because they commit in `deinit`
 
 ### C#
 - Reflection-based serializer for v1; source generation is planned for a future version
 - `SnowedValue` uses `private protected` constructor to prevent external subclassing
 - `InternalsVisibleTo("Snowed.Tests")` is set in `Snowed.csproj`
+- `SnowedSerializerOptions.EncodingTarget` (`SnowedEncodingTarget.Version0_4` default / `Version0_3`; undefined values throw at set time) and `SuppressDocumentHeader`; `SnowedSerializer.ReadDocumentRevision(bytes)`. Type-byte classification is `Internal/TypeBytes.Classify`. Only `SnowedWriter.WriteDocument` writes a header. `SnowedSerializerOptions.Default` is shared and mutable
 
 ### Python
 - No external dependencies; Python 3.10+ (uses structural pattern matching in internals)
@@ -120,6 +122,8 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `uuid.UUID.bytes` is already RFC 4122 order; no byte swap needed
 - `SnowedValue` subclasses defined at module level, attached as class attributes (`SnowedValue.Null`, `SnowedValue.Bool`, etc.)
 - `loads_dataclass(data, MyClass)` decodes directly into a `@dataclass` instance
+- `dumps(obj, *, target=Target.V0_4, header=True)` (`snowed.Target`, or the strings `"0.4"`/`"0.3"`; anything else raises `SnowedEncodeError`); `snowed.header_revision(data)`. Type-byte classification is `snowed/_typebyte.py`
+- `load(fp)` is a true stream reader (`SnowedStreamReader`): reads one header + root value and leaves the rest of the stream unread
 
 ### Go
 - Standard library only, except `golang.org/x/text/unicode/norm` for NFC keys (sanctioned, spec §8)
@@ -130,6 +134,8 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `time.Time` maps to DateTime (0x09); always encoded/decoded as UTC
 - Map/object keys sorted deterministically before writing
 - Forward compatibility: unknown subtype bytes round down to base type (per §4.4)
+- `Encoder.SetTarget(TargetV04 | TargetV03)` (`ParseTarget("0.4")`), `Encoder.SetSuppressHeader`; `Marshal` uses the defaults. `Decoder.HeaderRevision()` after `Decode`. `Decoder` reads exactly one document per `Decode` (wrap non-`io.ByteReader`s in `bufio.Reader`)
+- `Marshaler` output starting with 0xFE is rejected (marshal nested values with the header suppressed); with target 0.3, 0x90-series bytes in it are rejected. `TypeBinary`…`TypeUUID` are 0x90–0x93
 
 ### Kotlin
 - KMP (Kotlin Multiplatform) — `commonMain` / `commonTest` + `jvmMain` / `jvmTest`; Kotlin 2.4.21, kotlinx-serialization 1.13.0, Gradle 9.9.3 (matches NoteBlock Android)
@@ -141,6 +147,7 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - Interop with Swift: `ULong`/`UInt`/`UShort`/`UByte` → UInt64 (0x05), `ByteArray` → Binary (0x10), integers coerce with range checks, absent nullable → null, `encodeDefaults` defaults to `true`, polymorphism is flat (`{"type": ..., ...fields}`)
 - JVM extras (`jvmMain`): `InputStream`/`OutputStream` streaming, `java.util.UUID`, `java.math.BigDecimal`, `java.time.Instant` conversions
 - `SnowedFormat { }` DSL builder; configuration: `namingStrategy`, `encodeDefaults`, `explicitNulls`, `coerceInputValues`, `unknownKeys`, `duplicateKeys`, `maxDepth`, `classDiscriminator`, `serializersModule`; `@SnowedName` sets a verbatim key
+- `target = EncodingTarget.V0_4 | V0_3` (`EncodingTarget.of("0.3")`) and `writeDocumentHeader` in the builder; `SnowedFormat.documentRevision(bytes)`. Only `SnowedFormat.encodeTo` writes the header (`SnowedWriter.writeDocumentHeader` throws if anything was written first); serializers write through the shared writer and never emit one. Type-byte classification is `SnowedReader.baseType`
 
 ### Rust
 - `#![no_std]` + `alloc` — compatible with embedded targets (ESP32 via `esp-rs` / ESP-IDF)
@@ -149,3 +156,4 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `SnowedValue::Decimal` stores a `String` internally — no arithmetic library needed, matches the wire format directly
 - Optional `serde` feature: `features = ["serde"]` — exposes `to_bytes` / `from_bytes` and `Serializer` / `Deserializer`; UUID/DateTime/Decimal use marker tokens (`$snowed::uuid`, etc.)
 - Optional `rust_decimal` feature: `features = ["rust_decimal"]` — adds `From<rust_decimal::Decimal>` and `TryFrom<SnowedValue>` conversions
+- `EncodeOptions { target: EncodingTarget::V0_4 | V0_3, write_header, max_depth }` via `encode_with_options` / `serde::to_bytes_with_options` / `Serializer::with_options`; `decode_document` and `decode_prefix` return the header revision (`decode_prefix` also the bytes consumed). Type-byte classification is `src/types.rs` (`layout`). `DecodeError` has `ReservedType` and `UnexpectedHeader`

@@ -27,7 +27,7 @@ private object UuidAsString : KSerializer<Uuid> {
 }
 @Serializable private data class Custom(@Serializable(with = UuidAsString::class) val id: Uuid)
 
-/** kotlin.uuid.Uuid and kotlin.time.Instant use the native UUID (0x13) and DateTime (0x09) types. */
+/** kotlin.uuid.Uuid and kotlin.time.Instant use the native UUID (0x93) and DateTime (0x09) types. */
 class StdlibTypesTest {
     private val f = SnowedFormat()
     private val uuid = Uuid.parse("550e8400-e29b-41d4-a716-446655440000")
@@ -36,7 +36,7 @@ class StdlibTypesTest {
 
     @Test fun uuidIsTheNativeType() {
         assertEquals(
-            "13 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
+            "FE 01 93 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
             f.encodeToByteArray(uuid).toHex(),
         )
         assertContentEquals(f.encodeToByteArray(SnowedUuid.parse(uuid.toString())), f.encodeToByteArray(uuid))
@@ -46,7 +46,7 @@ class StdlibTypesTest {
 
     @Test fun instantIsTheNativeType() {
         val at = Instant.fromEpochMilliseconds(1_000)
-        assertEquals("09 00 00 00 00 00 40 8F 40", f.encodeToByteArray(at).toHex())
+        assertEquals("FE 01 09 00 00 00 00 00 40 8F 40", f.encodeToByteArray(at).toHex())
         assertEquals(at, f.decodeFromByteArray<Instant>(f.encodeToByteArray(at)))
         assertContentEquals(f.encodeToByteArray(SnowedDateTime(1000.0)), f.encodeToByteArray(at))
     }

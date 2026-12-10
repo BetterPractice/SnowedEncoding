@@ -5,6 +5,7 @@ use alloc::{
 };
 
 use crate::keys::{normalize_key, NormalizeError};
+use crate::types::{layout, Layout, DECIMAL, HEADER, SENTINEL, STRING, UUID};
 use crate::varuint::{self, VarUintError};
 use crate::SnowedValue;
 
@@ -24,12 +25,21 @@ pub enum DecodeError {
     UnexpectedSentinel,
     /// A value's length field doesn't fit in `usize` on this target.
     LengthOverflow,
-    /// A Binary-family length `varuint` was not in its shortest form: a
-    /// multi-byte encoding ending in 0x00, such as `85 00` for 5 (§3.3).
+    /// A `varuint` (a 0x90–0xAF Binary-family length, or a Document Header
+    /// revision) was not in its shortest form: a multi-byte encoding ending
+    /// in 0x00, such as `85 00` for 5 (§3.3).
     NonMinimalVarUint,
-    /// A Binary-family length `varuint` was longer than 10 bytes, or its
-    /// 10th byte was above 0x01, so it exceeds 2⁶⁴ − 1 (§3.3).
+    /// A `varuint` (a 0x90–0xAF Binary-family length, or a Document Header
+    /// revision) was longer than 10 bytes, or its 10th byte was above 0x01,
+    /// so it exceeds 2⁶⁴ − 1 (§3.3).
     VarUintOverflow,
+    /// A reserved type byte (0xB0–0xDF, 0xF0–0xFD) or a Vector element type
+    /// (0xE0–0xEF) appeared where a value was expected (§4.5). Unlike an
+    /// unknown subtype, these never round down; holds the byte.
+    ReservedType(u8),
+    /// A Document Header (0xFE) appeared anywhere other than before the root
+    /// value: nested, or straight after the root's header (§7.3).
+    UnexpectedHeader,
     /// Trailing bytes remain after the root value was fully read.
     TrailingBytes,
     /// Arrays and Objects were nested more deeply than the maximum depth (§7.2).
@@ -75,6 +85,13 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// Decodes a single Snowed value from `input`.
 ///
+/// The value may be preceded by a Document Header (§7.3), whatever revision
+/// it names; use [`decode_document`] to learn the revision. Binary, String,
+/// Decimal and UUID are read in either form, fixed-length (0x10–0x13) or
+/// `varuint` (0x90–0x93), in any mix (§5.7.1). Reserved and Vector element
+/// type bytes are rejected with [`DecodeError::ReservedType`], and a header
+/// anywhere but before the root with [`DecodeError::UnexpectedHeader`].
+///
 /// Returns the decoded [`SnowedValue`]. Object keys are normalized to NFC
 /// (§6.1); two keys whose bytes differ but which are equal after
 /// normalization are rejected with [`DecodeError::KeyCollision`], while
@@ -93,12 +110,77 @@ pub fn decode(input: &[u8]) -> Result<SnowedValue, DecodeError> {
 
 /// Like [`decode`], with a caller-chosen maximum nesting depth.
 pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<SnowedValue, DecodeError> {
-    let mut reader = Reader::new(input, max_depth);
-    let value = reader.read_value()?;
-    if reader.remaining() > 0 {
+    decode_document(input, max_depth).map(|doc| doc.value)
+}
+
+/// A decoded root value, with the revision named by the Document Header
+/// before it (§7.3).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Document {
+    /// The header's revision, or `None` when the value had no header (as in
+    /// anything written by 0.3 or with the header suppressed). Any revision
+    /// is accepted, including 0 and ones newer than this crate knows; it
+    /// never changes how the value is parsed.
+    pub revision: Option<u64>,
+    /// The root value.
+    pub value: SnowedValue,
+}
+
+/// Like [`decode_with_max_depth`], also returning the Document Header's
+/// revision, if there was a header.
+///
+/// ```
+/// use snowed::{decode_document, DEFAULT_MAX_DEPTH, SnowedValue};
+///
+/// let doc = decode_document(&[0xFE, 0x01, 0x00], DEFAULT_MAX_DEPTH).unwrap();
+/// assert_eq!((doc.revision, doc.value), (Some(1), SnowedValue::Null));
+///
+/// let doc = decode_document(&[0x00], DEFAULT_MAX_DEPTH).unwrap();
+/// assert_eq!(doc.revision, None);
+/// ```
+pub fn decode_document(input: &[u8], max_depth: usize) -> Result<Document, DecodeError> {
+    let (doc, used) = decode_prefix(input, max_depth)?;
+    if used < input.len() {
         return Err(DecodeError::TrailingBytes);
     }
-    Ok(value)
+    Ok(doc)
+}
+
+/// Decodes one root value, with its optional Document Header, from the
+/// start of `input`, and returns it with the number of bytes it took.
+/// Nothing after the root value is read, so a buffer holding several
+/// values, each with or without its own header (§7.1), can be read by
+/// calling this again on the rest.
+///
+/// ```
+/// use snowed::{decode_prefix, encode, DEFAULT_MAX_DEPTH, SnowedValue};
+///
+/// let mut stream = encode(&SnowedValue::Int64(1)).unwrap();
+/// stream.extend(encode(&SnowedValue::Bool(true)).unwrap());
+///
+/// let mut rest = &stream[..];
+/// let mut values = Vec::new();
+/// while !rest.is_empty() {
+///     let (doc, used) = decode_prefix(rest, DEFAULT_MAX_DEPTH).unwrap();
+///     values.push(doc.value);
+///     rest = &rest[used..];
+/// }
+/// assert_eq!(values, [SnowedValue::Int64(1), SnowedValue::Bool(true)]);
+/// ```
+pub fn decode_prefix(input: &[u8], max_depth: usize) -> Result<(Document, usize), DecodeError> {
+    let mut reader = Reader::new(input, max_depth);
+    let mut type_byte = reader.read_byte()?;
+    let mut revision = None;
+    if type_byte == HEADER {
+        revision = Some(reader.read_varuint()?);
+        // A header must be followed by a root value: at the end of the
+        // input this is UnexpectedEof, and a second header is rejected by
+        // `read_value_with_type`.
+        type_byte = reader.read_byte()?;
+    }
+    let value = reader.read_value_with_type(type_byte)?;
+    Ok((Document { revision, value }, reader.pos))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -160,7 +242,7 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
-    /// Reads a Binary-family length (`varuint`, §3.3).
+    /// Reads a minimal `varuint` (§3.3).
     fn read_varuint(&mut self) -> Result<u64, DecodeError> {
         let (value, used) = varuint::read(&self.data[self.pos.min(self.data.len())..])?;
         self.pos += used;
@@ -176,22 +258,61 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    // ── Length-prefixed payload (Binary family) ──────────────────────────────
+    // ── Binary family, either form ───────────────────────────────────────────
 
-    fn read_length_prefixed(&mut self) -> Result<&'a [u8], DecodeError> {
-        let len = self.read_varuint()?;
+    /// Reads a Binary-family length: a minimal `varuint` (0x90–0xAF) or 8
+    /// bytes little-endian (0x10–0x3F, §5.7.1).
+    fn read_length(&mut self, varuint: bool) -> Result<u64, DecodeError> {
+        if varuint {
+            self.read_varuint()
+        } else {
+            self.read_le64()
+        }
+    }
+
+    /// Reads a Binary-family value of either form. `subtype` is the
+    /// fixed-length type byte; both forms decode identically.
+    fn read_binary(&mut self, subtype: u8, varuint: bool) -> Result<SnowedValue, DecodeError> {
+        let len = self.read_length(varuint)?;
+        if subtype == UUID {
+            if len != 16 {
+                return Err(DecodeError::InvalidUuidLength(len));
+            }
+            let bytes = self.read_bytes(16)?;
+            let arr: [u8; 16] = bytes.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
+            return Ok(SnowedValue::Uuid(arr));
+        }
         let count = usize::try_from(len).map_err(|_| DecodeError::LengthOverflow)?;
-        self.read_bytes(count)
+        let bytes = self.read_bytes(count)?;
+        match subtype {
+            STRING => {
+                let s = core::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+                Ok(SnowedValue::String(s.to_string()))
+            }
+            DECIMAL => {
+                let s = core::str::from_utf8(bytes)
+                    .ok()
+                    .filter(|s| is_plain_decimal(s))
+                    .ok_or(DecodeError::InvalidDecimalString)?;
+                Ok(SnowedValue::Decimal(s.to_string()))
+            }
+            // 0x10 Binary, and unknown subtypes rounded down to it (§4.4),
+            // including Vector (0x94), which isn't implemented yet.
+            _ => Ok(SnowedValue::Binary(bytes.to_vec())),
+        }
     }
 
     // ── Core value reader ────────────────────────────────────────────────────
 
-    fn read_value(&mut self) -> Result<SnowedValue, DecodeError> {
-        let type_byte = self.read_byte()?;
-        self.read_value_with_type(type_byte)
-    }
-
+    /// Reads a value whose type byte `type_byte` was already read, where a
+    /// value (not a header) is expected.
     fn read_value_with_type(&mut self, type_byte: u8) -> Result<SnowedValue, DecodeError> {
+        match layout(type_byte) {
+            Layout::Binary { subtype, varuint } => return self.read_binary(subtype, varuint),
+            Layout::Reserved => return Err(DecodeError::ReservedType(type_byte)),
+            Layout::Header => return Err(DecodeError::UnexpectedHeader),
+            _ => {}
+        }
         match type_byte {
             // ── Null family (0x00–0x03) ──────────────────────────────────────
             0x00 | 0x01 => Ok(SnowedValue::Null),
@@ -226,39 +347,6 @@ impl<'a> Reader<'a> {
                 // Unknown Float subtype → decode as Float64 (base type round-down, §4.4)
                 let bits = self.read_le64()?;
                 Ok(SnowedValue::Float64(f64::from_bits(bits)))
-            }
-
-            // ── Binary family (0x10–0x3F) ────────────────────────────────────
-            0x10 => {
-                let bytes = self.read_length_prefixed()?;
-                Ok(SnowedValue::Binary(bytes.to_vec()))
-            }
-            0x11 => {
-                let bytes = self.read_length_prefixed()?;
-                let s = core::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)?;
-                Ok(SnowedValue::String(s.to_string()))
-            }
-            0x12 => {
-                let bytes = self.read_length_prefixed()?;
-                let s = core::str::from_utf8(bytes)
-                    .ok()
-                    .filter(|s| is_plain_decimal(s))
-                    .ok_or(DecodeError::InvalidDecimalString)?;
-                Ok(SnowedValue::Decimal(s.to_string()))
-            }
-            0x13 => {
-                let len = self.read_varuint()?;
-                if len != 16 {
-                    return Err(DecodeError::InvalidUuidLength(len));
-                }
-                let bytes = self.read_bytes(16)?;
-                let arr: [u8; 16] = bytes.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
-                Ok(SnowedValue::Uuid(arr))
-            }
-            0x14..=0x3F => {
-                // Unknown Binary subtype → decode as Binary (base type round-down, §4.4)
-                let bytes = self.read_length_prefixed()?;
-                Ok(SnowedValue::Binary(bytes.to_vec()))
             }
 
             // ── Key-Value Array (0x41) ───────────────────────────────────────
@@ -298,8 +386,8 @@ impl<'a> Reader<'a> {
                 Ok(SnowedValue::Array(elements))
             }
 
-            // ── Object family (0x80–0xFE) ────────────────────────────────────
-            0x80..=0xFE => {
+            // ── Object family (0x80–0x8F) ────────────────────────────────────
+            0x80..=0x8F => {
                 self.enter()?;
                 let mut map: BTreeMap<String, SnowedValue> = BTreeMap::new();
                 // Raw bytes of the keys that normalization changed, by
@@ -341,7 +429,11 @@ impl<'a> Reader<'a> {
             }
 
             // ── Sentinel (0xFF) ──────────────────────────────────────────────
-            0xFF => Err(DecodeError::UnexpectedSentinel),
+            SENTINEL => Err(DecodeError::UnexpectedSentinel),
+
+            // The Binary families, reserved bytes and the header were
+            // handled above.
+            _ => unreachable!("type byte 0x{:02X} classified above", type_byte),
         }
     }
 
@@ -349,8 +441,11 @@ impl<'a> Reader<'a> {
     /// `type_byte` was already read: exactly the keys `k` and `v`, in
     /// either order. The pair counts as a nesting level (§7.2).
     fn read_pair(&mut self, type_byte: u8) -> Result<(SnowedValue, SnowedValue), DecodeError> {
-        if !(0x80..=0xFE).contains(&type_byte) {
-            return Err(DecodeError::InvalidKeyValuePair);
+        match layout(type_byte) {
+            Layout::Object => {}
+            Layout::Reserved => return Err(DecodeError::ReservedType(type_byte)),
+            Layout::Header => return Err(DecodeError::UnexpectedHeader),
+            _ => return Err(DecodeError::InvalidKeyValuePair),
         }
         self.enter()?;
         let mut key = None;

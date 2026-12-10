@@ -23,6 +23,7 @@ private struct Song: Codable, Equatable {
 private struct Fixture: Decodable {
     let name: String
     let writer: String
+    let target: String
     let rating: Int8?
     let hex: String
     var bytes: Data { Data(hex.split(separator: " ").map { UInt8($0, radix: 16)! }) }
@@ -58,17 +59,33 @@ struct InteropFixtureTests {
         }
     }
 
-    @Test func dumpForFixtures() throws {
-        guard ProcessInfo.processInfo.environment["SNOWED_DUMP_FIXTURES"] != nil else { return }
-        let hex = try SnowedEncoder().encode(song(rating: nil)).map { String(format: "%02X", $0) }.joined(separator: " ")
-        print("FIXTURE swift rating=nil \(hex)")
-    }
-
-    @Test func encoderStillWritesSwiftFixtures() throws {
-        for fx in try loadFixtures() where fx.writer == "swift" {
-            let hex = try SnowedEncoder().encode(song(rating: fx.rating))
-                .map { String(format: "%02X", $0) }.joined(separator: " ")
-            #expect(hex == fx.hex, "\(fx.name): Swift's typed output changed; see tests/interop/README.md")
+    @Test func everyFixtureNamesAKnownTarget() throws {
+        for fx in try loadFixtures() {
+            #expect(SnowedEncoder.Target(rawValue: fx.target) != nil, "\(fx.name): target \(fx.target)")
         }
     }
+
+    @Test func dumpForFixtures() throws {
+        guard ProcessInfo.processInfo.environment["SNOWED_DUMP_FIXTURES"] != nil else { return }
+        for target in SnowedEncoder.Target.allCases {
+            print("FIXTURE swift target=\(target.rawValue) rating=nil \(try hex(song(rating: nil), target: target))")
+        }
+    }
+
+    /// Each fixture's target with every other option at its default, so 0.4 output starts with `FE 01`.
+    @Test func encoderStillWritesSwiftFixtures() throws {
+        let swift = try loadFixtures().filter { $0.writer == "swift" }
+        #expect(Set(swift.map(\.target)) == ["0.4", "0.3"])
+        for fx in swift {
+            let target = try #require(SnowedEncoder.Target(rawValue: fx.target))
+            #expect(try hex(song(rating: fx.rating), target: target) == fx.hex,
+                    "\(fx.name): Swift's typed output changed; see tests/interop/README.md")
+        }
+    }
+}
+
+private func hex(_ value: Song, target: SnowedEncoder.Target) throws -> String {
+    let encoder = SnowedEncoder()
+    encoder.target = target
+    return try encoder.encode(value).map { String(format: "%02X", $0) }.joined(separator: " ")
 }

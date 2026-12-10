@@ -1,5 +1,6 @@
 //! Minimal unsigned LEB128 (`varuint`, §3.3): the length field of the
-//! Binary family (Binary, String, Decimal, UUID and unknown 0x14–0x3F).
+//! varuint Binary family (0x90–0xAF: Binary, String, Decimal, UUID and
+//! unknown subtypes) and the Document Header revision (§7.3).
 
 use alloc::vec::Vec;
 

@@ -65,6 +65,41 @@ snowed.encodeToByteArray(SensorReading.serializer(), reading)
 snowed.decodeFromByteArray(SensorReading.serializer(), bytes)
 ```
 
+### Wire format version (0.4 and 0.3)
+
+By default the encoder writes Snowed 0.4: each document starts with a Document
+Header, `FE 01` (spec §7.3), and Binary, String, Decimal and UUID use the
+varuint-length types 0x90–0x93 (§5.7). Parsers that only know Snowed 0.3 can't
+read that, so while any reader is still on 0.3, target it instead:
+
+```kotlin
+val legacy = SnowedFormat { target = EncodingTarget.V0_3 }        // 0x10–0x13, 8-byte lengths, no header
+val bare   = SnowedFormat { writeDocumentHeader = false }         // 0.4 without the FE 01 header
+val fromText = SnowedFormat { target = EncodingTarget.of("0.3") }   // throws for anything but "0.3" / "0.4"
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `target` | `EncodingTarget.V0_4` | `V0_4`: Binary family 0x90–0x93 with minimal varuint lengths. `V0_3`: 0x10–0x13 with a fixed 8-byte little-endian length, and never a header. Every other type is written the same way for both (§7.4). |
+| `writeDocumentHeader` | `true` | Write `FE 01` before the root value. Only matters for `V0_4`. |
+
+Decoding doesn't depend on these options. Every decoder accepts both
+Binary-family forms (fixed-length 0x10–0x3F and varuint 0x90–0xAF), in any mix
+within one document, and a document with or without a header. A header naming
+any revision, including 0 or one newer than this library knows, is accepted
+and doesn't change how the document is parsed. A header is valid only before
+the root value: 0xFE anywhere else a value is expected, a second header, or a
+header with no value after it is a `SnowedDecodeException`. To see which
+revision a document names, call `SnowedFormat.documentRevision(bytes)`: `1` for
+0.4, `null` when there's no header. It reads only the header.
+
+Bytes that belong to no type are errors wherever a value is expected (§4.5):
+the reserved ranges 0xB0–0xDF and 0xF0–0xFD, and the Vector element types
+0xE0–0xEF. They're never rounded down. In an Object's key-length position, any
+byte from 0x01 to 0xFF is still a key length. Vector (0x94) is a draft in the
+spec and isn't implemented yet: like any unknown subtype in 0x94–0xAF, it
+decodes as Binary.
+
 ### JVM streaming (JVM target only)
 
 The `BinaryFormat` interface operates on `ByteArray`. On the JVM, extension
@@ -75,9 +110,14 @@ functions are provided for `InputStream` and `OutputStream`:
 snowed.encodeTo(outputStream, reading)
 outputStream.flush()
 
-// Decode from stream: reads exactly one value (spec §7.1)
+// Decode from stream: reads exactly one value, and its header if any (spec §7.1)
 val reading: SensorReading = snowed.decodeFrom(inputStream)
 ```
+
+Each `encodeTo` call writes one document, with its own Document Header unless
+it's suppressed or targeting 0.3, so a stream of several values has a header
+before each one. `decodeFrom` reads the optional header together with the value
+that follows it.
 
 `encodeTo` writes as it serializes, so the whole encoding is never held in
 memory. Scalars, keys and length prefixes go through an 8 KB buffer; a
@@ -147,13 +187,17 @@ both platforms agree:
 | UInt64 (0x05) | `ULong`, `UInt`, `UShort`, `UByte` | `UInt`, `UInt8`–`UInt64` | |
 | Float64 (0x08) | `Double`, `Float` | `Double`, `Float` | |
 | DateTime (0x09) | `kotlin.time.Instant`, `SnowedDateTime`, or `java.time.Instant` with `InstantSerializer` | `Date` | `Instant` keeps sub-millisecond precision to within ~0.1 µs for present-day dates |
-| Binary (0x10) | `ByteArray` | `Data` | |
-| String (0x11) | `String`, `Char` (one character), enums (by serial name) | `String`, `String`-backed enums | |
-| Decimal (0x12) | `SnowedDecimal`, or `java.math.BigDecimal` with `BigDecimalSerializer` | `Decimal` | Scale isn't preserved |
-| UUID (0x13) | `kotlin.uuid.Uuid`, `SnowedUuid`, or `java.util.UUID` with `JavaUuidSerializer` | `UUID` | |
+| Binary (0x90 / 0x10) | `ByteArray` | `Data` | |
+| String (0x91 / 0x11) | `String`, `Char` (one character), enums (by serial name) | `String`, `String`-backed enums | |
+| Decimal (0x92 / 0x12) | `SnowedDecimal`, or `java.math.BigDecimal` with `BigDecimalSerializer` | `Decimal` | Scale isn't preserved |
+| UUID (0x93 / 0x13) | `kotlin.uuid.Uuid`, `SnowedUuid`, or `java.util.UUID` with `JavaUuidSerializer` | `UUID` | |
 | Array (0x40) | `List`, `Set`, arrays | `Array` | |
 | Key-Value Array (0x41) | `Map<K, V>`, any key type | `Dictionary`, any key type | Maps |
 | Object (0x80) | `@Serializable` classes | `Codable` structs and classes | Records |
+
+The Binary family has two wire forms (§5.7.1): 0x90–0x93 with a varuint length,
+written by default, and 0x10–0x13 with an 8-byte length, written for target
+0.3. Both decode to the same Kotlin value.
 
 A plain `String` property does **not** read a Decimal or UUID, and a `Long` does
 not read a DateTime. Declare the property with the Snowed type, as shown in the
@@ -211,6 +255,8 @@ val snowed = SnowedFormat {
     coerceInputValues  = false
     maxDepth           = 64
     classDiscriminator = "type"
+    target             = EncodingTarget.V0_4
+    writeDocumentHeader = true
     serializersModule  = SerializersModule {
         contextual(MyCustomSerializer)
     }
@@ -333,6 +379,15 @@ implementation) can't read. Raise it on every side together. Must be at least 1.
 The object key that holds the serial name of the concrete class of a
 polymorphic value. See [Polymorphism](#polymorphism).
 
+### `target` and `writeDocumentHeader`
+
+**Types:** `EncodingTarget`, `Boolean`
+**Defaults:** `EncodingTarget.V0_4`, `true`
+
+Which version of the wire format to write, and whether to start each document
+with a Document Header. See
+[Wire format version](#wire-format-version-04-and-03). Decoding ignores both.
+
 ### `serializersModule`
 
 **Type:** `SerializersModule`
@@ -381,7 +436,7 @@ fraction is accurate to about a microsecond.
 value class SnowedDecimal(val value: String)
 ```
 
-Encodes as wire type `0x12`. `value` is always in canonical form (§5.9): the
+Encodes as wire type `0x92` (`0x12` for target 0.3). `value` is always in canonical form (§5.9): the
 constructor rejects anything else, e.g. `SnowedDecimal("1.50")`. Use
 `SnowedDecimal.parse("1.50")` to canonicalize plain decimal text (→ `"1.5"`).
 
@@ -402,7 +457,7 @@ class SnowedUuid(val mostSignificantBits: Long, val leastSignificantBits: Long) 
 }
 ```
 
-Encodes as wire type `0x13`: 16 bytes in RFC 4122 byte order. `SnowedUuid` is
+Encodes as wire type `0x93` (`0x13` for target 0.3): 16 bytes in RFC 4122 byte order. `SnowedUuid` is
 immutable, with value equality. `toString()` gives the lowercase hyphenated
 form, and `SnowedUuid.parse(text)` accepts hyphenated or 32-digit text.
 
@@ -415,8 +470,8 @@ so no byte swapping is needed. See
 
 ## SnowedValue
 
-`SnowedValue` is a sealed class covering every Snowed type. It is the untyped
-document model, analogous to `JsonElement` in `kotlinx.serialization`.
+`SnowedValue` is a sealed class covering every Snowed type except the draft
+Vector, which decodes as `Binary` for now. It is the untyped document model, analogous to `JsonElement` in `kotlinx.serialization`.
 
 ```kotlin
 sealed class SnowedValue {
@@ -501,7 +556,7 @@ decode the `"type"` key first and switch on it.
 | Exception | Thrown when |
 |---|---|
 | `SnowedEncodeException` | Encoding fails, e.g. an empty key or one over 255 bytes, a lone surrogate in a string, a custom serializer that writes no value |
-| `SnowedDecodeException` | Decoding fails, e.g. invalid UTF-8, unexpected EOF, trailing bytes, a type mismatch or out-of-range number, an invalid decimal, an unknown key with `Error` handling, depth exceeded |
+| `SnowedDecodeException` | Decoding fails, e.g. invalid UTF-8, unexpected EOF, trailing bytes, a reserved type byte, a misplaced Document Header, a type mismatch or out-of-range number, an invalid decimal, an unknown key with `Error` handling, depth exceeded |
 
 Both extend `SnowedException`, which extends kotlinx's `SerializationException`.
 `catch (e: SerializationException)` therefore catches every failure, including

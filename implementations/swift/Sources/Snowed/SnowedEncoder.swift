@@ -11,10 +11,33 @@ import Foundation
 /// ```
 ///
 /// `Date`, `Data`, `Decimal` and `UUID` values are intercepted and encoded as
-/// their native Snowed types (DateTime 0x09, Binary 0x10, Decimal 0x12,
-/// UUID 0x13) regardless of how the type's own `Encodable` conformance would
-/// otherwise encode them, at the root as well as inside containers.
+/// their native Snowed types (DateTime, Binary, Decimal, UUID) regardless of
+/// how the type's own `Encodable` conformance would otherwise encode them, at
+/// the root as well as inside containers.
+///
+/// By default the output is format 0.4: it starts with a Document Header
+/// (`FE 01`, spec §7.3) and writes Binary, String, Decimal and UUID with varuint
+/// lengths (0x90–0x93). Set ``target`` to ``Target/v0_3`` to write for parsers
+/// that only know 0.3, or ``suppressDocumentHeader`` to omit the header:
+/// ```swift
+/// let encoder = SnowedEncoder()
+/// encoder.target = .v0_3                  // 0x10–0x13, 8-byte lengths, no header
+/// // or: encoder.suppressDocumentHeader = true
+/// ```
 public final class SnowedEncoder {
+
+    /// The version of the Snowed specification to write for (spec §7.4).
+    ///
+    /// Build one from a version string with `Target(rawValue:)`, which returns `nil`
+    /// for anything but `"0.4"` and `"0.3"`.
+    public enum Target: String, CaseIterable, Sendable {
+        /// Format 0.4 (the default): the varuint Binary family (0x90–0x93) and a
+        /// Document Header (`FE 01`) unless ``SnowedEncoder/suppressDocumentHeader`` is set.
+        case v0_4 = "0.4"
+        /// Format 0.3: the fixed-length Binary family (0x10–0x13, 8-byte little-endian
+        /// lengths) and never a Document Header, readable by parsers for 0.3 and earlier.
+        case v0_3 = "0.3"
+    }
 
     /// Contextual user info passed to encoding containers.
     public var userInfo: [CodingUserInfoKey: Any] = [:]
@@ -25,6 +48,14 @@ public final class SnowedEncoder {
     /// with the same limit rejects. Defaults to 64.
     public var maxDepth: Int = 64
 
+    /// The format version to write (spec §7.4). Defaults to ``Target/v0_4``.
+    /// Keep writing ``Target/v0_3`` until every reader understands 0.4.
+    public var target: Target = .v0_4
+
+    /// Omits the Document Header (spec §7.3) that target 0.4 writes before the
+    /// root value. Defaults to `false`. Target 0.3 never writes a header.
+    public var suppressDocumentHeader: Bool = false
+
     public init() {}
 
     /// Encodes a `Codable` value into Snowed binary data.
@@ -34,13 +65,16 @@ public final class SnowedEncoder {
         info[_SnowedEncodingState.key] = state
         let tree = try encodeToSnowedValue(value, codingPath: [], userInfo: info)
         if let error = state.error { throw error }
-        return Data(try serializeValue(tree, maxDepth: maxDepth))
+        return try encode(tree)
     }
 
     /// Encodes a ``SnowedValue`` directly into Snowed binary data,
     /// bypassing the `Codable` system.
     public func encode(_ value: SnowedValue) throws -> Data {
-        Data(try serializeValue(value, maxDepth: maxDepth))
+        // The whole document is serialized here, from one tree, so the header is written
+        // exactly once: `Encodable` conformances only build tree nodes and never write bytes.
+        Data(try serializeDocument(value, maxDepth: maxDepth, target: target,
+                                   header: target == .v0_4 && !suppressDocumentHeader))
     }
 }
 
@@ -138,9 +172,18 @@ final class _SnowedEncodingState {
 
 // MARK: - Serialization
 
-private func serializeValue(_ value: SnowedValue, maxDepth: Int) throws -> [UInt8] {
+/// The Document Header revision this encoder writes for target 0.4 (spec §7.3).
+let documentHeaderRevision: UInt64 = 1
+
+/// Serializes a whole document: an optional Document Header, then the root value.
+func serializeDocument(_ value: SnowedValue, maxDepth: Int, target: SnowedEncoder.Target, header: Bool) throws -> [UInt8] {
     var out: [UInt8] = []
-    try appendValue(value, to: &out, codingPath: [], depth: 0, maxDepth: maxDepth)
+    if header {
+        out.append(0xFE)
+        Varuint.append(documentHeaderRevision, to: &out)
+    }
+    let binaryBase: UInt8 = target == .v0_3 ? 0x10 : 0x90
+    try appendValue(value, to: &out, codingPath: [], depth: 0, maxDepth: maxDepth, binaryBase: binaryBase)
     return out
 }
 
@@ -152,7 +195,8 @@ private func depthExceeded(_ value: SnowedValue, _ maxDepth: Int, _ codingPath: 
 }
 
 private func appendValue(
-    _ value: SnowedValue, to out: inout [UInt8], codingPath: [CodingKey], depth: Int, maxDepth: Int
+    _ value: SnowedValue, to out: inout [UInt8], codingPath: [CodingKey], depth: Int, maxDepth: Int,
+    binaryBase: UInt8
 ) throws {
     switch value {
     case .null:
@@ -178,32 +222,22 @@ private func appendValue(
         appendLE64((d.timeIntervalSince1970 * 1000.0).bitPattern, to: &out)
 
     case .binary(let data):
-        out.append(0x10)
-        Varuint.append(UInt64(data.count), to: &out)
-        out.append(contentsOf: data)
+        appendBinaryFamily(binaryBase, data, to: &out)
 
     case .string(let s):
-        let utf8 = Array(s.utf8)
-        out.append(0x11)
-        Varuint.append(UInt64(utf8.count), to: &out)
-        out.append(contentsOf: utf8)
+        appendBinaryFamily(binaryBase | 0x01, s.utf8, to: &out)
 
     case .decimal(let d):
-        let utf8 = Array(d.value.utf8)
-        out.append(0x12)
-        Varuint.append(UInt64(utf8.count), to: &out)
-        out.append(contentsOf: utf8)
+        appendBinaryFamily(binaryBase | 0x02, d.value.utf8, to: &out)
 
     case .uuid(let u):
-        out.append(0x13)
-        Varuint.append(16, to: &out)
-        withUnsafeBytes(of: u.uuid) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: u.uuid) { appendBinaryFamily(binaryBase | 0x03, $0, to: &out) }
 
     case .array(let elements):
         guard depth < maxDepth else { throw depthExceeded(value, maxDepth, codingPath) }
         out.append(0x40)
         for element in elements {
-            try appendValue(element, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth)
+            try appendValue(element, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth, binaryBase: binaryBase)
         }
         out.append(0xFF)
 
@@ -216,9 +250,9 @@ private func appendValue(
         for pair in pairs {
             out.append(0x80)
             out.append(contentsOf: [0x01, UInt8(ascii: "k")])
-            try appendValue(pair.key, to: &out, codingPath: codingPath, depth: depth + 2, maxDepth: maxDepth)
+            try appendValue(pair.key, to: &out, codingPath: codingPath, depth: depth + 2, maxDepth: maxDepth, binaryBase: binaryBase)
             out.append(contentsOf: [0x01, UInt8(ascii: "v")])
-            try appendValue(pair.value, to: &out, codingPath: codingPath, depth: depth + 2, maxDepth: maxDepth)
+            try appendValue(pair.value, to: &out, codingPath: codingPath, depth: depth + 2, maxDepth: maxDepth, binaryBase: binaryBase)
             out.append(0x00)
         }
         out.append(0xFF)
@@ -251,10 +285,22 @@ private func appendValue(
             }
             out.append(UInt8(keyUTF8.count))
             out.append(contentsOf: keyUTF8)
-            try appendValue(dict[key]!, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth)
+            try appendValue(dict[key]!, to: &out, codingPath: codingPath, depth: depth + 1, maxDepth: maxDepth, binaryBase: binaryBase)
         }
         out.append(0x00)                        // zero-length key terminator
     }
+}
+
+/// A Binary-family value (spec §5.7): `type` is 0x90–0x93 (varuint length) or, for
+/// target 0.3, 0x10–0x13 (8-byte little-endian length, §5.7.1).
+private func appendBinaryFamily<C: Collection>(_ type: UInt8, _ payload: C, to out: inout [UInt8]) where C.Element == UInt8 {
+    out.append(type)
+    if type >= 0x90 {
+        Varuint.append(UInt64(payload.count), to: &out)
+    } else {
+        appendLE64(UInt64(payload.count), to: &out)
+    }
+    out.append(contentsOf: payload)
 }
 
 @inline(__always)

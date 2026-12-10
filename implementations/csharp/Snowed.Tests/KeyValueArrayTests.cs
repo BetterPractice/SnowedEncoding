@@ -6,6 +6,8 @@ namespace Snowed.Tests;
 /// <summary>Key-Value Arrays (0x41): maps vs records (spec §5.11.1).</summary>
 public class KeyValueArrayTests
 {
+    private static readonly SnowedSerializerOptions NoHeader = new() { SuppressDocumentHeader = true };
+
     private const string Nfc = "é";       // é, precomposed
     private const string Nfd = "é";      // e + combining acute accent
 
@@ -22,7 +24,7 @@ public class KeyValueArrayTests
         objKey["id"] = SnowedValue.Create(7L);
         kva.Add(objKey, SnowedValue.Create(new SnowedValue[] { SnowedValue.Create(1.5) }));
 
-        byte[] bytes = SnowedSerializer.Encode(kva);
+        byte[] bytes = SnowedSerializer.Encode(kva, NoHeader);
         Assert.Equal(0x41, bytes[0]);
         var rt = Assert.IsType<SnowedKeyValueArray>(SnowedSerializer.DeserializeValue(bytes));
         Assert.Equal(4, rt.Count);
@@ -31,13 +33,13 @@ public class KeyValueArrayTests
         Assert.Equal("1", Assert.IsType<SnowedString>(rt[1].Key).Value);
         Assert.IsType<SnowedNull>(rt[2].Key);
         Assert.Equal(7L, Assert.IsType<SnowedInt64>(Assert.IsType<SnowedObject>(rt[3].Key)["id"]).Value);
-        Assert.Equal(bytes, SnowedSerializer.Encode(rt));
+        Assert.Equal(bytes, SnowedSerializer.Encode(rt, NoHeader));
     }
 
     [Fact]
     public void Dynamic_Empty_IsSentinelOnly()
     {
-        Assert.Equal(new byte[] { 0x41, 0xFF }, SnowedSerializer.Encode(SnowedValue.CreateKeyValueArray()));
+        Assert.Equal(new byte[] { 0x41, 0xFF }, SnowedSerializer.Encode(SnowedValue.CreateKeyValueArray(), NoHeader));
         Assert.Equal(0, Assert.IsType<SnowedKeyValueArray>(SnowedSerializer.DeserializeValue([0x41, 0xFF])).Count);
     }
 
@@ -137,8 +139,9 @@ public class KeyValueArrayTests
     {
         var bytes = SnowedSerializer.Serialize(new Dictionary<int, string> { [1] = "one", [2] = "two" });
         Assert.Equal(Convert.FromHexString((
-            "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00 " +
-            "80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 FF").Replace(" ", "")), bytes);
+            "FE 01 " +
+            "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 91 03 6F 6E 65 00 " +
+            "80 01 6B 04 02 00 00 00 00 00 00 00 01 76 91 03 74 77 6F 00 FF").Replace(" ", "")), bytes);
     }
 
     [Fact]
@@ -385,7 +388,7 @@ public class KeyValueArrayTests
 
     [Fact]
     public void Record_StillEncodesAsObject() =>
-        Assert.Equal(0x80, SnowedSerializer.Serialize(new Person())[0]);
+        Assert.Equal(0x80, SnowedSerializer.Serialize(new Person(), NoHeader)[0]);
 
     // ── Helpers ───────────────────────────────────────────────────────────
 

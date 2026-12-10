@@ -5,7 +5,7 @@ import Foundation
 @Suite("Round Trip")
 struct RoundTripTests {
 
-    let encoder = SnowedEncoder()
+    let encoder = headerlessEncoder()
     let decoder = SnowedDecoder()
 
     // MARK: - SnowedValue round-trips
@@ -149,7 +149,7 @@ struct RoundTripTests {
     @Test func uuidKnownValue() throws {
         // 550e8400-e29b-41d4-a716-446655440000 in RFC 4122 byte order
         let expected: [UInt8] = [
-            0x13,
+            0x93,
             0x10,                                            // length = 16 (varuint)
             0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
             0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00
@@ -160,7 +160,7 @@ struct RoundTripTests {
 
     @Test func uuidWireFormatDecodes() throws {
         let bytes: [UInt8] = [
-            0x13,
+            0x93,
             0x10,
             0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
             0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00
@@ -173,7 +173,7 @@ struct RoundTripTests {
     @Test func uuidInvalidLengthThrows() {
         // UUID with wrong payload length should throw
         let bytes: [UInt8] = [
-            0x13,
+            0x93,
             0x04,                                            // length = 4, wrong
             0x01, 0x02, 0x03, 0x04
         ]
@@ -253,27 +253,30 @@ struct RoundTripTests {
 
     @Test func lengthNearInt32MaxRejected() {
         // 0x7FFFFFFF as a varuint, with no payload
-        let bytes: [UInt8] = [0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x07]
+        let bytes: [UInt8] = [0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0x07]
         #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
     }
 
     @Test func lengthNearIntMaxRejected() {
         // Int.max - 3: `offset + count` would overflow.
-        var bytes: [UInt8] = [0x10]
+        var bytes: [UInt8] = [0x90]
         bytes += Varuint.encode(UInt64(Int.max - 3))
+        #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
+        // The same in the fixed-length form (8-byte LE length).
+        bytes = [0x10] + withUnsafeBytes(of: UInt64(Int.max - 3).littleEndian, Array.init)
         #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
     }
 
     @Test(arguments: ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3"])
     func invalidDecimalRejected(_ payload: String) {
-        var bytes: [UInt8] = [0x12]
+        var bytes: [UInt8] = [0x92]
         bytes += Varuint.encode(UInt64(payload.utf8.count))
         bytes += Array(payload.utf8)
         #expect(throws: DecodingError.self) { try decoder.decode(from: Data(bytes)) }
     }
 
     @Test func nonCanonicalDecimalAccepted() throws {
-        var bytes: [UInt8] = [0x12]
+        var bytes: [UInt8] = [0x92]
         bytes += [0x04]
         bytes += Array("1.50".utf8)
         #expect(try decoder.decode(from: Data(bytes)) == .decimal(SnowedDecimal("1.5")!))
@@ -442,7 +445,7 @@ struct RoundTripTests {
 
     @Test func stringWireFormat() throws {
         let expected: [UInt8] = [
-            0x11,
+            0x91,
             0x05,                                            // length (varuint)
             0x68, 0x65, 0x6C, 0x6C, 0x6F
         ]
@@ -476,10 +479,12 @@ struct RoundTripTests {
     }
 
     @Test func unknownBinarySubtypeParsedAsBinary() throws {
-        // 0x14 is an unknown byte in the Binary family; should round-down to Binary
-        var bytes: [UInt8] = [0x14]
-        bytes += [0x02, 0xAB, 0xCD]
-        #expect(try decoder.decode(from: Data(bytes)) == .binary(Data([0xAB, 0xCD])))
+        // 0x95 and 0x94 (Vector, still a draft) are unknown varuint Binary subtypes: round down to Binary.
+        #expect(try decoder.decode(from: Data([0x95, 0x02, 0xAB, 0xCD])) == .binary(Data([0xAB, 0xCD])))
+        #expect(try decoder.decode(from: Data([0x94, 0x02, 0xAB, 0xCD])) == .binary(Data([0xAB, 0xCD])))
+        // 0x14 is an unknown fixed-length Binary subtype: rounds down to Binary (0x10).
+        let fixed: [UInt8] = [0x14, 0x02, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0xCD]
+        #expect(try decoder.decode(from: Data(fixed)) == .binary(Data([0xAB, 0xCD])))
     }
 
     // MARK: - Object termination

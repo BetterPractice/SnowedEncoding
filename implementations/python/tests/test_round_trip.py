@@ -44,6 +44,11 @@ def rt_value(value: SnowedValue) -> SnowedValue:
     return snowed.loads_value(snowed.dumps(value))
 
 
+def bare(value, **kwargs) -> bytes:
+    """dumps() without the Document Header, for byte-exact expectations."""
+    return snowed.dumps(value, header=False, **kwargs)
+
+
 def wire(hex_str: str) -> bytes:
     """Convert a hex string (space-separated) to bytes."""
     return bytes(int(b, 16) for b in hex_str.split())
@@ -54,70 +59,70 @@ def wire(hex_str: str) -> bytes:
 class TestWireFormat:
 
     def test_null(self):
-        assert snowed.dumps(None) == wire("00")
+        assert bare(None) == wire("00")
 
     def test_bool_false(self):
-        assert snowed.dumps(False) == wire("02")
+        assert bare(False) == wire("02")
 
     def test_bool_true(self):
-        assert snowed.dumps(True) == wire("03")
+        assert bare(True) == wire("03")
 
     def test_int64_zero(self):
-        assert snowed.dumps(0) == wire("04") + b"\x00" * 8
+        assert bare(0) == wire("04") + b"\x00" * 8
 
     def test_int64_one(self):
-        assert snowed.dumps(1) == wire("04") + b"\x01" + b"\x00" * 7
+        assert bare(1) == wire("04") + b"\x01" + b"\x00" * 7
 
     def test_int64_negative(self):
         # -1 is 0xFFFFFFFFFFFFFFFF in little-endian two's complement
-        assert snowed.dumps(-1) == wire("04") + b"\xff" * 8
+        assert bare(-1) == wire("04") + b"\xff" * 8
 
     def test_uint64_zero(self):
-        assert snowed.dumps(SnowedUInt64(0)) == wire("05") + b"\x00" * 8
+        assert bare(SnowedUInt64(0)) == wire("05") + b"\x00" * 8
 
     def test_float64(self):
         expected = wire("08") + struct.pack("<d", 3.14)
-        assert snowed.dumps(3.14) == expected
+        assert bare(3.14) == expected
 
     def test_datetime_epoch(self):
         expected = wire("09") + struct.pack("<d", 0.0)
-        assert snowed.dumps(SnowedDateTime(0.0)) == expected
+        assert bare(SnowedDateTime(0.0)) == expected
 
     def test_binary_empty(self):
-        assert snowed.dumps(b"") == wire("10 00")
+        assert bare(b"") == wire("90 00")
 
     def test_binary_payload(self):
         payload = b"\xde\xad\xbe\xef"
-        expected = wire("10 04") + payload
-        assert snowed.dumps(payload) == expected
+        expected = wire("90 04") + payload
+        assert bare(payload) == expected
 
     def test_string_empty(self):
-        assert snowed.dumps("") == wire("11 00")
+        assert bare("") == wire("91 00")
 
     def test_string_hello(self):
-        expected = wire("11 05") + b"hello"
-        assert snowed.dumps("hello") == expected
+        expected = wire("91 05") + b"hello"
+        assert bare("hello") == expected
 
     def test_decimal(self):
-        expected = wire("12 04") + b"3.14"
-        assert snowed.dumps(SnowedDecimal("3.14")) == expected
+        expected = wire("92 04") + b"3.14"
+        assert bare(SnowedDecimal("3.14")) == expected
 
     def test_uuid(self):
         raw = bytes(range(16))
-        expected = wire("13 10") + raw
-        assert snowed.dumps(SnowedUUID(raw)) == expected
+        expected = wire("93 10") + raw
+        assert bare(SnowedUUID(raw)) == expected
 
     def test_array_empty(self):
-        assert snowed.dumps([]) == wire("40 ff")
+        assert bare([]) == wire("40 ff")
 
     def test_array_one_element(self):
-        assert snowed.dumps([None]) == wire("40 00 ff")
+        assert bare([None]) == wire("40 00 ff")
 
     def test_object_empty(self):
-        assert snowed.dumps({}) == wire("80 00")
+        assert bare({}) == wire("80 00")
 
     def test_object_single_key(self):
-        data = snowed.dumps({"x": None})
+        data = bare({"x": None})
         assert data == wire("80") + b"\x01x\x00" + wire("00")
 
 
@@ -142,8 +147,8 @@ class TestBool:
 
     def test_bool_not_encoded_as_int(self):
         # bool is a subclass of int; must be encoded as Bool, not Int64
-        assert snowed.dumps(True)[0] == 0x03
-        assert snowed.dumps(False)[0] == 0x02
+        assert bare(True)[0] == 0x03
+        assert bare(False)[0] == 0x02
 
     def test_snowed_value_false(self):
         assert rt_value(SnowedValue.Bool(False)) == SnowedValue.Bool(False)
@@ -374,9 +379,9 @@ class TestDecimal:
         ("42", "42"),
     ])
     def test_string_backed_written_canonical(self, text, canonical):
-        expected = snowed.dumps(SnowedDecimal(canonical))
-        assert snowed.dumps(SnowedDecimal(text)) == expected
-        assert snowed.dumps(SnowedValue.Decimal(text)) == expected
+        expected = bare(SnowedDecimal(canonical))
+        assert bare(SnowedDecimal(text)) == expected
+        assert bare(SnowedValue.Decimal(text)) == expected
         assert expected[2:] == canonical.encode()
 
     # ── Exact values only (§5.9) — no rounding to the context precision ──
@@ -389,7 +394,7 @@ class TestDecimal:
         "9" * 60 + "." + "9" * 60,
     ])
     def test_high_precision_exact(self, text):
-        data = snowed.dumps(decimal.Decimal(text))
+        data = bare(decimal.Decimal(text))
         assert data[1:] == snowed_varuint(len(text)) + text.encode()
         result = snowed.loads(data)
         assert result == decimal.Decimal(text)
@@ -398,19 +403,19 @@ class TestDecimal:
 
     def test_high_precision_trailing_zeros_stripped_exactly(self):
         text = "1234567890123456789012345678901234567890.5000"
-        data = snowed.dumps(decimal.Decimal(text))
+        data = bare(decimal.Decimal(text))
         assert data[2:] == b"1234567890123456789012345678901234567890.5"
 
     def test_exponent_form_written_plain(self):
-        assert snowed.dumps(decimal.Decimal("1E+40"))[2:] == b"1" + b"0" * 40
-        assert snowed.dumps(decimal.Decimal("1.20E-5"))[2:] == b"0.000012"
+        assert bare(decimal.Decimal("1E+40"))[2:] == b"1" + b"0" * 40
+        assert bare(decimal.Decimal("1.20E-5"))[2:] == b"0.000012"
 
     def test_decode_high_precision_exact(self):
         # Decoding builds decimal.Decimal from the string, which is exact
         # regardless of the context precision.
         text = "1" + "0" * 40 + ".000000000000000000000000000000000000000001"
         payload = text.encode()
-        data = bytes([0x12]) + snowed_varuint(len(payload)) + payload
+        data = bytes([0x92]) + snowed_varuint(len(payload)) + payload
         with decimal.localcontext() as ctx:
             ctx.prec = 5
             result = snowed.loads(data)
@@ -427,15 +432,15 @@ class TestUUID:
 
     def test_bytes_are_rfc4122(self):
         u = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
-        data = snowed.dumps(u)
-        # 0x13 + varuint length 16 (the single byte 0x10) + 16 UUID bytes
-        assert data[0] == 0x13
+        data = bare(u)
+        # 0x93 + varuint length 16 (the single byte 0x10) + 16 UUID bytes
+        assert data[0] == 0x93
         assert data[1] == 0x10
         assert data[2:] == u.bytes  # RFC 4122 order
 
     def test_snowed_uuid_wrapper(self):
         raw = bytes(range(16))
-        data = snowed.dumps(SnowedUUID(raw))
+        data = bare(SnowedUUID(raw))
         result = snowed.loads(data)
         assert isinstance(result, uuid.UUID)
         assert result.bytes == raw
@@ -489,7 +494,7 @@ class TestObject:
 
     def test_non_string_key_writes_key_value_array(self):
         # A dict with a non-str key is a map (§5.11.1), not an Object.
-        data = snowed.dumps({1: "value"})
+        data = bare({1: "value"})
         assert data[0] == 0x41
         assert snowed.loads(data) == snowed.Map({1: "value"})
 
@@ -522,8 +527,8 @@ def obj_wire(*pairs: tuple[bytes, bytes]) -> bytes:
     return bytes(out)
 
 
-INT_1 = snowed.dumps(1)
-INT_2 = snowed.dumps(2)
+INT_1 = bare(1)
+INT_2 = bare(2)
 
 
 @dataclass
@@ -580,42 +585,42 @@ class TestKeyNormalization:
     # ── Encode ──
 
     def test_nfd_key_encodes_as_nfc(self):
-        assert snowed.dumps({"caf" + NFD_E: 1}) == obj_wire((("caf" + NFC_E).encode(), INT_1))
+        assert bare({"caf" + NFD_E: 1}) == obj_wire((("caf" + NFC_E).encode(), INT_1))
 
     def test_nfd_key_encodes_as_nfc_snowed_value(self):
         v = SnowedValue.Object({"caf" + NFD_E: SnowedValue.Int64(1)})
-        assert snowed.dumps(v) == obj_wire((("caf" + NFC_E).encode(), INT_1))
+        assert bare(v) == obj_wire((("caf" + NFC_E).encode(), INT_1))
 
     def test_nfc_nfd_collision_fails_encode(self):
         with pytest.raises(SnowedEncodeError, match="collides"):
-            snowed.dumps({"caf" + NFC_E: 1, "caf" + NFD_E: 2})
+            bare({"caf" + NFC_E: 1, "caf" + NFD_E: 2})
 
     def test_nfc_nfd_collision_fails_encode_snowed_value(self):
         v = SnowedValue.Object({NFC_E: SnowedValue.Int64(1), NFD_E: SnowedValue.Int64(2)})
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps(v)
+            bare(v)
 
     def test_streaming_normalizes(self):
         buf = io.BytesIO()
-        snowed.dump({NFD_E: 1}, buf)
+        snowed.dump({NFD_E: 1}, buf, header=False)
         assert buf.getvalue() == obj_wire((NFC_E.encode(), INT_1))
         buf.seek(0)
         assert snowed.load(buf) == {NFC_E: 1}
 
     def test_ascii_keys_unchanged(self):
-        assert snowed.dumps({"key": 1}) == obj_wire((b"key", INT_1))
+        assert bare({"key": 1}) == obj_wire((b"key", INT_1))
 
     # ── Length limit judged on the NFC form ──
 
     def test_too_long_before_nfc_ok_after(self):
         key = NFD_E * 100            # 300 bytes raw, 200 bytes NFC
-        data = snowed.dumps({key: 1})
+        data = bare({key: 1})
         assert data[1] == 200
         assert snowed.loads(data) == {NFC_E * 100: 1}
 
     def test_exactly_255_after_nfc(self):
         key = "x" * 253 + NFD_E      # 256 bytes raw, 255 bytes NFC
-        data = snowed.dumps({key: 1})
+        data = bare({key: 1})
         assert data[1] == 0xFF
         assert snowed.loads(data) == {"x" * 253 + NFC_E: 1}
 
@@ -805,9 +810,9 @@ class TestForwardCompat:
         assert abs(result - 2.71828) < 1e-10
 
     def test_unknown_binary_subtype(self):
-        # 0x14 is an unknown Binary subtype → decoded as bytes
+        # 0x94 is an unknown varuint Binary subtype (Vector, not implemented) → decoded as bytes
         payload = b"hello"
-        data = wire("14") + snowed_varuint(len(payload)) + payload
+        data = wire("94") + snowed_varuint(len(payload)) + payload
         assert self._decode_raw(data) == payload
 
     def test_sentinel_in_value_position(self):
@@ -839,7 +844,7 @@ class TestErrors:
 
     def test_invalid_utf8_string_raises(self):
         payload = b"\xff\xfe"
-        data = wire("11") + snowed_varuint(len(payload)) + payload
+        data = wire("91") + snowed_varuint(len(payload)) + payload
         with pytest.raises(SnowedDecodeError):
             snowed.loads(data)
 
@@ -857,21 +862,21 @@ class TestErrors:
 
     def test_length_near_int32_max_raises(self):
         with pytest.raises(SnowedDecodeError):
-            snowed.loads(wire("10 FF FF FF FF 07"))
+            snowed.loads(wire("90 FF FF FF FF 07"))
 
     @pytest.mark.parametrize(
         "payload", ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3", "NaN", " 1", "1\n", "\u0661"]
     )
     def test_invalid_decimal_raises(self, payload):
         raw = payload.encode("utf-8")
-        data = wire("12") + snowed_varuint(len(raw)) + raw
+        data = wire("92") + snowed_varuint(len(raw)) + raw
         with pytest.raises(SnowedDecodeError):
             snowed.loads(data)
         with pytest.raises(SnowedDecodeError):
             snowed.loads_value(data)
 
     def test_non_canonical_decimal_accepted(self):
-        data = wire("12 04") + b"1.50"
+        data = wire("92 04") + b"1.50"
         assert snowed.loads(data) == decimal.Decimal("1.50")
 
     def test_scalars_at_max_depth_ok(self):
@@ -986,7 +991,7 @@ class TestEncodeDepth:
             snowed.dumps([[1]], max_depth=1)
 
     def test_scalar_root_with_zero_limit(self):
-        assert snowed.dumps(5, max_depth=0) == wire("04 05 00 00 00 00 00 00 00")
+        assert bare(5, max_depth=0) == wire("04 05 00 00 00 00 00 00 00")
         with pytest.raises(SnowedEncodeError):
             snowed.dumps([], max_depth=0)
 

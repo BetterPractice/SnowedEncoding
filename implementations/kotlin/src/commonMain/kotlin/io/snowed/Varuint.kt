@@ -1,8 +1,9 @@
 package io.snowed
 
 /**
- * Minimal unsigned LEB128 (`varuint`, spec §3.3): the length field of the Binary family
- * (Binary, String, Decimal, UUID and the unknown 0x14–0x3F subtypes).
+ * Minimal unsigned LEB128 (`varuint`, spec §3.3): the length field of the varuint Binary family
+ * (0x90–0xAF: Binary, String, Decimal, UUID and unknown subtypes) and the Document Header
+ * revision (§7.3).
  */
 internal object Varuint {
     /** The longest encoding: 64 bits in 7-bit groups. */
@@ -42,16 +43,16 @@ internal object Varuint {
             val b = try {
                 source.readByte()
             } catch (e: SnowedDecodeException) {
-                throw if (i == 0) e else SnowedDecodeException("Truncated varuint length", e)
+                throw if (i == 0) e else SnowedDecodeException("Truncated varuint", e)
             }
-            if (i == MAX_BYTES - 1 && b > 0x01) throw SnowedDecodeException("varuint length overflows 64 bits")
+            if (i == MAX_BYTES - 1 && b > 0x01) throw SnowedDecodeException("varuint overflows 64 bits")
             result = result or ((b and 0x7F).toULong() shl (7 * i))
             if (b and 0x80 == 0) {
-                if (b == 0 && i > 0) throw SnowedDecodeException("Non-minimal varuint length")
+                if (b == 0 && i > 0) throw SnowedDecodeException("Non-minimal varuint")
                 return result
             }
         }
         // Ten bytes, the last with its continuation bit set: caught above (0x80 > 0x01).
-        throw SnowedDecodeException("varuint length overflows 64 bits")
+        throw SnowedDecodeException("varuint overflows 64 bits")
     }
 }

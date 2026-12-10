@@ -3,7 +3,10 @@ using System.Text;
 
 namespace Snowed.Internal;
 
-/// <summary>Writes Snowed values to a Stream.</summary>
+/// <summary>
+/// Writes a Snowed document to a Stream: an optional Document Header, then one root value, for
+/// the chosen encoding target (§7.3, §7.4).
+/// </summary>
 internal sealed class SnowedWriter
 {
     private static readonly UTF8Encoding StrictUtf8 =
@@ -11,7 +14,10 @@ internal sealed class SnowedWriter
 
     private readonly Stream _stream;
     private readonly int _maxDepth;
+    private readonly SnowedEncodingTarget _target;
+    private readonly bool _writeHeader;
     private int _depth;
+    private bool _documentStarted;
 
     /// <param name="stream">Destination stream.</param>
     /// <param name="maxDepth">
@@ -19,9 +25,45 @@ internal sealed class SnowedWriter
     /// scalars don't count. Matches <see cref="SnowedReader"/> so the writer never produces
     /// a document the reader rejects.
     /// </param>
-    internal SnowedWriter(Stream stream, int maxDepth) { _stream = stream; _maxDepth = maxDepth; }
+    /// <param name="target">The format version to write (§7.4).</param>
+    /// <param name="suppressHeader">Omit the Document Header that target 0.4 writes by default (§7.3).</param>
+    /// <exception cref="SnowedException"><paramref name="target"/> isn't a supported target.</exception>
+    internal SnowedWriter(Stream stream, int maxDepth,
+                          SnowedEncodingTarget target = SnowedEncodingTarget.Version0_4,
+                          bool suppressHeader = false)
+    {
+        // The options setter already rejects undefined values; this guards other callers and
+        // never falls back to another target (§7.4).
+        if (!Enum.IsDefined(target))
+            throw new SnowedException($"Unsupported Snowed encoding target {(int)target} (§7.4)");
+        _stream = stream;
+        _maxDepth = maxDepth;
+        _target = target;
+        _writeHeader = target == SnowedEncodingTarget.Version0_4 && !suppressHeader;
+    }
+
+    internal static SnowedWriter ForOptions(Stream stream, SnowedSerializerOptions options)
+        => new(stream, options.MaxDepth, options.EncodingTarget, options.SuppressDocumentHeader);
 
     // ── Top-level dispatch ────────────────────────────────────────────────
+
+    /// <summary>
+    /// Writes one document: the Document Header if the target and options call for one, then
+    /// <paramref name="root"/>. A writer writes a single document; each top-level value needs its
+    /// own writer, so a header is written exactly once, before the root, and never nested (§7.3).
+    /// </summary>
+    internal void WriteDocument(SnowedValue root)
+    {
+        if (_documentStarted)
+            throw new InvalidOperationException("A SnowedWriter writes a single document");
+        _documentStarted = true;
+        if (_writeHeader)
+        {
+            _stream.WriteByte(TypeBytes.DocumentHeader);
+            VarUInt.Write(_stream, TypeBytes.CurrentRevision);
+        }
+        Write(root);
+    }
 
     internal void Write(SnowedValue value)
     {
@@ -76,8 +118,7 @@ internal sealed class SnowedWriter
 
     internal void WriteBinary(ReadOnlySpan<byte> payload)
     {
-        _stream.WriteByte(0x10);
-        VarUInt.Write(_stream, (ulong)payload.Length);
+        WriteBinaryFamilyHeader(TypeBytes.BinarySubtype, payload.Length);
         _stream.Write(payload);
     }
 
@@ -87,8 +128,7 @@ internal sealed class SnowedWriter
         // Encoding.UTF8 would silently write U+FFFD for a lone surrogate (§5.8: valid UTF-8 only).
         try { utf8 = StrictUtf8.GetBytes(v); }
         catch (EncoderFallbackException ex) { throw new SnowedException("String value is not valid Unicode (unpaired surrogate)", ex); }
-        _stream.WriteByte(0x11);
-        VarUInt.Write(_stream, (ulong)utf8.Length);
+        WriteBinaryFamilyHeader(TypeBytes.StringSubtype, utf8.Length);
         _stream.Write(utf8);
     }
 
@@ -96,16 +136,14 @@ internal sealed class SnowedWriter
     internal void WriteDecimal(string canonical)
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(canonical);
-        _stream.WriteByte(0x12);
-        VarUInt.Write(_stream, (ulong)utf8.Length);
+        WriteBinaryFamilyHeader(TypeBytes.DecimalSubtype, utf8.Length);
         _stream.Write(utf8);
     }
 
     internal void WriteUuid(SnowedUuid u)
     {
         byte[] rfc4122 = u.ToRfc4122Bytes();
-        _stream.WriteByte(0x13);
-        VarUInt.Write(_stream, 16);
+        WriteBinaryFamilyHeader(TypeBytes.UuidSubtype, rfc4122.Length);
         _stream.Write(rfc4122);
     }
 
@@ -187,6 +225,24 @@ internal sealed class SnowedWriter
             throw new SnowedException($"Object key '{key}' exceeds 255 UTF-8 bytes ({utf8.Length})");
         _stream.WriteByte((byte)utf8.Length);
         _stream.Write(utf8);
+    }
+
+    /// <summary>
+    /// The type byte and length of a Binary-family value: 0x90-series with a varuint length for
+    /// target 0.4 (§5.7), 0x10-series with a fixed 8-byte little-endian length for 0.3 (§5.7.1).
+    /// </summary>
+    private void WriteBinaryFamilyHeader(int subtype, int length)
+    {
+        if (_target == SnowedEncodingTarget.Version0_3)
+        {
+            _stream.WriteByte((byte)(TypeBytes.FixedBinaryBase + subtype));
+            WriteLE64((ulong)length);
+        }
+        else
+        {
+            _stream.WriteByte((byte)(TypeBytes.VarBinaryBase + subtype));
+            VarUInt.Write(_stream, (ulong)length);
+        }
     }
 
     private void WriteLE64(ulong value)

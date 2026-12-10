@@ -13,7 +13,7 @@ private func hex(_ d: Data) -> String { d.map { String(format: "%02X", $0) }.joi
 @Suite("Key-Value Array (maps, §5.11.1)")
 struct KeyValueArrayTests {
 
-    let encoder = SnowedEncoder()
+    let encoder = headerlessEncoder()
     let decoder = SnowedDecoder()
 
     private func kv(_ pairs: [(SnowedValue, SnowedValue)]) throws -> Data {

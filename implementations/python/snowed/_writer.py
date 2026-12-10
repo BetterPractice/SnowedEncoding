@@ -8,8 +8,11 @@ import struct
 from ._decimal_text import canonical_decimal_text
 from ._keys import nfc_key
 from ._kv import canonical_key
+from . import _typebyte
 from ._types import (
     SnowedEncodeError,
+    Target,
+    _coerce_target,
     SnowedValue,
     _SVNull, _SVBool, _SVInt64, _SVUInt64, _SVFloat64, _SVDateTime,
     _SVBinary, _SVStr, _SVDecimal, _SVUuid, _SVArray, _SVObject,
@@ -29,10 +32,18 @@ def _check_depth(depth: int, max_depth: int) -> None:
 
 
 class SnowedWriter:
-    """Builds Snowed wire bytes into an in-memory buffer."""
+    """Builds Snowed wire bytes into an in-memory buffer.
 
-    def __init__(self) -> None:
+    *target* (spec §7.4) picks the Binary-family form: varuint lengths with
+    type bytes 0x90–0x93 for 0.4, fixed 8-byte lengths with 0x10–0x13 for
+    0.3. The writer never writes a Document Header by itself; the top-level
+    encoding functions call :meth:`write_header` once, before the root.
+    """
+
+    def __init__(self, target: Target | str = Target.V0_4) -> None:
         self._buf = bytearray()
+        self.target = _coerce_target(target)
+        self._fixed_lengths = self.target is Target.V0_3
 
     def to_bytes(self) -> bytes:
         return bytes(self._buf)
@@ -72,16 +83,35 @@ class SnowedWriter:
         self._buf.append(0x09)
         self._buf += struct.pack("<d", millis)
 
+    def write_header(self) -> None:
+        """Write a Document Header (spec §7.3). Only valid at the start of a
+        document, for target 0.4; raises for target 0.3."""
+        if self._fixed_lengths:
+            raise SnowedEncodeError("Target 0.3 never has a Document Header")
+        if self._buf:
+            raise SnowedEncodeError(
+                "A Document Header may only be written before the root value"
+            )
+        self._buf.append(_typebyte.HEADER)
+        self._buf += encode_varuint(_typebyte.HEADER_REVISION)
+
+    def _write_binary_family(self, fixed_type: int, payload: bytes) -> None:
+        """Write a Binary-family value. *fixed_type* is the 0x10–0x13 byte;
+        target 0.4 writes it plus 0x80 with a varuint length (§5.7),
+        target 0.3 as is with an 8-byte LE length (§5.7.1)."""
+        if self._fixed_lengths:
+            self._buf.append(fixed_type)
+            self._buf += struct.pack("<Q", len(payload))
+        else:
+            self._buf.append(fixed_type | 0x80)
+            self._buf += encode_varuint(len(payload))
+        self._buf += payload
+
     def write_binary(self, data: bytes) -> None:
-        self._buf.append(0x10)
-        self._buf += encode_varuint(len(data))
-        self._buf += data
+        self._write_binary_family(_typebyte.BINARY_FIXED, data)
 
     def write_string(self, value: str) -> None:
-        encoded = value.encode("utf-8")
-        self._buf.append(0x11)
-        self._buf += encode_varuint(len(encoded))
-        self._buf += encoded
+        self._write_binary_family(_typebyte.STRING_FIXED, value.encode("utf-8"))
 
     def write_decimal(self, value: str) -> None:
         """Write a Decimal from its text, validated and canonicalised (§5.9).
@@ -95,17 +125,12 @@ class SnowedWriter:
                 f"Invalid Decimal string {value!r}: expected plain decimal "
                 "notation (optional '-', digits, optional '.' and digits)"
             )
-        encoded = canonical.encode("utf-8")
-        self._buf.append(0x12)
-        self._buf += encode_varuint(len(encoded))
-        self._buf += encoded
+        self._write_binary_family(_typebyte.DECIMAL_FIXED, canonical.encode("utf-8"))
 
     def write_uuid(self, data: bytes) -> None:
         if len(data) != 16:
             raise SnowedEncodeError(f"UUID must be exactly 16 bytes, got {len(data)}")
-        self._buf.append(0x13)
-        self._buf += encode_varuint(16)
-        self._buf += data
+        self._write_binary_family(_typebyte.UUID_FIXED, data)
 
     # ── Structures ────────────────────────────────────────────────────────────
 

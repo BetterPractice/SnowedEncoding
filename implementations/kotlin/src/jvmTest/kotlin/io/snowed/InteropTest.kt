@@ -92,8 +92,8 @@ class InteropTest {
     // ── 2: unsigned values are written as UInt64 ──────────────────────────────
 
     @Test fun unsignedEncodesAsUInt64() {
-        assertEquals("05 FF FF FF FF FF FF FF FF", f.encodeToByteArray(ULong.MAX_VALUE).toHex())
-        assertEquals("05 07 00 00 00 00 00 00 00", f.encodeToByteArray(7u).toHex())
+        assertEquals("FE 01 05 FF FF FF FF FF FF FF FF", f.encodeToByteArray(ULong.MAX_VALUE).toHex())
+        assertEquals("FE 01 05 07 00 00 00 00 00 00 00", f.encodeToByteArray(7u).toHex())
         val v = WithUnsigned(UByte.MAX_VALUE, UShort.MAX_VALUE, UInt.MAX_VALUE, ULong.MAX_VALUE)
         val t = tree(f.encodeToByteArray(v)) as SnowedValue.Object
         assertEquals(SnowedValue.UInt64(255uL), t.entries["a"])
@@ -112,7 +112,7 @@ class InteropTest {
     // ── 3: ByteArray is Binary ────────────────────────────────────────────────
 
     @Test fun byteArrayIsBinary() {
-        assertEquals("80 01 62 10 02 01 02 00", f.encodeToByteArray(WithBytes(byteArrayOf(1, 2))).toHex())
+        assertEquals("FE 01 80 01 62 90 02 01 02 00", f.encodeToByteArray(WithBytes(byteArrayOf(1, 2))).toHex())
         assertEquals(WithBytes(byteArrayOf(1, 2)), f.decodeFromByteArray(obj("b" to SnowedValue.Binary(byteArrayOf(1, 2)))))
         assertContentEquals(byteArrayOf(9), f.decodeFromByteArray<ByteArray>(f.encodeToByteArray(byteArrayOf(9))))
         assertContentEquals(byteArrayOf(3), f.decodeFromByteArray<List<ByteArray>>(f.encodeToByteArray(listOf(byteArrayOf(3))))[0])
@@ -148,7 +148,7 @@ class InteropTest {
 
     @Test fun explicitNullsFalseOmitsNulls() {
         val g = SnowedFormat { explicitNulls = false }
-        assertEquals("80 00", g.encodeToByteArray(WithNullableStr(null)).toHex())
+        assertEquals("FE 01 80 00", g.encodeToByteArray(WithNullableStr(null)).toHex())
         assertEquals(WithNullableStr(null), g.decodeFromByteArray(g.encodeToByteArray(WithNullableStr(null))))
     }
 
@@ -225,10 +225,10 @@ class InteropTest {
                 SnowedValue.Int64(1) to SnowedValue.Str("a"), SnowedValue.Int64(-5) to SnowedValue.Str("b"))),
             (tree(f.encodeToByteArray(i)) as SnowedValue.Object).entries["m"],
         )
-        assertEquals("41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 03 00 FF",
+        assertEquals("FE 01 41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 03 00 FF",
             f.encodeToByteArray(mapOf(1L to true)).toHex())
         // String keys too, and the empty map.
-        assertEquals("41 FF", f.encodeToByteArray(emptyMap<String, Int>()).toHex())
+        assertEquals("FE 01 41 FF", f.encodeToByteArray(emptyMap<String, Int>()).toHex())
         assertIs<SnowedValue.KeyValueArray>(tree(f.encodeToByteArray(mapOf("a" to 1))))
         // Any key type round-trips.
         val e = WithEnumMap(mapOf(RColor.Red to 1, RColor.Green to 2))
@@ -343,12 +343,15 @@ class InteropTest {
 
     @Test fun decimalsValidatedAndCanonical() {
         for (bad in listOf("abc", "", "1e5", "+1", ".5", "5.", "1.2.3", "--1", "0x10")) {
-            val b = byteArrayOf(0x12) + Varuint.encode(bad.length.toULong()) + bad.encodeToByteArray()
+            val b = byteArrayOf(0x92.toByte()) + Varuint.encode(bad.length.toULong()) + bad.encodeToByteArray()
             assertFailsWith<SnowedDecodeException>(bad) { f.decodeFromByteArray<SnowedValue>(b) }
+            // The fixed-length form is validated the same way.
+            val fixed = byteArrayOf(0x12, bad.length.toByte(), 0, 0, 0, 0, 0, 0, 0) + bad.encodeToByteArray()
+            assertFailsWith<SnowedDecodeException>(bad) { f.decodeFromByteArray<SnowedValue>(fixed) }
             assertFailsWith<IllegalArgumentException>(bad) { SnowedDecimal.parse(bad) }
         }
         // Valid but not canonical on the wire: accepted and canonicalized.
-        val b = byteArrayOf(0x12) + Varuint.encode(7uL) + "-001.50".encodeToByteArray()
+        val b = byteArrayOf(0x92.toByte()) + Varuint.encode(7uL) + "-001.50".encodeToByteArray()
         assertEquals(SnowedDecimal("-1.5"), f.decodeFromByteArray<SnowedDecimal>(b))
         assertEquals("0", SnowedDecimal.parse("-0.000").value)
         assertEquals("100", SnowedDecimal.parse("0100").value)
@@ -360,12 +363,17 @@ class InteropTest {
 
     @Test fun lengthNearIntMaxIsDecodeError() {
         // Int.MAX_VALUE (FF FF FF FF 07) and just below it: more than the input holds.
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 FF FF FF FF 07")) }
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<String>(hex("11 FF FF FF FF 07")) }
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<ByteArray>(hex("10 F7 FF FF FF 07 00")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("90 FF FF FF FF 07")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<String>(hex("91 FF FF FF FF 07")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<ByteArray>(hex("90 F7 FF FF FF 07 00")) }
         // Int.MAX_VALUE + 1 and ULong.MAX_VALUE: above the platform maximum.
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 80 80 80 80 08")) }
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 FF FF FF FF FF FF FF FF FF 01")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("90 80 80 80 80 08")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("90 FF FF FF FF FF FF FF FF FF 01")) }
+        // The same in the fixed-length form (§5.7.1).
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 FF FF FF 7F 00 00 00 00")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<String>(hex("11 FF FF FF 7F 00 00 00 00")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 00 00 00 80 00 00 00 00")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 FF FF FF FF FF FF FF FF")) }
     }
 
     // ── 19: every failure is a SerializationException ─────────────────────────
@@ -444,6 +452,9 @@ class InteropTest {
         assertFailsWith<SnowedDecodeException> {
             f.decodeFrom<SnowedValue>(ByteArrayInputStream(hex("10 FF FF FF 7F 00 00 00 00 01 02")))
         }
+        assertFailsWith<SnowedDecodeException> {
+            f.decodeFrom<SnowedValue>(ByteArrayInputStream(hex("FE 01 90 FF FF FF FF 07 01 02")))
+        }
         assertFailsWith<SnowedDecodeException> { f.decodeFrom<SnowedValue>(ByteArrayInputStream(hex("40 00"))) }
     }
 
@@ -481,6 +492,20 @@ class InteropTest {
         assertEquals(SnowedValue.Decimal("12.5"), t.entries["price"])
         assertEquals(SnowedValue.DateTime(1_700_000_000_123.0), t.entries["at"])
         assertEquals(v.copy(price = BigDecimal("12.5")), g.decodeFromByteArray(g.encodeToByteArray(v)))
+    }
+
+    @Test fun jvmSerializersFollowTheTarget() {
+        val v = RJvm(UUID.fromString("550e8400-e29b-41d4-a716-446655440000"), BigDecimal("12.5"), Instant.ofEpochMilli(0))
+        val g04 = SnowedFormat { serializersModule = SnowedJvmModule }
+        val g03 = SnowedFormat { serializersModule = SnowedJvmModule; target = EncodingTarget.V0_3 }
+        val b04 = g04.encodeToByteArray(v).toHex()
+        val b03 = g03.encodeToByteArray(v).toHex()
+        assertTrue(b04.startsWith("FE 01 80 02 69 64 93 10 55 0E"), b04)
+        assertTrue("05 70 72 69 63 65 92 04 31 32 2E 35" in b04, b04)
+        assertTrue(b03.startsWith("80 02 69 64 13 10 00 00 00 00 00 00 00 55 0E"), b03)
+        assertTrue("05 70 72 69 63 65 12 04 00 00 00 00 00 00 00 31 32 2E 35" in b03, b03)
+        assertEquals(v, g04.decodeFromByteArray(hex(b03)))
+        assertEquals(v, g03.decodeFromByteArray(hex(b04)))
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────

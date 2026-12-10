@@ -6,6 +6,10 @@ namespace Snowed;
 /// Serializes and deserializes CLR objects to and from the Snowed binary format.
 /// </summary>
 /// <remarks>
+/// Encoding writes for <see cref="SnowedSerializerOptions.EncodingTarget"/> (format 0.4 by
+/// default, with a Document Header <c>FE 01</c> before the root value). Decoding accepts both
+/// Binary-family forms (0x10–0x13 fixed-length, 0x90–0x93 varuint) and an optional header.
+///
 /// The synchronous <c>byte[]</c>-based API mirrors <c>System.Text.Json.JsonSerializer</c>.
 /// Stream-based and async overloads suit the network and ASP.NET Core use cases.
 ///
@@ -87,6 +91,11 @@ public static class SnowedSerializer
     // ── Encode / Decode SnowedValue directly ──────────────────────────────
 
     /// <summary>Encodes a <see cref="SnowedValue"/> to bytes without going through the type system.</summary>
+    /// <remarks>
+    /// Like <see cref="Serialize{T}(T, SnowedSerializerOptions?)"/>, this writes for
+    /// <see cref="SnowedSerializerOptions.EncodingTarget"/> and starts with a Document Header
+    /// unless the target is 0.3 or <see cref="SnowedSerializerOptions.SuppressDocumentHeader"/> is set.
+    /// </remarks>
     /// <exception cref="SnowedException">
     /// Arrays and Objects are nested deeper than <see cref="SnowedSerializerOptions.MaxDepth"/>.
     /// </exception>
@@ -94,8 +103,26 @@ public static class SnowedSerializer
     {
         var opts = options ?? SnowedSerializerOptions.Default;
         var ms = new MemoryStream();
-        new SnowedWriter(ms, opts.MaxDepth).Write(value);
+        SnowedWriter.ForOptions(ms, opts).WriteDocument(value);
         return ms.ToArray();
+    }
+
+    // ── Document Header ───────────────────────────────────────────────────
+
+    /// <summary>
+    /// Reads the revision from the Document Header (§7.3) at the start of <paramref name="bytes"/>,
+    /// without decoding the rest of the document.
+    /// </summary>
+    /// <returns>
+    /// The revision (1 for format 0.4), or <c>null</c> if the document has no header, as data
+    /// written for 0.3 never does. Any revision is returned, including 0 and ones newer than this
+    /// library knows; decoding never depends on it.
+    /// </returns>
+    /// <exception cref="SnowedException">The document starts with 0xFE but the revision is not a well-formed minimal varuint (§3.3).</exception>
+    public static ulong? ReadDocumentRevision(ReadOnlySpan<byte> bytes)
+    {
+        int pos = 0;
+        return SnowedReader.ReadHeader(bytes, ref pos);
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────
@@ -105,6 +132,8 @@ public static class SnowedSerializer
     {
         var opts = options ?? SnowedSerializerOptions.Default;
         var snowedValue = new ReflectionSerializer(opts).Serialize(value);
-        new SnowedWriter(stream, opts.MaxDepth).Write(snowedValue);
+        // Converters return SnowedValue trees, never encoded bytes, so the only header is the
+        // one WriteDocument writes here, once per top-level value (§7.3).
+        SnowedWriter.ForOptions(stream, opts).WriteDocument(snowedValue);
     }
 }
