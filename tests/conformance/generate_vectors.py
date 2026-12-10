@@ -18,7 +18,16 @@ OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().paren
 def i64(n): return bytes([0x04]) + struct.pack("<q", n)
 def u64(n): return bytes([0x05]) + struct.pack("<Q", n)
 def f64(x, ty=0x08): return bytes([ty]) + struct.pack("<d", x)
-def blob(ty, b): return bytes([ty]) + struct.pack("<Q", len(b)) + b
+def uleb(n):
+    """Minimal unsigned LEB128 (spec §3.3)."""
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+def blob(ty, b): return bytes([ty]) + uleb(len(b)) + b
 def arr(*els, ty=0x40): return bytes([ty]) + b"".join(els) + b"\xff"
 def key(k): kb = k.encode(); return bytes([len(kb)]) + kb
 def obj(*pairs, ty=0x80): return bytes([ty]) + b"".join(key(k) + v for k, v in pairs) + b"\x00"
@@ -108,7 +117,12 @@ suites["datetime"] = [
 suites["binary"] = [
     case("empty", "Empty binary (spec §5.7 example)", blob(0x10, b""), BIN(b"")),
     case("deadbeef", "Bytes DE AD BE EF (spec §5.7 example)", blob(0x10, bytes.fromhex("DEADBEEF")), BIN(bytes.fromhex("DEADBEEF"))),
-    case("all_byte_values", "Bytes 00 through FF", blob(0x10, bytes(range(256))), BIN(bytes(range(256)))),
+    case("all_byte_values", "Bytes 00 through FF (length 256 = 80 02)", blob(0x10, bytes(range(256))), BIN(bytes(range(256)))),
+    case("length_127", "Longest 1-byte length (7F)", blob(0x10, b"\x5A" * 127), BIN(b"\x5A" * 127)),
+    case("length_128", "Shortest 2-byte length (80 01)", blob(0x10, b"\x5A" * 128), BIN(b"\x5A" * 128)),
+    case("length_300", "Length 300 (AC 02, spec §3.3 example)", blob(0x10, bytes(i % 251 for i in range(300))), BIN(bytes(i % 251 for i in range(300)))),
+    case("length_16383", "Longest 2-byte length (FF 7F)", blob(0x10, b"\xA5" * 16383), BIN(b"\xA5" * 16383)),
+    case("length_16384", "Shortest 3-byte length (80 80 01)", blob(0x10, b"\xA5" * 16384), BIN(b"\xA5" * 16384)),
 ]
 
 uni = "Snowed ❄ 雪 café \U0001F600"
@@ -238,9 +252,18 @@ suites["invalid"] = [
     case("unterminated_array", "Array with an element and no Sentinel", b"\x40\x03", error=True),
     case("truncated_int64", "Int64 with only 4 payload bytes", b"\x04\x01\x02\x03\x04", error=True),
     case("truncated_float64", "Float64 with only 7 payload bytes", b"\x08" + b"\x00" * 7, error=True),
-    case("truncated_length", "Binary with a 3-byte length field", b"\x10\x01\x00\x00", error=True),
-    case("truncated_payload", "Binary claiming 4 bytes with only 2 present", b"\x10" + struct.pack("<Q", 4) + b"\xDE\xAD", error=True),
-    case("huge_length", "Binary claiming 2^63 bytes", b"\x10" + struct.pack("<Q", 2**63), error=True),
+    case("truncated_length", "Binary whose varuint length ends with the continuation bit set", b"\x10\x80", error=True),
+    case("truncated_length_multi", "Binary whose 3-byte varuint length stops after 2 bytes", b"\x10\x80\x80", error=True),
+    case("truncated_payload", "Binary claiming 4 bytes with only 2 present", b"\x10" + uleb(4) + b"\xDE\xAD", error=True),
+    case("huge_length", "Binary claiming 2^63 bytes", b"\x10" + uleb(2**63), error=True),
+    case("max_length", "Binary claiming 2^64-1 bytes (longest valid varuint)", b"\x10" + uleb(2**64 - 1), error=True),
+    case("varuint_non_minimal", "Length 5 padded to 2 bytes (85 00) (§3.3)", b"\x10\x85\x00" + b"\x00" * 5, error=True),
+    case("varuint_non_minimal_zero", "Length 0 padded to 2 bytes (80 00) (§3.3)", b"\x10\x80\x00", error=True),
+    case("varuint_non_minimal_long", "Length 1 padded to 10 bytes (§3.3)", b"\x10" + b"\x81" + b"\x80" * 8 + b"\x00" + b"\x00", error=True),
+    case("varuint_overflow_10th_byte", "10-byte varuint whose last byte is 02: value above 2^64-1 (§3.3)", b"\x10" + b"\xFF" * 9 + b"\x02", error=True),
+    case("varuint_too_long", "11-byte varuint (§3.3)", b"\x10" + b"\x80" * 10 + b"\x01", error=True),
+    case("varuint_non_minimal_string", "String \"hi\" with length padded to 2 bytes (82 00)", b"\x11\x82\x00hi", error=True),
+    case("uuid_non_minimal_length", "UUID with length 16 padded to 2 bytes (90 00)", b"\x13\x90\x00" + b"\x00" * 16, error=True),
     case("invalid_utf8_string", "String with an invalid UTF-8 byte (0xFF)", blob(0x11, b"a\xffb"), error=True),
     case("invalid_utf8_overlong", "String with an overlong encoding of '/' (C0 AF)", blob(0x11, b"\xc0\xaf"), error=True),
     case("invalid_utf8_surrogate", "String with an encoded UTF-16 surrogate (ED A0 80)", blob(0x11, b"\xed\xa0\x80"), error=True),
@@ -251,7 +274,7 @@ suites["invalid"] = [
     case("unterminated_object", "Object with a key-value pair and no terminator", b"\x80" + key("x") + b"\x00", error=True),
     case("truncated_nested", "Array ending inside a nested object", b"\x40\x80" + key("x"), error=True),
     case("length_near_int32_max", "Binary claiming 2^31-1 bytes with none present (guards against `pos + len` overflow)",
-         b"\x10" + struct.pack("<Q", 2**31 - 1), error=True),
+         b"\x10" + uleb(2**31 - 1), error=True),
     case("trailing_bytes", "A complete Null root followed by an extra byte (§7)", b"\x00\x00", error=True),
     case("invalid_decimal", "Decimal payload that is not a number (§5.9)", blob(0x12, b"abc"), error=True),
     case("invalid_decimal_exponent", "Decimal payload in exponent notation (§5.9)", blob(0x12, b"1e5"), error=True),

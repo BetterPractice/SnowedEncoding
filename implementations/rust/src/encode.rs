@@ -5,6 +5,7 @@ use alloc::{
 };
 
 use crate::keys::{canonical_decimal, normalize_key, NormalizeError};
+use crate::varuint;
 use crate::{SnowedValue, DEFAULT_MAX_DEPTH};
 
 /// Errors that can occur while encoding a [`SnowedValue`].
@@ -61,6 +62,13 @@ fn append_le64(v: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
+/// Appends a Binary-family payload: its length as a `varuint` (§3.3), then
+/// the bytes.
+fn append_payload(bytes: &[u8], out: &mut Vec<u8>) {
+    varuint::write(bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
+}
+
 /// Appends `value` to `out`. `remaining` is how many more container levels
 /// may be opened; an Array or Object needs at least one.
 fn append_value(value: &SnowedValue, out: &mut Vec<u8>, remaining: usize) -> Result<(), EncodeError> {
@@ -98,29 +106,23 @@ fn append_value(value: &SnowedValue, out: &mut Vec<u8>, remaining: usize) -> Res
 
         SnowedValue::Binary(bytes) => {
             out.push(0x10);
-            append_le64(bytes.len() as u64, out);
-            out.extend_from_slice(bytes);
+            append_payload(bytes, out);
         }
 
         SnowedValue::String(s) => {
-            let utf8 = s.as_bytes();
             out.push(0x11);
-            append_le64(utf8.len() as u64, out);
-            out.extend_from_slice(utf8);
+            append_payload(s.as_bytes(), out);
         }
 
         SnowedValue::Decimal(s) => {
             let canonical = canonical_decimal(s).ok_or_else(|| EncodeError::InvalidDecimal(s.clone()))?;
-            let utf8 = canonical.as_bytes();
             out.push(0x12);
-            append_le64(utf8.len() as u64, out);
-            out.extend_from_slice(utf8);
+            append_payload(canonical.as_bytes(), out);
         }
 
         SnowedValue::Uuid(bytes) => {
             out.push(0x13);
-            append_le64(16, out);
-            out.extend_from_slice(bytes);
+            append_payload(bytes, out);
         }
 
         SnowedValue::Array(elements) => {

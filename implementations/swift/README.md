@@ -75,6 +75,7 @@ See [../../spec/platform-limitations.md](../../spec/platform-limitations.md) for
 - `Dictionary` values of any key type, including `String`, are written as Key-Value Arrays (0x41, spec §5.11.1), not through `Dictionary`'s own `Codable` conformance (which writes an object for `String`/`Int` keys and a flat `[k, v, k, v]` array otherwise). Keys keep their type: `[Int: V]` key `1` is Int64 `1`. Entries are sorted by encoded key, so output is stable. Structs and classes are records, written as Objects (0x80). A `Dictionary` also reads an Object (keys as Strings), and a struct also reads a Key-Value Array with String keys. Two keys that differ on the wire but are equal as Swift keys (e.g. `0.0` and `-0.0`, or NFC and NFD forms of a String) are a `DecodingError`. `SnowedValue.keyValueArray` holds the pairs.
 - Object keys are written in Unicode NFC and normalized to NFC when read (spec §6.1). Swift's `String` equality already treats NFC and NFD forms as equal, so two keys that differ only in normalization are an error in both directions, never merged.
 - `Float` values are widened to `Double` on encode.
+- Binary, String, Decimal and UUID lengths are minimal unsigned LEB128 varuints (spec §3.3). A padded, overflowing or truncated length is a `DecodingError`, as is a length longer than the remaining input or `Int.max`.
 
 ## Future work
 

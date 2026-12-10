@@ -49,7 +49,7 @@ private struct PricedNative: Codable, Equatable { var price: Decimal }
 
 private func decimalBytes(_ s: String) -> Data {
     var d = Data([0x80, 0x05]); d.append(contentsOf: Array("price".utf8)); d.append(0x12)
-    d.append(contentsOf: withUnsafeBytes(of: UInt64(s.utf8.count).littleEndian, Array.init))
+    d.append(contentsOf: Varuint.encode(UInt64(s.utf8.count)))
     d.append(contentsOf: Array(s.utf8)); d.append(0x00)
     return d
 }

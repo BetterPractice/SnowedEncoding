@@ -10,7 +10,7 @@ import kotlinx.serialization.encoding.Encoder
 /**
  * A type-erased value in the Snowed binary format.
  *
- * Covers every type defined in the Snowed spec v0.3.0-draft. Use [SnowedFormat]
+ * Covers every type defined in the Snowed spec v0.4.0-draft. Use [SnowedFormat]
  * to encode and decode typed values; use this class when the document structure
  * is not known at compile time.
  */

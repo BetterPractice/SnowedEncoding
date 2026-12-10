@@ -137,8 +137,8 @@ public class KeyValueArrayTests
     {
         var bytes = SnowedSerializer.Serialize(new Dictionary<int, string> { [1] = "one", [2] = "two" });
         Assert.Equal(Convert.FromHexString((
-            "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 " +
-            "80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 FF").Replace(" ", "")), bytes);
+            "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00 " +
+            "80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 FF").Replace(" ", "")), bytes);
     }
 
     [Fact]

@@ -112,7 +112,7 @@ class InteropTest {
     // ── 3: ByteArray is Binary ────────────────────────────────────────────────
 
     @Test fun byteArrayIsBinary() {
-        assertEquals("80 01 62 10 02 00 00 00 00 00 00 00 01 02 00", f.encodeToByteArray(WithBytes(byteArrayOf(1, 2))).toHex())
+        assertEquals("80 01 62 10 02 01 02 00", f.encodeToByteArray(WithBytes(byteArrayOf(1, 2))).toHex())
         assertEquals(WithBytes(byteArrayOf(1, 2)), f.decodeFromByteArray(obj("b" to SnowedValue.Binary(byteArrayOf(1, 2)))))
         assertContentEquals(byteArrayOf(9), f.decodeFromByteArray<ByteArray>(f.encodeToByteArray(byteArrayOf(9))))
         assertContentEquals(byteArrayOf(3), f.decodeFromByteArray<List<ByteArray>>(f.encodeToByteArray(listOf(byteArrayOf(3))))[0])
@@ -343,12 +343,12 @@ class InteropTest {
 
     @Test fun decimalsValidatedAndCanonical() {
         for (bad in listOf("abc", "", "1e5", "+1", ".5", "5.", "1.2.3", "--1", "0x10")) {
-            val b = byteArrayOf(0x12) + le64(bad.length.toLong()) + bad.encodeToByteArray()
+            val b = byteArrayOf(0x12) + Varuint.encode(bad.length.toULong()) + bad.encodeToByteArray()
             assertFailsWith<SnowedDecodeException>(bad) { f.decodeFromByteArray<SnowedValue>(b) }
             assertFailsWith<IllegalArgumentException>(bad) { SnowedDecimal.parse(bad) }
         }
         // Valid but not canonical on the wire: accepted and canonicalized.
-        val b = byteArrayOf(0x12) + le64(7) + "-001.50".encodeToByteArray()
+        val b = byteArrayOf(0x12) + Varuint.encode(7uL) + "-001.50".encodeToByteArray()
         assertEquals(SnowedDecimal("-1.5"), f.decodeFromByteArray<SnowedDecimal>(b))
         assertEquals("0", SnowedDecimal.parse("-0.000").value)
         assertEquals("100", SnowedDecimal.parse("0100").value)
@@ -359,9 +359,13 @@ class InteropTest {
     // ── 18: length overflow ───────────────────────────────────────────────────
 
     @Test fun lengthNearIntMaxIsDecodeError() {
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 FF FF FF 7F 00 00 00 00")) }
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<String>(hex("11 FF FF FF 7F 00 00 00 00")) }
-        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<ByteArray>(hex("10 F7 FF FF 7F 00 00 00 00 00")) }
+        // Int.MAX_VALUE (FF FF FF FF 07) and just below it: more than the input holds.
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 FF FF FF FF 07")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<String>(hex("11 FF FF FF FF 07")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<ByteArray>(hex("10 F7 FF FF FF 07 00")) }
+        // Int.MAX_VALUE + 1 and ULong.MAX_VALUE: above the platform maximum.
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 80 80 80 80 08")) }
+        assertFailsWith<SnowedDecodeException> { f.decodeFromByteArray<SnowedValue>(hex("10 FF FF FF FF FF FF FF FF FF 01")) }
     }
 
     // ── 19: every failure is a SerializationException ─────────────────────────
@@ -482,5 +486,4 @@ class InteropTest {
     // ── helpers ───────────────────────────────────────────────────────────────
 
     private fun ByteArray.toHex() = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
-    private fun le64(n: Long) = ByteArray(8) { (n ushr (8 * it)).toByte() }
 }

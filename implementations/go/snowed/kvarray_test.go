@@ -13,8 +13,8 @@ import (
 
 // The spec's example: {1: "one", 2: "two"} with Int64 keys.
 const specKVArrayHex = "41 " +
-	"80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 " +
-	"80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 " +
+	"80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00 " +
+	"80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 " +
 	"FF"
 
 func kv(k, v snowed.Value) snowed.KeyValuePair { return snowed.KeyValuePair{Key: k, Value: v} }

@@ -8,7 +8,7 @@ internal interface ByteSink {
 
 /**
  * Low-level writer that sends Snowed wire bytes to a [ByteSink] as they are produced.
- * All multi-byte values are little-endian per the spec.
+ * Fixed-width values are little-endian; Binary-family lengths are minimal varuints (§3.3).
  */
 internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: Int = 64) {
 
@@ -25,8 +25,11 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
         if (++depth > maxDepth) throw SnowedEncodeException("Maximum nesting depth ($maxDepth) exceeded")
     }
 
-    /** Type byte plus an 8-byte payload, sent to the sink in one call. */
-    private val header = ByteArray(9)
+    /**
+     * Type byte plus an 8-byte scalar payload or a varuint length (up to 10 bytes), sent to
+     * the sink in one call.
+     */
+    private val header = ByteArray(1 + Varuint.MAX_BYTES)
 
     /** The bytes written so far, when writing to the in-memory buffer. */
     fun toByteArray(): ByteArray =
@@ -133,15 +136,18 @@ internal class SnowedWriter(private val sink: ByteSink, private val maxDepth: In
 
     // ── Internal ──────────────────────────────────────────────────────────────
 
+    /** Type byte, varuint length (§3.3), payload. The length is known up front, so this streams. */
     private fun writeBlob(type: Int, bytes: ByteArray) {
-        writeHeader(type, bytes.size.toULong())
+        header[0] = type.toByte()
+        val n = Varuint.encode(bytes.size.toULong(), header, 1)
+        sink.write(header, 0, 1 + n)
         sink.write(bytes)
     }
 
     private fun writeHeader(type: Int, v: ULong) {
         header[0] = type.toByte()
         for (i in 0 until 8) header[i + 1] = (v shr (8 * i)).toByte()
-        sink.write(header)
+        sink.write(header, 0, 9)
     }
 }
 

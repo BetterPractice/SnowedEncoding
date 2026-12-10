@@ -5,6 +5,7 @@ use alloc::{
 };
 
 use crate::keys::{normalize_key, NormalizeError};
+use crate::varuint::{self, VarUintError};
 use crate::SnowedValue;
 
 /// Errors that can occur while decoding Snowed binary data.
@@ -21,8 +22,14 @@ pub enum DecodeError {
     InvalidUuidLength(u64),
     /// A Sentinel byte (0xFF) appeared where a value was expected.
     UnexpectedSentinel,
-    /// A value's length field exceeded the available input.
+    /// A value's length field doesn't fit in `usize` on this target.
     LengthOverflow,
+    /// A Binary-family length `varuint` was not in its shortest form: a
+    /// multi-byte encoding ending in 0x00, such as `85 00` for 5 (§3.3).
+    NonMinimalVarUint,
+    /// A Binary-family length `varuint` was longer than 10 bytes, or its
+    /// 10th byte was above 0x01, so it exceeds 2⁶⁴ − 1 (§3.3).
+    VarUintOverflow,
     /// Trailing bytes remain after the root value was fully read.
     TrailingBytes,
     /// Arrays and Objects were nested more deeply than the maximum depth (§7.2).
@@ -42,6 +49,16 @@ pub enum DecodeError {
     /// Two pairs in one Key-Value Array have equal keys, by Snowed type and
     /// value (§5.11.1).
     DuplicateMapKey,
+}
+
+impl From<VarUintError> for DecodeError {
+    fn from(e: VarUintError) -> Self {
+        match e {
+            VarUintError::Truncated => DecodeError::UnexpectedEof,
+            VarUintError::NonMinimal => DecodeError::NonMinimalVarUint,
+            VarUintError::Overflow => DecodeError::VarUintOverflow,
+        }
+    }
 }
 
 impl From<NormalizeError> for DecodeError {
@@ -143,6 +160,13 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    /// Reads a Binary-family length (`varuint`, §3.3).
+    fn read_varuint(&mut self) -> Result<u64, DecodeError> {
+        let (value, used) = varuint::read(&self.data[self.pos.min(self.data.len())..])?;
+        self.pos += used;
+        Ok(value)
+    }
+
     fn read_bytes(&mut self, count: usize) -> Result<&'a [u8], DecodeError> {
         if count > self.remaining() {
             return Err(DecodeError::UnexpectedEof);
@@ -155,7 +179,7 @@ impl<'a> Reader<'a> {
     // ── Length-prefixed payload (Binary family) ──────────────────────────────
 
     fn read_length_prefixed(&mut self) -> Result<&'a [u8], DecodeError> {
-        let len = self.read_le64()?;
+        let len = self.read_varuint()?;
         let count = usize::try_from(len).map_err(|_| DecodeError::LengthOverflow)?;
         self.read_bytes(count)
     }
@@ -223,7 +247,7 @@ impl<'a> Reader<'a> {
                 Ok(SnowedValue::Decimal(s.to_string()))
             }
             0x13 => {
-                let len = self.read_le64()?;
+                let len = self.read_varuint()?;
                 if len != 16 {
                     return Err(DecodeError::InvalidUuidLength(len));
                 }

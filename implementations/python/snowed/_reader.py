@@ -6,6 +6,7 @@ from __future__ import annotations
 import struct
 
 from ._types import SnowedDecodeError
+from ._varuint import read_varuint
 
 
 class SnowedReader:
@@ -63,9 +64,13 @@ class SnowedReader:
         raw = self.read_bytes(8)
         return struct.unpack("<q", raw)[0]
 
+    def read_varuint(self) -> int:
+        """Read a minimal unsigned LEB128 integer (spec §3.3)."""
+        return read_varuint(self.read_byte)
+
     def read_length_prefixed_bytes(self) -> bytes:
-        """Read an 8-byte LE length prefix followed by that many bytes."""
-        length = self.read_le64_unsigned()
+        """Read a varuint length prefix (§3.3) followed by that many bytes."""
+        length = self.read_varuint()
         return self.read_bytes(length)
 
     # ── Forward-compatibility helper ──────────────────────────────────────────

@@ -29,6 +29,7 @@ from snowed import (
     SnowedValue,
     uint64,
 )
+from snowed._varuint import encode_varuint as snowed_varuint
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -83,27 +84,27 @@ class TestWireFormat:
         assert snowed.dumps(SnowedDateTime(0.0)) == expected
 
     def test_binary_empty(self):
-        assert snowed.dumps(b"") == wire("10") + b"\x00" * 8
+        assert snowed.dumps(b"") == wire("10 00")
 
     def test_binary_payload(self):
         payload = b"\xde\xad\xbe\xef"
-        expected = wire("10") + struct.pack("<Q", 4) + payload
+        expected = wire("10 04") + payload
         assert snowed.dumps(payload) == expected
 
     def test_string_empty(self):
-        assert snowed.dumps("") == wire("11") + b"\x00" * 8
+        assert snowed.dumps("") == wire("11 00")
 
     def test_string_hello(self):
-        expected = wire("11") + struct.pack("<Q", 5) + b"hello"
+        expected = wire("11 05") + b"hello"
         assert snowed.dumps("hello") == expected
 
     def test_decimal(self):
-        expected = wire("12") + struct.pack("<Q", 4) + b"3.14"
+        expected = wire("12 04") + b"3.14"
         assert snowed.dumps(SnowedDecimal("3.14")) == expected
 
     def test_uuid(self):
         raw = bytes(range(16))
-        expected = wire("13") + struct.pack("<Q", 16) + raw
+        expected = wire("13 10") + raw
         assert snowed.dumps(SnowedUUID(raw)) == expected
 
     def test_array_empty(self):
@@ -376,7 +377,7 @@ class TestDecimal:
         expected = snowed.dumps(SnowedDecimal(canonical))
         assert snowed.dumps(SnowedDecimal(text)) == expected
         assert snowed.dumps(SnowedValue.Decimal(text)) == expected
-        assert expected[9:] == canonical.encode()
+        assert expected[2:] == canonical.encode()
 
     # ── Exact values only (§5.9) — no rounding to the context precision ──
 
@@ -389,7 +390,7 @@ class TestDecimal:
     ])
     def test_high_precision_exact(self, text):
         data = snowed.dumps(decimal.Decimal(text))
-        assert data[9:] == text.encode()
+        assert data[1:] == snowed_varuint(len(text)) + text.encode()
         result = snowed.loads(data)
         assert result == decimal.Decimal(text)
         assert format(result, "f") == text
@@ -398,18 +399,18 @@ class TestDecimal:
     def test_high_precision_trailing_zeros_stripped_exactly(self):
         text = "1234567890123456789012345678901234567890.5000"
         data = snowed.dumps(decimal.Decimal(text))
-        assert data[9:] == b"1234567890123456789012345678901234567890.5"
+        assert data[2:] == b"1234567890123456789012345678901234567890.5"
 
     def test_exponent_form_written_plain(self):
-        assert snowed.dumps(decimal.Decimal("1E+40"))[9:] == b"1" + b"0" * 40
-        assert snowed.dumps(decimal.Decimal("1.20E-5"))[9:] == b"0.000012"
+        assert snowed.dumps(decimal.Decimal("1E+40"))[2:] == b"1" + b"0" * 40
+        assert snowed.dumps(decimal.Decimal("1.20E-5"))[2:] == b"0.000012"
 
     def test_decode_high_precision_exact(self):
         # Decoding builds decimal.Decimal from the string, which is exact
         # regardless of the context precision.
         text = "1" + "0" * 40 + ".000000000000000000000000000000000000000001"
         payload = text.encode()
-        data = bytes([0x12]) + struct.pack("<Q", len(payload)) + payload
+        data = bytes([0x12]) + snowed_varuint(len(payload)) + payload
         with decimal.localcontext() as ctx:
             ctx.prec = 5
             result = snowed.loads(data)
@@ -427,10 +428,10 @@ class TestUUID:
     def test_bytes_are_rfc4122(self):
         u = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
         data = snowed.dumps(u)
-        # 0x13 + 8-byte LE length (16) + 16 UUID bytes
+        # 0x13 + varuint length 16 (the single byte 0x10) + 16 UUID bytes
         assert data[0] == 0x13
-        assert struct.unpack("<Q", data[1:9])[0] == 16
-        assert data[9:] == u.bytes  # RFC 4122 order
+        assert data[1] == 0x10
+        assert data[2:] == u.bytes  # RFC 4122 order
 
     def test_snowed_uuid_wrapper(self):
         raw = bytes(range(16))
@@ -806,7 +807,7 @@ class TestForwardCompat:
     def test_unknown_binary_subtype(self):
         # 0x14 is an unknown Binary subtype → decoded as bytes
         payload = b"hello"
-        data = wire("14") + struct.pack("<Q", len(payload)) + payload
+        data = wire("14") + snowed_varuint(len(payload)) + payload
         assert self._decode_raw(data) == payload
 
     def test_sentinel_in_value_position(self):
@@ -838,7 +839,7 @@ class TestErrors:
 
     def test_invalid_utf8_string_raises(self):
         payload = b"\xff\xfe"
-        data = wire("11") + struct.pack("<Q", len(payload)) + payload
+        data = wire("11") + snowed_varuint(len(payload)) + payload
         with pytest.raises(SnowedDecodeError):
             snowed.loads(data)
 
@@ -856,21 +857,21 @@ class TestErrors:
 
     def test_length_near_int32_max_raises(self):
         with pytest.raises(SnowedDecodeError):
-            snowed.loads(wire("10 FF FF FF 7F 00 00 00 00"))
+            snowed.loads(wire("10 FF FF FF FF 07"))
 
     @pytest.mark.parametrize(
         "payload", ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3", "NaN", " 1", "1\n", "\u0661"]
     )
     def test_invalid_decimal_raises(self, payload):
         raw = payload.encode("utf-8")
-        data = wire("12") + struct.pack("<Q", len(raw)) + raw
+        data = wire("12") + snowed_varuint(len(raw)) + raw
         with pytest.raises(SnowedDecodeError):
             snowed.loads(data)
         with pytest.raises(SnowedDecodeError):
             snowed.loads_value(data)
 
     def test_non_canonical_decimal_accepted(self):
-        data = wire("12") + struct.pack("<Q", 4) + b"1.50"
+        data = wire("12 04") + b"1.50"
         assert snowed.loads(data) == decimal.Decimal("1.50")
 
     def test_scalars_at_max_depth_ok(self):

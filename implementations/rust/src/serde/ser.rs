@@ -167,8 +167,10 @@ impl Serializer {
 
     fn push_le64(&mut self, v: u64) { self.out.extend_from_slice(&v.to_le_bytes()); }
 
+    /// Writes a Binary-family payload: its length as a `varuint` (§3.3),
+    /// then the bytes.
     fn write_binary_payload(&mut self, bytes: &[u8]) {
-        self.push_le64(bytes.len() as u64);
+        crate::varuint::write(bytes.len() as u64, &mut self.out);
         self.out.extend_from_slice(bytes);
     }
 
@@ -317,11 +319,10 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         match name {
             UUID_TOKEN => {
                 let buf = serialize_to_buf(value)?;
-                // Expected: 0x10 <8-byte-LE-len=16> <16 bytes>
-                if buf.len() == 25 && buf[0] == 0x10 {
+                // Expected: 0x10 <varuint len = 16, the byte 0x10> <16 bytes>
+                if buf.len() == 18 && buf[0] == 0x10 && buf[1] == 0x10 {
                     self.push(0x13);
-                    self.push_le64(16);
-                    self.out.extend_from_slice(&buf[9..]);
+                    self.write_binary_payload(&buf[2..]);
                     return Ok(());
                 }
                 Err(SerError("UUID_TOKEN: inner value must serialize as 16-byte &[u8]".to_string()))
@@ -338,9 +339,13 @@ impl<'a> ser::Serializer for &'a mut Serializer {
             }
             DECIMAL_TOKEN => {
                 let buf = serialize_to_buf(value)?;
-                // Expected: 0x11 <8-byte-len> <utf8>
-                if buf.len() >= 9 && buf[0] == 0x11 {
-                    let text = core::str::from_utf8(&buf[9..])
+                // Expected: 0x11 <varuint len> <utf8>
+                let payload = match buf.split_first() {
+                    Some((0x11, rest)) => crate::varuint::read(rest).ok().map(|(_, used)| &rest[used..]),
+                    _ => None,
+                };
+                if let Some(payload) = payload {
+                    let text = core::str::from_utf8(payload)
                         .map_err(|_| SerError("DECIMAL_TOKEN: text is not valid UTF-8".to_string()))?;
                     // Only finite decimals in plain notation (§5.9).
                     let canonical = canonical_decimal(text)

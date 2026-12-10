@@ -302,7 +302,7 @@ fn wire_float64_314() {
 fn wire_binary_deadbeef() {
     assert_bytes(
         &SnowedValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-        "10 04 00 00 00 00 00 00 00 DE AD BE EF",
+        "10 04 DE AD BE EF",
     );
 }
 
@@ -310,7 +310,7 @@ fn wire_binary_deadbeef() {
 fn wire_string_hello() {
     assert_bytes(
         &SnowedValue::String("hello".to_string()),
-        "11 05 00 00 00 00 00 00 00 68 65 6C 6C 6F",
+        "11 05 68 65 6C 6C 6F",
     );
 }
 
@@ -326,7 +326,7 @@ fn wire_uuid() {
     ];
     assert_bytes(
         &SnowedValue::Uuid(bytes),
-        "13 10 00 00 00 00 00 00 00 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
+        "13 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
     );
 }
 
@@ -390,7 +390,7 @@ fn forward_compat_unknown_binary_subtype_0x14() {
     // 0x14 → Binary family → decode as Binary
     let payload = b"test";
     let mut bytes = vec![0x14u8];
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    bytes.push(payload.len() as u8); // varuint: one byte below 128
     bytes.extend_from_slice(payload);
     assert_eq!(decode(&bytes).unwrap(), SnowedValue::Binary(payload.to_vec()));
 }
@@ -440,7 +440,7 @@ fn error_unexpected_sentinel_as_root() {
 fn error_invalid_utf8_string() {
     let mut bytes = vec![0x11u8];
     let payload = [0xFF, 0xFE]; // invalid UTF-8
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    bytes.push(payload.len() as u8); // varuint: one byte below 128
     bytes.extend_from_slice(&payload);
     assert_eq!(decode(&bytes), Err(DecodeError::InvalidUtf8));
 }
@@ -448,8 +448,7 @@ fn error_invalid_utf8_string() {
 #[test]
 fn error_uuid_wrong_length() {
     let mut bytes = vec![0x13u8];
-    let len: u64 = 15;
-    bytes.extend_from_slice(&len.to_le_bytes());
+    bytes.push(15); // varuint length
     bytes.extend_from_slice(&[0u8; 15]);
     assert_eq!(decode(&bytes), Err(DecodeError::InvalidUuidLength(15)));
 }
@@ -466,7 +465,7 @@ fn error_invalid_decimal_string() {
     // 0x12 payload with invalid UTF-8
     let mut bytes = vec![0x12u8];
     let payload = [0xFF, 0xFE];
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    bytes.push(payload.len() as u8); // varuint: one byte below 128
     bytes.extend_from_slice(&payload);
     assert_eq!(decode(&bytes), Err(DecodeError::InvalidDecimalString));
 }
@@ -475,7 +474,7 @@ fn error_invalid_decimal_string() {
 fn error_decimal_not_plain_notation() {
     for payload in ["abc", "1e5", "", "-", "1.", ".5", "+1", "12abc", "1.2.3", " 1", "\u{0661}"] {
         let mut bytes = vec![0x12u8];
-        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.push(payload.len() as u8); // varuint: one byte below 128
         bytes.extend_from_slice(payload.as_bytes());
         assert_eq!(decode(&bytes), Err(DecodeError::InvalidDecimalString), "payload {payload:?}");
     }
@@ -484,23 +483,128 @@ fn error_decimal_not_plain_notation() {
 #[test]
 fn decimal_non_canonical_accepted() {
     let mut bytes = vec![0x12u8];
-    bytes.extend_from_slice(&4u64.to_le_bytes());
+    bytes.push(4); // varuint length
     bytes.extend_from_slice(b"1.50");
     assert_eq!(decode(&bytes), Ok(SnowedValue::Decimal("1.50".to_string())));
 }
 
 #[test]
 fn error_length_near_int32_max() {
-    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00];
+    // varuint 0x7FFFFFFF, far more than the input holds.
+    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0xFF, 0x07];
     assert_eq!(decode(&bytes), Err(DecodeError::UnexpectedEof));
+}
+
+/// Writes `v` as a minimal varuint (§3.3).
+fn varuint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return out;
+        }
+        out.push(b | 0x80);
+    }
 }
 
 #[test]
 fn error_length_near_usize_max() {
     // `pos + count` would overflow here.
     let mut bytes = vec![0x10u8];
-    bytes.extend_from_slice(&(usize::MAX as u64 - 3).to_le_bytes());
+    bytes.extend_from_slice(&varuint(usize::MAX as u64 - 3));
     assert!(decode(&bytes).is_err());
+}
+
+#[test]
+fn error_length_u64_max() {
+    let mut bytes = vec![0x10u8];
+    bytes.extend_from_slice(&varuint(u64::MAX));
+    assert!(matches!(decode(&bytes), Err(DecodeError::UnexpectedEof | DecodeError::LengthOverflow)));
+}
+
+// ── varuint lengths (§3.3) ───────────────────────────────────────────────────
+
+#[test]
+fn binary_length_boundaries() {
+    for (len, prefix) in [
+        (0usize, vec![0x00u8]),
+        (127, vec![0x7F]),
+        (128, vec![0x80, 0x01]),
+        (200, vec![0xC8, 0x01]),
+        (16_383, vec![0xFF, 0x7F]),
+        (16_384, vec![0x80, 0x80, 0x01]),
+    ] {
+        let value = SnowedValue::Binary(vec![0xAB; len]);
+        let bytes = encode(&value).unwrap();
+        assert_eq!(bytes[0], 0x10);
+        assert_eq!(&bytes[1..1 + prefix.len()], prefix.as_slice(), "len {len}");
+        assert_eq!(bytes.len(), 1 + prefix.len() + len);
+        assert_eq!(decode(&bytes).unwrap(), value);
+    }
+}
+
+#[test]
+fn string_length_is_varuint() {
+    assert_eq!(
+        encode(&SnowedValue::String("hello".into())).unwrap(),
+        [0x11, 0x05, b'h', b'e', b'l', b'l', b'o']
+    );
+}
+
+#[test]
+fn uuid_length_is_single_byte() {
+    let bytes = encode(&SnowedValue::Uuid([7; 16])).unwrap();
+    assert_eq!(bytes.len(), 18);
+    assert_eq!(&bytes[..2], &[0x13, 0x10]);
+}
+
+#[test]
+fn error_non_minimal_length() {
+    // 5 as `85 00`, 0 as `80 00`, for every Binary-family type.
+    for ty in [0x10u8, 0x11, 0x12, 0x14] {
+        let mut bytes = vec![ty, 0x85, 0x00];
+        bytes.extend_from_slice(b"12345");
+        assert_eq!(decode(&bytes), Err(DecodeError::NonMinimalVarUint), "type {ty:#04x}");
+        assert_eq!(decode(&[ty, 0x80, 0x00]), Err(DecodeError::NonMinimalVarUint), "type {ty:#04x}");
+    }
+}
+
+#[test]
+fn error_non_minimal_uuid_length() {
+    let mut bytes = vec![0x13u8, 0x90, 0x00];
+    bytes.extend_from_slice(&[0u8; 16]);
+    assert_eq!(decode(&bytes), Err(DecodeError::NonMinimalVarUint));
+}
+
+#[test]
+fn error_uuid_length_17() {
+    let mut bytes = vec![0x13u8, 0x11];
+    bytes.extend_from_slice(&[0u8; 17]);
+    assert_eq!(decode(&bytes), Err(DecodeError::InvalidUuidLength(17)));
+}
+
+#[test]
+fn error_varuint_overflow() {
+    // 10th byte above 0x01.
+    let mut bytes = vec![0x10u8];
+    bytes.extend_from_slice(&[0xFF; 9]);
+    bytes.push(0x02);
+    assert_eq!(decode(&bytes), Err(DecodeError::VarUintOverflow));
+    // 11 bytes.
+    let mut bytes = vec![0x10u8];
+    bytes.extend_from_slice(&[0x80; 10]);
+    bytes.push(0x01);
+    assert_eq!(decode(&bytes), Err(DecodeError::VarUintOverflow));
+}
+
+#[test]
+fn error_varuint_truncated() {
+    assert_eq!(decode(&[0x10]), Err(DecodeError::UnexpectedEof));
+    assert_eq!(decode(&[0x10, 0x80]), Err(DecodeError::UnexpectedEof));
+    assert_eq!(decode(&[0x11, 0xFF, 0xFF]), Err(DecodeError::UnexpectedEof));
+    assert_eq!(decode(&[0x13, 0x90]), Err(DecodeError::UnexpectedEof));
 }
 
 fn nested_arrays(depth: usize, inner: &[u8]) -> Vec<u8> {
@@ -859,8 +963,8 @@ fn kvarray_spec_example_wire() {
     ]);
     assert_bytes(
         &v,
-        "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 6F 6E 65 00 \
-         80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 00 00 00 00 00 00 00 74 77 6F 00 FF",
+        "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00 \
+         80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 FF",
     );
     assert_eq!(round_trip(&v), v);
 }
@@ -948,8 +1052,8 @@ fn kvarray_duplicate_keys_rejected_on_decode() {
     let dup = kvarray(&[pair(&INT1, &INT1), pair(&INT1, &INT2)]);
     assert_eq!(decode(&dup), Err(DecodeError::DuplicateMapKey));
     // Decimal keys compare by canonical string: "1.50" == "1.5".
-    let d1 = hex("12 04 00 00 00 00 00 00 00 31 2E 35 30");
-    let d2 = hex("12 03 00 00 00 00 00 00 00 31 2E 35");
+    let d1 = hex("12 04 31 2E 35 30");
+    let d2 = hex("12 03 31 2E 35");
     assert_eq!(decode(&kvarray(&[pair(&d1, &INT1), pair(&d2, &INT2)])), Err(DecodeError::DuplicateMapKey));
     // Object keys with the same entries written in a different order are equal.
     let o1 = hex("80 01 61 04 01 00 00 00 00 00 00 00 01 62 04 02 00 00 00 00 00 00 00 00");
