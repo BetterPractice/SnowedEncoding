@@ -27,12 +27,37 @@ internal sealed class SnowedReader
         _depth   = 0;
     }
 
+    /// <summary>
+    /// The revision named by the root's Document Header (§7.3), or <c>null</c> if the document had
+    /// none. Set by <see cref="ReadRoot"/>.
+    /// </summary>
+    internal ulong? HeaderRevision { get; private set; }
+
+    /// <summary>
+    /// Reads an optional Document Header (§7.3), then the root value, and requires that no bytes
+    /// follow it (§7).
+    /// </summary>
     internal SnowedValue ReadRoot()
     {
+        HeaderRevision = ReadHeader(_data, ref _pos);
         SnowedValue value = ReadValue();
         if (_pos != _data.Length)
             throw Corrupted($"Unexpected trailing bytes after the root value ({_data.Length - _pos} remaining)");
         return value;
+    }
+
+    /// <summary>
+    /// Reads a Document Header at <paramref name="pos"/> if there is one: 0xFE then a minimal
+    /// varuint revision (§7.3). Any revision value is accepted; it never changes how the document
+    /// is parsed.
+    /// </summary>
+    /// <returns>The revision, or <c>null</c> (with <paramref name="pos"/> unchanged) if there is no header.</returns>
+    /// <exception cref="SnowedException">The revision is not a well-formed minimal varuint (§3.3).</exception>
+    internal static ulong? ReadHeader(ReadOnlySpan<byte> data, ref int pos)
+    {
+        if (pos >= data.Length || data[pos] != TypeBytes.DocumentHeader) return null;
+        pos++;
+        return VarUInt.Read(data, ref pos);
     }
 
     // ── Core parser ───────────────────────────────────────────────────────
@@ -131,8 +156,11 @@ internal sealed class SnowedReader
         {
             byte next = ReadByte();
             if (next == 0xFF) break;                                    // Sentinel
-            if (next < 0x80)
+            if (TypeBytes.Classify(next) != TypeBytes.Kind.Object)
+            {
+                RejectInvalidValueByte(next);                           // reserved or header
                 throw Corrupted($"Key-Value Array element must be a pair Object, found type byte 0x{next:X2} (§5.11.1)");
+            }
             var (key, value) = ReadPair();
             if (!seen.Add(key))
                 throw Corrupted($"Duplicate Key-Value Array key {Describe(key)} (§5.11.1)");
@@ -182,44 +210,83 @@ internal sealed class SnowedReader
         return $"{v.GetType().Name} {(text.Length <= 40 ? text : text[..40] + "…")}";
     }
 
-    // Dispatch on an already-consumed type byte.
+    // Dispatch on an already-consumed type byte. See TypeBytes for the classification (§4.3–§4.5).
     private SnowedValue ReadValueWithTypeByte(byte typeByte)
     {
-        if (typeByte <= 0x01) return SnowedNull.Instance;
-        if (typeByte == 0x02) return SnowedValue.Create(false);
-        if (typeByte == 0x03) return SnowedValue.Create(true);
-
-        if (typeByte <= 0x07)
+        switch (TypeBytes.Classify(typeByte))
         {
-            ulong raw = ReadLE64();
-            return typeByte == 0x05 ? SnowedValue.Create(raw) : SnowedValue.Create((long)raw);
-        }
+            case TypeBytes.Kind.Null:
+                if (typeByte == 0x02) return SnowedValue.Create(false);
+                if (typeByte == 0x03) return SnowedValue.Create(true);
+                return SnowedNull.Instance;
 
-        if (typeByte <= 0x0F)
-        {
-            double f = BitConverter.UInt64BitsToDouble(ReadLE64());
-            if (typeByte == 0x09) return SnowedValue.Create(DateTimeOffset.UnixEpoch.AddMilliseconds(f));
-            return SnowedValue.Create(f);
-        }
-
-        if (typeByte <= 0x3F)
-        {
-            ulong len = VarUInt.Read(_data, ref _pos);           // varuint length (§3.3)
-            if (len > int.MaxValue) throw Corrupted($"Binary length {len} exceeds platform maximum");
-            byte[] payload = ReadBytes((int)len);
-            return typeByte switch
+            case TypeBytes.Kind.Int64:
             {
-                0x11 => ParseString(payload),
-                0x12 => ParseDecimal(payload),
-                0x13 => SnowedUuid.FromRfc4122Bytes(payload),
-                _    => SnowedValue.Create(payload),
-            };
-        }
+                ulong raw = ReadLE64();
+                return typeByte == 0x05 ? SnowedValue.Create(raw) : SnowedValue.Create((long)raw);
+            }
 
-        if (typeByte == 0xFF) throw Corrupted("Unexpected Sentinel (0xFF) in value position");
-        if (typeByte == 0x41) return ReadKeyValueArray();
-        if (typeByte <= 0x7F) return ReadArray();                       // Array (incl. unknown subtypes)
-        return ReadObject();
+            case TypeBytes.Kind.Float64:
+            {
+                double f = BitConverter.UInt64BitsToDouble(ReadLE64());
+                if (typeByte == 0x09) return SnowedValue.Create(DateTimeOffset.UnixEpoch.AddMilliseconds(f));
+                return SnowedValue.Create(f);
+            }
+
+            case TypeBytes.Kind.FixedBinary:                            // legacy form (§5.7.1)
+                return ReadBinaryPayload(TypeBytes.Subtype(typeByte), ReadLE64());
+
+            case TypeBytes.Kind.VarBinary:                              // §5.7
+                return ReadBinaryPayload(TypeBytes.Subtype(typeByte), VarUInt.Read(_data, ref _pos));
+
+            case TypeBytes.Kind.Array:
+                return typeByte == 0x41 ? ReadKeyValueArray() : ReadArray();  // incl. unknown subtypes
+
+            case TypeBytes.Kind.Object:
+                return ReadObject();
+
+            case TypeBytes.Kind.Sentinel:
+                throw Corrupted("Unexpected Sentinel (0xFF) in value position");
+
+            default:
+                RejectInvalidValueByte(typeByte);
+                throw Corrupted($"Invalid type byte 0x{typeByte:X2}");  // unreachable
+        }
+    }
+
+    /// <summary>
+    /// The payload of a Binary-family value. Both forms (0x10–0x3F and 0x90–0xAF) end up here, so
+    /// they decode identically (§5.7.1).
+    /// </summary>
+    /// <param name="subtype">The type byte's offset in its family: 0 Binary, 1 String, 2 Decimal, 3 UUID.</param>
+    /// <param name="length">The payload length read from the fixed or varuint length field.</param>
+    private SnowedValue ReadBinaryPayload(int subtype, ulong length)
+    {
+        if (length > (ulong)(_data.Length - _pos))
+            throw Corrupted($"Unexpected end of Snowed data (Binary length {length}, {_data.Length - _pos} bytes remaining)");
+        byte[] payload = ReadBytes((int)length);
+        return subtype switch
+        {
+            TypeBytes.StringSubtype  => ParseString(payload),
+            TypeBytes.DecimalSubtype => ParseDecimal(payload),
+            TypeBytes.UuidSubtype    => SnowedUuid.FromRfc4122Bytes(payload),
+            _                        => SnowedValue.Create(payload),  // Binary and unknown subtypes (0x94 is set aside for Vector, 0.5)
+        };
+    }
+
+    /// <summary>
+    /// Throws for a byte that is never a value: reserved (0xB0–0xFD) or the Document Header outside
+    /// the root (0xFE). These never round down (§4.5).
+    /// </summary>
+    private static void RejectInvalidValueByte(byte typeByte)
+    {
+        switch (TypeBytes.Classify(typeByte))
+        {
+            case TypeBytes.Kind.DocumentHeader:
+                throw Corrupted("Document Header (0xFE) is only allowed once, before the root value (§7.3)");
+            case TypeBytes.Kind.Reserved:
+                throw Corrupted($"Reserved type byte 0x{typeByte:X2} (§4.5)");
+        }
     }
 
     // ── Primitives ────────────────────────────────────────────────────────

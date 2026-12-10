@@ -6,8 +6,12 @@ use alloc::{
 
 /// A type-erased value in the Snowed binary format.
 ///
-/// Covers every type defined in the Snowed spec v0.4.0-draft. Unknown type
-/// bytes are decoded to the nearest base type as required by §4.4.
+/// Covers every type defined in the Snowed spec v0.4.0-draft except the
+/// Vector (0x94, planned for 0.5), which decodes as [`SnowedValue::Binary`] for now.
+/// Unknown type bytes are decoded to the nearest base type as required by
+/// §4.4. The Binary-family variants are the same value whichever form
+/// (fixed-length 0x10–0x13 or `varuint` 0x90–0x93) they were read from;
+/// the encoding target decides which form is written.
 ///
 /// ## Decimal storage
 ///
@@ -45,13 +49,15 @@ pub enum SnowedValue {
     Float64(f64),
     /// Milliseconds since Unix epoch UTC, stored as f64 (0x09)
     DateTime(f64),
-    /// Raw binary payload (0x10)
+    /// Raw binary payload (0x90; fixed-length form 0x10)
     Binary(Vec<u8>),
-    /// UTF-8 string (0x11)
+    /// UTF-8 string (0x91; fixed-length form 0x11)
     String(String),
-    /// Arbitrary-precision decimal, stored as a canonical string (0x12)
+    /// Arbitrary-precision decimal, stored as a canonical string (0x92;
+    /// fixed-length form 0x12)
     Decimal(String),
-    /// UUID — exactly 16 bytes in RFC 4122 byte order (0x13)
+    /// UUID — exactly 16 bytes in RFC 4122 byte order (0x93; fixed-length
+    /// form 0x13)
     Uuid([u8; 16]),
     /// Ordered sequence of values (0x40)
     Array(Vec<SnowedValue>),

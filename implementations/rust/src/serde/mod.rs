@@ -16,5 +16,5 @@ pub const DECIMAL_TOKEN: &str = "$snowed::decimal";
 mod ser;
 mod de;
 
-pub use ser::{to_bytes, Serializer, SerError};
+pub use ser::{to_bytes, to_bytes_with_options, Serializer, SerError};
 pub use de::{from_bytes, Deserializer, DeError};

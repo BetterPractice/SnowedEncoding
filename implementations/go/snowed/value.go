@@ -59,6 +59,9 @@ type KeyValuePair struct {
 // ValueType identifies which Snowed type a Value holds.
 type ValueType uint8
 
+// The values are the type bytes written for target 0.4. A value decodes to
+// the same ValueType from either Binary-family form: TypeString from 0x91
+// or 0x11, and so on (§5.7.1).
 const (
 	TypeNull     ValueType = 0x00
 	TypeBool     ValueType = 0x02 // 0x02 false / 0x03 true — we use 0x02 as the canonical kind
@@ -66,10 +69,10 @@ const (
 	TypeUInt64   ValueType = 0x05
 	TypeFloat64  ValueType = 0x08
 	TypeDateTime ValueType = 0x09
-	TypeBinary   ValueType = 0x10
-	TypeString   ValueType = 0x11
-	TypeDecimal  ValueType = 0x12
-	TypeUUID     ValueType = 0x13
+	TypeBinary   ValueType = 0x90
+	TypeString   ValueType = 0x91
+	TypeDecimal  ValueType = 0x92
+	TypeUUID     ValueType = 0x93
 	TypeArray    ValueType = 0x40
 	// TypeKeyValueArray is a map whose keys are values (§5.11.1).
 	TypeKeyValueArray ValueType = 0x41

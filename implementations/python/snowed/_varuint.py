@@ -1,9 +1,11 @@
 """
 Unsigned LEB128 ("varuint") length fields, spec §3.3.
 
-Binary-family values (Binary, String, Decimal, UUID and unknown 0x14–0x3F)
-prefix their payload with a varuint byte length: 7 bits per byte, least
+The varuint Binary family (0x90–0xAF: Binary, String, Decimal, UUID and
+unknown subtypes) prefixes its payload with a varuint byte length, and the
+Document Header (0xFE) carries its revision as one. 7 bits per byte, least
 significant group first, high bit (0x80) set on every byte but the last.
+The legacy 0x10–0x3F family uses a fixed 8-byte length instead (§5.7.1).
 """
 from __future__ import annotations
 

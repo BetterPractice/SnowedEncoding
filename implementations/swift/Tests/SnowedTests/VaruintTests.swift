@@ -2,7 +2,7 @@ import Testing
 import Foundation
 @testable import Snowed
 
-/// Spec §3.3: Binary-family lengths are minimal unsigned LEB128.
+/// Spec §3.3: varuint Binary-family (0x90–0xAF) lengths are minimal unsigned LEB128.
 @Suite("Varuint")
 struct VaruintTests {
 
@@ -70,22 +70,27 @@ struct VaruintTests {
 
     @Test func stringLengthCrossesOneByte() throws {
         let s = String(repeating: "x", count: 200)
-        let bytes = [UInt8](try SnowedEncoder().encode(SnowedValue.string(s)))
-        #expect(Array(bytes.prefix(3)) == [0x11, 0xC8, 0x01])
+        let encoder = SnowedEncoder()
+        encoder.suppressDocumentHeader = true
+        let bytes = [UInt8](try encoder.encode(SnowedValue.string(s)))
+        #expect(Array(bytes.prefix(3)) == [0x91, 0xC8, 0x01])
         #expect(bytes.count == 3 + 200)
         #expect(try SnowedDecoder().decode(from: Data(bytes)) == .string(s))
     }
 
     @Test(arguments: [
-        [0x10, 0x80, 0x00],                         // non-minimal length 0
-        [0x11, 0x85, 0x00, 0x68, 0x65, 0x6C, 0x6C, 0x6F],
-        [0x13, 0x90, 0x00] + [UInt8](repeating: 0, count: 16),  // padded UUID length
-        [0x13, 0x0F] + [UInt8](repeating: 0, count: 15),        // UUID length ≠ 16
-        [0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02],  // overflow
-        [0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],  // 2^64-1 > Int.max
-        [0x10, 0x80],                               // truncated length
-        [0x14, 0x80],                               // unknown Binary subtype, truncated length
-        [0x10, 0x05, 0x01, 0x02],                   // length past end of input
+        [0x90, 0x80, 0x00],                         // non-minimal length 0
+        [0x91, 0x85, 0x00, 0x68, 0x65, 0x6C, 0x6C, 0x6F],
+        [0x93, 0x90, 0x00] + [UInt8](repeating: 0, count: 16),  // padded UUID length
+        [0x93, 0x0F] + [UInt8](repeating: 0, count: 15),        // UUID length ≠ 16
+        [0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02],  // overflow
+        [0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],  // 2^64-1 > Int.max
+        [0x90, 0x80],                               // truncated length
+        [0x95, 0x80],                               // unknown Binary subtype, truncated length
+        [0x90, 0x05, 0x01, 0x02],                   // length past end of input
+        [0xFE, 0x80, 0x00, 0x00],                   // header revision 0, padded
+        [0xFE, 0x80],                               // header revision truncated
+        [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02, 0x00],  // revision overflows
     ] as [[UInt8]])
     func decoderRejects(_ bytes: [UInt8]) {
         #expect(throws: DecodingError.self) { try SnowedDecoder().decode(from: Data(bytes)) }

@@ -5,7 +5,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
-/** Minimal unsigned LEB128 lengths (spec §3.3). */
+/** Minimal unsigned LEB128 lengths of the 0x90 Binary family (spec §3.3). */
 class VaruintTest {
     private fun bytes(vararg b: Int) = ByteArray(b.size) { b[it].toByte() }
 
@@ -85,9 +85,11 @@ class VaruintTest {
 
     @Test fun badLengthsAreDecodeErrors() {
         fun decode(vararg b: Int) = SnowedReader(bytes(*b)).readRoot()
-        assertFailsWith<SnowedDecodeException> { decode(0x11, 0x85, 0x00, 0x68, 0x65, 0x6C, 0x6C, 0x6F) }
-        assertFailsWith<SnowedDecodeException> { decode(0x10, 0x80) }
-        assertFailsWith<SnowedDecodeException> { decode(0x14, 0x80, 0x00) }
-        assertFailsWith<SnowedDecodeException> { decode(0x12, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02) }
+        assertFailsWith<SnowedDecodeException> { decode(0x91, 0x85, 0x00, 0x68, 0x65, 0x6C, 0x6C, 0x6F) }
+        assertFailsWith<SnowedDecodeException> { decode(0x90, 0x80) }
+        assertFailsWith<SnowedDecodeException> { decode(0x95, 0x80, 0x00) }
+        assertFailsWith<SnowedDecodeException> { decode(0x92, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02) }
+        // The varuint rules don't apply to the fixed-length form: 0x85 0x00 … is a length of 133.
+        assertFailsWith<SnowedDecodeException> { decode(0x11, 0x85, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) }
     }
 }

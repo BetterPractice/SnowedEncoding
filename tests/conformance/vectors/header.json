@@ -1,0 +1,144 @@
+{
+  "suite": "Document Header",
+  "cases": [
+    {
+      "name": "rev1_int64",
+      "description": "Header (revision 1) before an Int64",
+      "hex": "FE 01 04 2A 00 00 00 00 00 00 00",
+      "decoded": {
+        "type": "int64",
+        "value": 42
+      },
+      "header": true
+    },
+    {
+      "name": "rev1_null",
+      "description": "Header before Null: the smallest document with a header",
+      "hex": "FE 01 00",
+      "decoded": {
+        "type": "null",
+        "value": null
+      },
+      "header": true
+    },
+    {
+      "name": "rev1_string",
+      "description": "Header before a String",
+      "hex": "FE 01 91 05 68 65 6C 6C 6F",
+      "decoded": {
+        "type": "string",
+        "value": "hello"
+      },
+      "header": true
+    },
+    {
+      "name": "rev1_object",
+      "description": "Header before an Object",
+      "hex": "FE 01 80 01 78 04 01 00 00 00 00 00 00 00 00",
+      "decoded": {
+        "type": "object",
+        "value": {
+          "x": {
+            "type": "int64",
+            "value": 1
+          }
+        }
+      },
+      "header": true
+    },
+    {
+      "name": "rev1_legacy_value",
+      "description": "Header before a fixed-length String: decoders accept any mix",
+      "hex": "FE 01 11 02 00 00 00 00 00 00 00 68 69",
+      "decoded": {
+        "type": "string",
+        "value": "hi"
+      },
+      "canonical": false
+    },
+    {
+      "name": "rev0_accepted",
+      "description": "Revision 0 is not an error: decoding is best effort",
+      "hex": "FE 00 04 01 00 00 00 00 00 00 00",
+      "decoded": {
+        "type": "int64",
+        "value": 1
+      },
+      "canonical": false
+    },
+    {
+      "name": "rev2_accepted",
+      "description": "Unknown revision 2 is not an error",
+      "hex": "FE 02 04 01 00 00 00 00 00 00 00",
+      "decoded": {
+        "type": "int64",
+        "value": 1
+      },
+      "canonical": false
+    },
+    {
+      "name": "rev128_accepted",
+      "description": "Revision 128 (2-byte varuint 80 01) is not an error",
+      "hex": "FE 80 01 04 01 00 00 00 00 00 00 00",
+      "decoded": {
+        "type": "int64",
+        "value": 1
+      },
+      "canonical": false
+    },
+    {
+      "name": "rev_non_minimal",
+      "description": "Revision 1 padded to 2 bytes (81 00)",
+      "hex": "FE 81 00 00",
+      "error": true
+    },
+    {
+      "name": "rev_truncated",
+      "description": "Header whose varuint ends with the continuation bit set",
+      "hex": "FE 80",
+      "error": true
+    },
+    {
+      "name": "marker_only",
+      "description": "0xFE with nothing after it",
+      "hex": "FE",
+      "error": true
+    },
+    {
+      "name": "no_root_value",
+      "description": "Header with no root value after it",
+      "hex": "FE 01",
+      "error": true
+    },
+    {
+      "name": "header_twice",
+      "description": "Two headers in a row: 0xFE is only valid once, before the root value",
+      "hex": "FE 01 FE 01 00",
+      "error": true
+    },
+    {
+      "name": "in_array",
+      "description": "0xFE as an Array element",
+      "hex": "40 FE 01 00 FF",
+      "error": true
+    },
+    {
+      "name": "as_object_value",
+      "description": "0xFE as an Object value",
+      "hex": "80 01 78 FE 01 00 00",
+      "error": true
+    },
+    {
+      "name": "as_kvarray_value",
+      "description": "0xFE as a Key-Value Array value",
+      "hex": "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 FE 01 00 00 FF",
+      "error": true
+    },
+    {
+      "name": "after_root",
+      "description": "Header after the root value",
+      "hex": "00 FE 01",
+      "error": true
+    }
+  ]
+}

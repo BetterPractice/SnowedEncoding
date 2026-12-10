@@ -8,6 +8,8 @@ namespace Snowed.Tests;
 /// <summary>Decimal finiteness, canonical text and exact conversion (spec §5.9).</summary>
 public class DecimalPrecisionTests
 {
+    private static readonly SnowedSerializerOptions NoHeader = new() { SuppressDocumentHeader = true };
+
     public static TheoryData<string> BeyondSystemDecimal => new()
     {
         "123456789012345678901234567890",                         // 30 digits
@@ -50,7 +52,7 @@ public class DecimalPrecisionTests
         Assert.Equal(text, holder.Amount!.Value);
 
         // and it re-encodes byte-for-byte
-        Assert.Equal(bytes, SnowedSerializer.Serialize(holder));
+        Assert.Equal(bytes, SnowedSerializer.Serialize(holder, NoHeader));
     }
 
     [Theory]
@@ -63,7 +65,7 @@ public class DecimalPrecisionTests
     {
         decimal d = SnowedSerializer.Deserialize<decimal>(DecimalBytes(text));
         Assert.Equal(text, d.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        Assert.Equal(DecimalBytes(text), SnowedSerializer.Serialize(d));
+        Assert.Equal(DecimalBytes(text), SnowedSerializer.Serialize(d, NoHeader));
     }
 
     [Fact]
@@ -110,7 +112,7 @@ public class DecimalPrecisionTests
     {
         var d = SnowedDecimal.Parse(text);
         Assert.Equal(canonical, d.Value);
-        Assert.Equal(DecimalBytes(canonical), SnowedSerializer.Encode(d));
+        Assert.Equal(DecimalBytes(canonical), SnowedSerializer.Encode(d, NoHeader));
     }
 
     [Fact]
@@ -128,7 +130,7 @@ public class DecimalPrecisionTests
     {
         byte[] utf8 = Encoding.UTF8.GetBytes(payload);
         Span<byte> len = stackalloc byte[VarUInt.MaxLength];
-        return [0x12, .. len[..VarUInt.Encode((ulong)utf8.Length, len)], .. utf8];
+        return [0x92, .. len[..VarUInt.Encode((ulong)utf8.Length, len)], .. utf8];
     }
 
     private static byte[] ObjectWithDecimal(string key, string payload)

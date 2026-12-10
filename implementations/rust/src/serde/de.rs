@@ -5,6 +5,7 @@ use serde::de::{self, DeserializeOwned, IntoDeserializer, Visitor};
 
 use crate::keys::{normalize_key, NormalizeError};
 use crate::serde::{DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
+use crate::types::{layout, Layout, DECIMAL, HEADER, STRING, UUID};
 
 // ── Error ─────────────────────────────────────────────────────────────────────
 
@@ -47,6 +48,12 @@ impl de::Error for DeError {
 /// differ on the wire but are equal to the target type (for example Int64
 /// `1` and UInt64 `1` into a `BTreeMap<u64, _>`) aren't detected: the later
 /// value replaces the earlier one.
+///
+/// The value may be preceded by a Document Header (§7.3), whatever revision
+/// it names. Strings, bytes, decimals and UUIDs are read in either
+/// Binary-family form, fixed-length (0x10–0x13) or `varuint` (0x90–0x93).
+/// Reserved type bytes are an error wherever a value is
+/// expected, including in an unknown field being skipped (§4.5).
 pub fn from_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, DeError> {
     let mut de = Deserializer::new(input);
     let v = T::deserialize(&mut de)?;
@@ -59,10 +66,35 @@ pub fn from_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, DeError> {
 // ── Cursor ────────────────────────────────────────────────────────────────────
 
 /// A serde `Deserializer` that reads Snowed binary data.
+///
+/// A `Deserializer` reads one root value, with the Document Header before it,
+/// if any (§7.3). To read a buffer that holds several values (§7.1), make a
+/// new `Deserializer` from [`remaining`](Self::remaining) after each one:
+///
+/// ```
+/// use serde::Deserialize;
+/// use snowed::serde::{to_bytes, Deserializer};
+///
+/// let mut stream = to_bytes(&1u8).unwrap();
+/// stream.extend(to_bytes("two").unwrap());
+///
+/// let mut de = Deserializer::new(&stream);
+/// let one = u8::deserialize(&mut de).unwrap();
+/// assert_eq!(de.header_revision(), Some(1));
+/// let mut de = Deserializer::new(de.remaining());
+/// let two = String::deserialize(&mut de).unwrap();
+/// assert_eq!((one, two.as_str()), (1, "two"));
+/// assert!(de.remaining().is_empty());
+/// ```
 pub struct Deserializer<'de> {
     pub(crate) buf: &'de [u8],
     depth: usize,
     max_depth: usize,
+    /// Whether the root value hasn't been started yet, so a Document
+    /// Header may still come.
+    at_root: bool,
+    /// The revision of the root's Document Header, once read.
+    revision: Option<u64>,
 }
 
 impl<'de> Deserializer<'de> {
@@ -73,7 +105,38 @@ impl<'de> Deserializer<'de> {
     /// Creates a deserializer that rejects Arrays and Objects nested deeper
     /// than `max_depth` (the root container is depth 1; §7.2).
     pub fn with_max_depth(buf: &'de [u8], max_depth: usize) -> Self {
-        Self { buf, depth: 0, max_depth }
+        Self { buf, depth: 0, max_depth, at_root: true, revision: None }
+    }
+
+    /// The input not yet read. After a value is deserialized, this is
+    /// everything after its root value.
+    pub fn remaining(&self) -> &'de [u8] {
+        self.buf
+    }
+
+    /// The revision named by the Document Header before the root value, or
+    /// `None` if there was no header (or no value has been read yet). Any
+    /// revision is accepted; it never changes how the value is parsed.
+    pub fn header_revision(&self) -> Option<u64> {
+        self.revision
+    }
+
+    /// Reads the Document Header, if one starts the input, before the root
+    /// value is read. Called at the start of every `deserialize_*` method;
+    /// it does something only the first time.
+    fn root(&mut self) -> Result<(), DeError> {
+        if !self.at_root {
+            return Ok(());
+        }
+        self.at_root = false;
+        if self.buf.first() == Some(&HEADER) {
+            self.take_u8()?;
+            self.revision = Some(self.take_varuint()?);
+            if self.buf.is_empty() {
+                return Err(DeError("Document Header is not followed by a root value".to_string()));
+            }
+        }
+        Ok(())
     }
 
     /// Enters one container level, failing past `max_depth`. Paired with `leave`.
@@ -100,8 +163,8 @@ impl<'de> Deserializer<'de> {
         r
     }
 
-    fn take_decimal(&mut self) -> Result<&'de str, DeError> {
-        let s = self.take_str()?;
+    fn take_decimal(&mut self, b: u8) -> Result<&'de str, DeError> {
+        let s = self.take_str(b)?;
         if !crate::decode::is_plain_decimal(s) {
             return Err(DeError(format!("invalid decimal string {:?}", s)));
         }
@@ -126,16 +189,16 @@ impl<'de> Deserializer<'de> {
         Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
     }
 
-    /// Reads a Binary-family length (`varuint`, §3.3), rejecting
-    /// non-minimal, overflowing and truncated encodings.
+    /// Reads a minimal `varuint` (§3.3), rejecting non-minimal, overflowing
+    /// and truncated encodings.
     fn take_varuint(&mut self) -> Result<u64, DeError> {
         use crate::varuint::VarUintError;
         let (value, used) = crate::varuint::read(self.buf).map_err(|e| {
             DeError(
                 match e {
                     VarUintError::Truncated => "unexpected EOF",
-                    VarUintError::NonMinimal => "non-minimal varuint length",
-                    VarUintError::Overflow => "varuint length overflows u64",
+                    VarUintError::NonMinimal => "non-minimal varuint",
+                    VarUintError::Overflow => "varuint overflows u64",
                 }
                 .to_string(),
             )
@@ -144,16 +207,34 @@ impl<'de> Deserializer<'de> {
         Ok(value)
     }
 
-    fn take_bytes(&mut self) -> Result<&'de [u8], DeError> {
-        let len = self.take_varuint()?;
+    /// Reads the length and payload of a Binary-family value whose type
+    /// byte `b` was already read: a `varuint` length for 0x90–0xAF, an
+    /// 8-byte LE length for 0x10–0x3F (§5.7.1).
+    fn take_bytes(&mut self, b: u8) -> Result<&'de [u8], DeError> {
+        let len = match layout(b) {
+            Layout::Binary { varuint: true, .. } => self.take_varuint()?,
+            Layout::Binary { varuint: false, .. } => self.take_le64()?,
+            _ => return Err(DeError(format!("expected Binary-family, got 0x{:02X}", b))),
+        };
         let len = usize::try_from(len)
             .map_err(|_| DeError("length overflow".to_string()))?;
         self.take(len)
     }
 
-    fn take_str(&mut self) -> Result<&'de str, DeError> {
-        let bytes = self.take_bytes()?;
+    /// Like [`take_bytes`](Self::take_bytes), as UTF-8.
+    fn take_str(&mut self, b: u8) -> Result<&'de str, DeError> {
+        let bytes = self.take_bytes(b)?;
         core::str::from_utf8(bytes).map_err(|_| DeError("invalid UTF-8".to_string()))
+    }
+
+    /// Reads a UUID payload (type byte `b` already read), which must be
+    /// exactly 16 bytes in either form (§5.10).
+    fn take_uuid(&mut self, b: u8) -> Result<&'de [u8], DeError> {
+        let bytes = self.take_bytes(b)?;
+        if bytes.len() != 16 {
+            return Err(DeError(format!("UUID must be 16 bytes, got {}", bytes.len())));
+        }
+        Ok(bytes)
     }
 
     fn peek(&self) -> Result<u8, DeError> {
@@ -167,6 +248,7 @@ impl<'de> Deserializer<'de> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
+        self.root()?;
         let b = self.take_u8()?;
         if b == 0x41 {
             return self.nested(|de| visitor.visit_map(KvMapAccess::new(de, Some(fields))));
@@ -177,17 +259,40 @@ impl<'de> Deserializer<'de> {
         self.nested(|de| visitor.visit_map(MapAccess::new(de, fields)))
     }
 
-    /// Compute the base type for a given type byte (forward-compat rule).
+    /// The base type of a type byte (forward-compat rule, §4.4): 0x00,
+    /// 0x04, 0x08, 0x10 (both Binary-family forms), 0x40, 0x80 or 0xFF.
+    /// Booleans are 0x04 here. Reserved bytes and the
+    /// Document Header have no base type and are returned unchanged, so they
+    /// match none of these and every caller rejects them.
     fn base_type(b: u8) -> u8 {
-        match b {
-            0x00        => 0x00,
-            0x01        => 0x00, // reserved → Null
-            0x02..=0x07 => 0x04, // Int64 subtypes
-            0x08..=0x0F => 0x08, // Float64 subtypes
-            0x10..=0x3F => 0x10, // Binary subtypes
-            0x40..=0x7F => 0x40, // Array subtypes
-            0x80..=0xFE => 0x80, // Object subtypes
-            0xFF        => 0xFF,
+        match layout(b) {
+            Layout::Null if b >= 0x02 => 0x04, // Booleans
+            Layout::Null => 0x00,
+            Layout::Int => 0x04,
+            Layout::Float => 0x08,
+            Layout::Binary { .. } => 0x10,
+            Layout::Array => 0x40,
+            Layout::Object => 0x80,
+            Layout::Sentinel => 0xFF,
+            Layout::Header | Layout::Reserved => b,
+        }
+    }
+
+    /// The fixed-length subtype (0x10–0x3F) of a Binary-family type byte, of
+    /// either form, or `None` for any other byte.
+    fn binary_subtype(b: u8) -> Option<u8> {
+        match layout(b) {
+            Layout::Binary { subtype, .. } => Some(subtype),
+            _ => None,
+        }
+    }
+
+    /// The error for a byte that can't start a value at all (§4.5, §7.3).
+    fn invalid_type(b: u8) -> DeError {
+        match layout(b) {
+            Layout::Header => DeError("Document Header (0xFE) is only allowed before the root value".to_string()),
+            Layout::Reserved => DeError(format!("reserved type byte 0x{:02X}", b)),
+            _ => DeError(format!("unexpected type byte 0x{:02X}", b)),
         }
     }
 
@@ -196,9 +301,11 @@ impl<'de> Deserializer<'de> {
         let b = self.take_u8()?;
         match Self::base_type(b) {
             0x00 => Ok(()),
+            0x04 if b <= 0x03 => Ok(()), // Booleans
             0x04 => { self.take(8)?; Ok(()) }
             0x08 => { self.take(8)?; Ok(()) }
-            0x10 => { self.take_bytes()?; Ok(()) }
+            0x10 if Self::binary_subtype(b) == Some(UUID) => { self.take_uuid(b)?; Ok(()) }
+            0x10 => { self.take_bytes(b)?; Ok(()) }
             0x40 => self.nested(|de| loop {
                 if de.peek()? == 0xFF { de.take_u8()?; return Ok(()); }
                 de.skip_value()?;
@@ -212,7 +319,7 @@ impl<'de> Deserializer<'de> {
                 if de.peek()? == 0xFF { de.take_u8()?; return Ok(()); }
                 de.skip_value()?;
             }),
-            _ => Err(DeError(format!("unexpected byte 0x{:02X} while skipping", b))),
+            _ => Err(Self::invalid_type(b)),
         }
     }
 }
@@ -223,6 +330,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     type Error = DeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         let b = self.take_u8()?;
         match Deserializer::base_type(b) {
             0x00 => visitor.visit_unit(),
@@ -235,20 +343,21 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 let f = f64::from_bits(self.take_le64()?);
                 visitor.visit_f64(f)
             }
-            0x10 => match b {
-                0x11 => { let s = self.take_str()?; visitor.visit_borrowed_str(s) }
-                0x12 => { let s = self.take_decimal()?; visitor.visit_borrowed_str(s) }
-                0x13 => { let bs = self.take_bytes()?; visitor.visit_borrowed_bytes(bs) }
-                _    => { let bs = self.take_bytes()?; visitor.visit_borrowed_bytes(bs) }
+            0x10 => match Deserializer::binary_subtype(b) {
+                Some(STRING)  => { let s = self.take_str(b)?; visitor.visit_borrowed_str(s) }
+                Some(DECIMAL) => { let s = self.take_decimal(b)?; visitor.visit_borrowed_str(s) }
+                Some(UUID)    => { let bs = self.take_uuid(b)?; visitor.visit_borrowed_bytes(bs) }
+                _             => { let bs = self.take_bytes(b)?; visitor.visit_borrowed_bytes(bs) }
             },
             0x40 if b == 0x41 => self.nested(|de| visitor.visit_map(KvMapAccess::new(de, None))),
             0x40 => self.nested(|de| visitor.visit_seq(SeqAccess { de, done: false })),
             0x80 => self.nested(|de| visitor.visit_map(MapAccess::new(de, &[]))),
-            _    => Err(DeError(format!("unexpected type byte 0x{:02X}", b))),
+            _    => Err(Deserializer::invalid_type(b)),
         }
     }
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         match self.take_u8()? {
             0x02 => visitor.visit_bool(false),
             0x03 => visitor.visit_bool(true),
@@ -306,11 +415,9 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         let b = self.take_u8()?;
-        if Deserializer::base_type(b) != 0x10 {
-            return Err(DeError(format!("expected Binary-family, got 0x{:02X}", b)));
-        }
-        visitor.visit_borrowed_bytes(self.take_bytes()?)
+        visitor.visit_borrowed_bytes(self.take_bytes(b)?)
     }
 
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
@@ -318,6 +425,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         if self.peek()? == 0x00 {
             self.take_u8()?;
             visitor.visit_none()
@@ -327,6 +435,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         let b = self.take_u8()?;
         if b != 0x00 {
             return Err(DeError(format!("expected Null (0x00), got 0x{:02X}", b)));
@@ -347,18 +456,14 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, DeError> {
+        self.root()?;
         match name {
             UUID_TOKEN => {
                 let b = self.take_u8()?;
-                if b != 0x13 {
-                    return Err(DeError(format!("expected UUID (0x13), got 0x{:02X}", b)));
+                if Deserializer::binary_subtype(b) != Some(UUID) {
+                    return Err(DeError(format!("expected UUID (0x93 or 0x13), got 0x{:02X}", b)));
                 }
-                let len = self.take_varuint()?;
-                if len != 16 {
-                    return Err(DeError(format!("UUID must be 16 bytes, got {}", len)));
-                }
-                let bytes = self.take(16)?;
-                visitor.visit_borrowed_bytes(bytes)
+                visitor.visit_borrowed_bytes(self.take_uuid(b)?)
             }
             DATETIME_TOKEN => {
                 let b = self.take_u8()?;
@@ -369,16 +474,17 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             }
             DECIMAL_TOKEN => {
                 let b = self.take_u8()?;
-                if b != 0x12 {
-                    return Err(DeError(format!("expected Decimal (0x12), got 0x{:02X}", b)));
+                if Deserializer::binary_subtype(b) != Some(DECIMAL) {
+                    return Err(DeError(format!("expected Decimal (0x92 or 0x12), got 0x{:02X}", b)));
                 }
-                visitor.visit_borrowed_str(self.take_decimal()?)
+                visitor.visit_borrowed_str(self.take_decimal(b)?)
             }
             _ => visitor.visit_newtype_struct(self),
         }
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         let b = self.take_u8()?;
         if Deserializer::base_type(b) != 0x40 {
             return Err(DeError(format!("expected Array, got 0x{:02X}", b)));
@@ -404,6 +510,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         if self.peek()? == 0x41 {
             self.take_u8()?;
             return self.nested(|de| visitor.visit_map(KvMapAccess::new(de, None)));
@@ -430,10 +537,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
+        self.root()?;
         let peeked = self.peek()?;
-        if peeked == 0x11 {
+        if Deserializer::binary_subtype(peeked) == Some(STRING) {
             self.take_u8()?;
-            let s = self.take_str()?;
+            let s = self.take_str(peeked)?;
             visitor.visit_enum(s.into_deserializer())
         } else if Deserializer::base_type(peeked) == 0x80 {
             self.take_u8()?;
@@ -448,6 +556,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        self.root()?;
         self.skip_value()?;
         visitor.visit_unit()
     }
@@ -456,6 +565,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 // ── Free helpers ──────────────────────────────────────────────────────────────
 
 fn read_int64<'de>(de: &mut Deserializer<'de>) -> Result<i64, DeError> {
+    de.root()?;
     let b = de.take_u8()?;
     match b {
         0x02 => Ok(0),
@@ -466,6 +576,7 @@ fn read_int64<'de>(de: &mut Deserializer<'de>) -> Result<i64, DeError> {
 }
 
 fn read_uint64<'de>(de: &mut Deserializer<'de>) -> Result<u64, DeError> {
+    de.root()?;
     let b = de.take_u8()?;
     match Deserializer::base_type(b) {
         0x04 => Ok(de.take_le64()?),
@@ -474,6 +585,7 @@ fn read_uint64<'de>(de: &mut Deserializer<'de>) -> Result<u64, DeError> {
 }
 
 fn read_float64<'de>(de: &mut Deserializer<'de>) -> Result<f64, DeError> {
+    de.root()?;
     let b = de.take_u8()?;
     if Deserializer::base_type(b) != 0x08 {
         return Err(DeError(format!("expected Float64, got 0x{:02X}", b)));
@@ -482,11 +594,12 @@ fn read_float64<'de>(de: &mut Deserializer<'de>) -> Result<f64, DeError> {
 }
 
 fn read_str<'de>(de: &mut Deserializer<'de>) -> Result<&'de str, DeError> {
+    de.root()?;
     let b = de.take_u8()?;
     if Deserializer::base_type(b) != 0x10 {
         return Err(DeError(format!("expected String/Binary, got 0x{:02X}", b)));
     }
-    de.take_str()
+    de.take_str(b)
 }
 
 // ── Sequence access ───────────────────────────────────────────────────────────
@@ -727,13 +840,13 @@ impl<'a, 'de> KvMapAccess<'a, 'de> {
             Some(fields) => {
                 // A record reads only String keys, normalized to NFC (§6.1).
                 let b = self.de.take_u8()?;
-                if b != 0x11 {
+                if Deserializer::binary_subtype(b) != Some(STRING) {
                     return Err(DeError(format!(
                         "a record read from a Key-Value Array needs String keys, got type 0x{:02X}",
                         b
                     )));
                 }
-                let raw = self.de.take_str()?;
+                let raw = self.de.take_str(b)?;
                 let normalized = normalize_key(raw).map_err(|e| match e {
                     NormalizeError::NonAsciiWithoutNormalization => DeError(format!(
                         "key {:?} is not ASCII and the unicode-normalization feature is disabled",
@@ -794,7 +907,13 @@ impl<'de, 'a> de::MapAccess<'de> for KvMapAccess<'a, 'de> {
     ) -> Result<V::Value, DeError> {
         let v = match self.pending_value.take() {
             Some(bytes) => {
-                let mut sub = Deserializer { buf: bytes, depth: self.de.depth, max_depth: self.de.max_depth };
+                let mut sub = Deserializer {
+                    buf: bytes,
+                    depth: self.de.depth,
+                    max_depth: self.de.max_depth,
+                    at_root: false,
+                    revision: None,
+                };
                 seed.deserialize(&mut sub)?
             }
             None => seed.deserialize(&mut *self.de)?,

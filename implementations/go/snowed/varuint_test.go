@@ -72,10 +72,10 @@ func TestParseVaruintRejects(t *testing.T) {
 	}
 }
 
-// End-to-end: the Binary-family decoders use the varuint length.
+// End-to-end: the varuint Binary family (0x90–0xAF) uses the varuint length.
 func TestDecodeVaruintLengths(t *testing.T) {
 	payload := bytes.Repeat([]byte{0x5A}, 200)
-	data := append([]byte{0x10, 0xC8, 0x01}, payload...)
+	data := append([]byte{0x90, 0xC8, 0x01}, payload...)
 	r := newReader(data)
 	v, err := decodeValue(r)
 	if err != nil {
@@ -86,15 +86,19 @@ func TestDecodeVaruintLengths(t *testing.T) {
 	}
 
 	reject := map[string][]byte{
-		"non-minimal string length":   {0x11, 0x85, 0x00, 'h', 'e', 'l', 'l', 'o'},
-		"padded UUID length":          append([]byte{0x13, 0x90, 0x00}, make([]byte, 16)...),
-		"UUID length 15":              append([]byte{0x13, 0x0F}, make([]byte, 15)...),
-		"UUID length 17":              append([]byte{0x13, 0x11}, make([]byte, 17)...),
-		"truncated length":            {0x10, 0x80},
-		"overflowing length":          {0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02},
-		"max length, no payload":      {0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01},
-		"length exceeds input":        {0x10, 0x05, 0x01, 0x02},
-		"unknown subtype non-minimal": {0x14, 0x81, 0x00, 0x01},
+		"non-minimal string length":   {0x91, 0x85, 0x00, 'h', 'e', 'l', 'l', 'o'},
+		"padded UUID length":          append([]byte{0x93, 0x90, 0x00}, make([]byte, 16)...),
+		"UUID length 15":              append([]byte{0x93, 0x0F}, make([]byte, 15)...),
+		"UUID length 17":              append([]byte{0x93, 0x11}, make([]byte, 17)...),
+		"truncated length":            {0x90, 0x80},
+		"overflowing length":          {0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02},
+		"max length, no payload":      {0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01},
+		"length exceeds input":        {0x90, 0x05, 0x01, 0x02},
+		"unknown subtype non-minimal": {0x95, 0x81, 0x00, 0x01},
+		"vector non-minimal":          {0x94, 0x81, 0x00, 0x01},
+		"fixed UUID length 15":        append([]byte{0x13, 0x0F, 0, 0, 0, 0, 0, 0, 0}, make([]byte, 15)...),
+		"fixed length truncated":      {0x10, 0x01, 0x00, 0x00},
+		"fixed length exceeds input":  {0x10, 0x05, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x02},
 	}
 	for name, in := range reject {
 		if _, err := decodeValue(newReader(in)); err == nil {

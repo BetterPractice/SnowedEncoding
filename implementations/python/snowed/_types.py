@@ -3,6 +3,7 @@ Special types and the SnowedValue tree for the Snowed binary format.
 """
 from __future__ import annotations
 
+import enum
 from dataclasses import dataclass
 
 
@@ -42,7 +43,7 @@ class SnowedUInt64:
 
 class SnowedDecimal:
     """
-    Wraps a canonical decimal string for direct Snowed Decimal (0x12) encoding.
+    Wraps a canonical decimal string for direct Snowed Decimal (0x92; 0x12 for target 0.3) encoding.
 
     The string must already conform to the canonical rules in §5.9: plain
     decimal notation, no exponent, no trailing zeros, negative zero → "0".
@@ -69,7 +70,7 @@ class SnowedDecimal:
 
 class SnowedUUID:
     """
-    Wraps exactly 16 bytes in RFC 4122 byte order for Snowed UUID (0x13) encoding.
+    Wraps exactly 16 bytes in RFC 4122 byte order for Snowed UUID (0x93; 0x13 for target 0.3) encoding.
 
     To encode a ``uuid.UUID`` object, pass it directly to ``dumps()``.
     """
@@ -183,7 +184,7 @@ class _SVDateTime(SnowedValue):
 
 @dataclass(eq=True)
 class _SVBinary(SnowedValue):
-    """Snowed Binary (0x10) — raw bytes."""
+    """Snowed Binary (0x90 or legacy 0x10) — raw bytes."""
     data: bytes
 
     def __eq__(self, other: object) -> bool:
@@ -195,19 +196,19 @@ class _SVBinary(SnowedValue):
 
 @dataclass(eq=True, frozen=True)
 class _SVStr(SnowedValue):
-    """Snowed String (0x11) — UTF-8."""
+    """Snowed String (0x91 or legacy 0x11) — UTF-8."""
     value: str
 
 
 @dataclass(eq=True, frozen=True)
 class _SVDecimal(SnowedValue):
-    """Snowed Decimal (0x12) — canonical UTF-8 decimal string."""
+    """Snowed Decimal (0x92 or legacy 0x12) — canonical UTF-8 decimal string."""
     value: str
 
 
 @dataclass(eq=True)
 class _SVUuid(SnowedValue):
-    """Snowed UUID (0x13) — 16 bytes in RFC 4122 order."""
+    """Snowed UUID (0x93 or legacy 0x13) — 16 bytes in RFC 4122 order."""
     bytes_: bytes
 
     def __eq__(self, other: object) -> bool:
@@ -304,6 +305,39 @@ class Map(dict):  # type: ignore[type-arg]
 
     def __repr__(self) -> str:
         return f"snowed.Map({dict.__repr__(self)})"
+
+
+# ── Encoding target (spec §7.4) ───────────────────────────────────────────────
+
+class Target(str, enum.Enum):
+    """The specification version an encoder writes for (spec §7.4).
+
+    - ``Target.V0_4`` (``"0.4"``, the default): Binary, String, Decimal and
+      UUID as 0x90–0x93 with a varuint length, and a Document Header
+      (``FE 01``) unless ``header=False``.
+    - ``Target.V0_3`` (``"0.3"``): 0x10–0x13 with a fixed 8-byte length and
+      never a header, for readers that only know 0.3.
+
+    The encoding functions also accept the strings ``"0.4"`` and ``"0.3"``.
+    """
+
+    V0_4 = "0.4"
+    V0_3 = "0.3"
+
+
+def _coerce_target(target: object) -> Target:
+    """Return *target* as a :class:`Target`, or raise
+    :exc:`SnowedEncodeError` for anything else. Never falls back."""
+    if isinstance(target, Target):
+        return target
+    if type(target) is str:
+        for member in Target:
+            if member.value == target:
+                return member
+    raise SnowedEncodeError(
+        f"Unsupported encoding target {target!r}; expected one of "
+        + ", ".join(repr(m.value) for m in Target)
+    )
 
 
 # ── Exceptions ────────────────────────────────────────────────────────────────

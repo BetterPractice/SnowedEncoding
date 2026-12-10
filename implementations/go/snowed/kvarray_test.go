@@ -13,15 +13,15 @@ import (
 
 // The spec's example: {1: "one", 2: "two"} with Int64 keys.
 const specKVArrayHex = "41 " +
-	"80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00 " +
-	"80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 " +
+	"80 01 6B 04 01 00 00 00 00 00 00 00 01 76 91 03 6F 6E 65 00 " +
+	"80 01 6B 04 02 00 00 00 00 00 00 00 01 76 91 03 74 77 6F 00 " +
 	"FF"
 
 func kv(k, v snowed.Value) snowed.KeyValuePair { return snowed.KeyValuePair{Key: k, Value: v} }
 
 func kvBytes(t *testing.T, pairs ...snowed.KeyValuePair) []byte {
 	t.Helper()
-	return mustMarshal(t, snowed.KeyValueArrayValue(pairs))
+	return marshalBare(t, snowed.KeyValueArrayValue(pairs))
 }
 
 func TestKVArrayValueRoundTrip(t *testing.T) {
@@ -33,7 +33,7 @@ func TestKVArrayValueRoundTrip(t *testing.T) {
 		v.Pairs[1].Key.Int64 != 2 || v.Pairs[1].Value.String != "two" {
 		t.Fatalf("decoded %+v", v)
 	}
-	assertBytes(t, mustMarshal(t, v), specKVArrayHex)
+	assertBytes(t, marshalBare(t, v), specKVArrayHex)
 
 	// Pair order is kept on encode, not sorted.
 	rev := snowed.KeyValueArrayValue([]snowed.KeyValuePair{v.Pairs[1], v.Pairs[0]})
@@ -43,7 +43,7 @@ func TestKVArrayValueRoundTrip(t *testing.T) {
 		t.Errorf("order not kept: %+v", back)
 	}
 
-	assertBytes(t, mustMarshal(t, snowed.KeyValueArrayValue(nil)), "41 FF")
+	assertBytes(t, marshalBare(t, snowed.KeyValueArrayValue(nil)), "41 FF")
 }
 
 func TestKVArrayValueEncodeDuplicateKeyErrors(t *testing.T) {
@@ -97,8 +97,8 @@ func TestKVArrayDepth(t *testing.T) {
 // ── Typed maps ───────────────────────────────────────────────────────────────
 
 func TestMapWrittenAsKVArray(t *testing.T) {
-	assertBytes(t, mustMarshal(t, map[int64]string{2: "two", 1: "one"}), specKVArrayHex)
-	assertBytes(t, mustMarshal(t, map[string]int{}), "41 FF")
+	assertBytes(t, marshalBare(t, map[int64]string{2: "two", 1: "one"}), specKVArrayHex)
+	assertBytes(t, mustMarshal(t, map[string]int{}), "FE 01 41 FF")
 
 	// String keys are values: not normalized, no 255-byte limit.
 	long := strings.Repeat("x", 300)

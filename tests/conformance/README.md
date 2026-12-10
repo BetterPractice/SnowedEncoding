@@ -24,6 +24,8 @@ conformance/
     ├── object.json
     ├── nested.json
     ├── forward_compat.json
+    ├── legacy.json
+    ├── header.json
     └── invalid.json
 ```
 
@@ -60,14 +62,17 @@ Each file in `vectors/` is a JSON document describing a suite of test cases:
 |-------|----------|---------|
 | `name` | yes | Short identifier, unique within the suite. |
 | `description` | no | Human-readable explanation. |
-| `hex` | yes | The complete Snowed encoding of a single root value, as space-separated uppercase hex bytes (e.g. `"04 2A 00 00 00 00 00 00 00"`). An empty string means zero bytes of input. |
+| `hex` | yes | The complete Snowed encoding of a single root value, possibly preceded by a Document Header (§7.3), as space-separated uppercase hex bytes (e.g. `"04 2A 00 00 00 00 00 00 00"`). An empty string means zero bytes of input. |
 | `decoded` | one of `decoded` / `error` | The value the bytes must decode to. |
 | `error` | one of `decoded` / `error` | `true` when decoding the bytes must fail. The case has no `decoded` field. |
 | `canonical` | no (default `true`) | Whether re-encoding the decoded value must reproduce `hex` byte-for-byte. Ignored for `error` cases. |
+| `target` | no (default `"0.4"`) | The encoding target (§7.4) to re-encode with for the `canonical` check. `"0.3"` writes the fixed-length Binary family (0x10–0x13). |
+| `header` | no (default `false`) | Whether to re-encode with a Document Header (§7.3) for the `canonical` check. Encoders write one by default, so runners must suppress it unless this is `true`. |
 
 `canonical` is `false` when byte-exact re-encoding cannot be expected:
 
 - **Forward-compatibility cases**: an unknown type byte decodes as its base type and re-encodes with the base type byte.
+- **Mixed or non-default forms**: a fixed-length value in a document that also has varuint values, or a header naming a revision other than 1.
 - **Sentinel-terminated objects**: encoders always write the zero-length-key terminator.
 - **Objects with more than one key** (at any depth): key order isn't significant (§5.12), so implementations may re-encode keys in a different order.
 

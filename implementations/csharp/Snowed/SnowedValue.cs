@@ -119,7 +119,7 @@ public sealed class SnowedString : SnowedValue
 // ── Decimal ──────────────────────────────────────────────────────────────────
 
 /// <summary>
-/// A Decimal value (0x12), held as its canonical string (§5.9): plain notation, no exponent,
+/// A Decimal value (0x92, or 0x12 in the fixed-length form), held as its canonical string (§5.9): plain notation, no exponent,
 /// no trailing zeros, no leading zeros, negative zero normalised to <c>"0"</c>.
 /// </summary>
 /// <remarks>

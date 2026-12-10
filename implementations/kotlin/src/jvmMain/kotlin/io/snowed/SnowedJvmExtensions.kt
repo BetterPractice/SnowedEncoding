@@ -21,7 +21,9 @@ import kotlin.math.roundToLong
 // ── Streaming I/O ─────────────────────────────────────────────────────────────
 
 /**
- * Encodes [value] to [stream] as it is serialized, without building the whole encoding in
+ * Encodes [value] to [stream] as one document, as it is serialized: a Document Header (unless
+ * suppressed or targeting 0.3, see [SnowedConfiguration.Builder.writeDocumentHeader]) and then
+ * the value. Each call writes its own header, so a stream of several values has one per value. without building the whole encoding in
  * memory. Scalars, keys and length prefixes are collected in a small buffer; a `ByteArray` of
  * 8 KB or more is written straight to [stream] from the caller's array, so it is copied once.
  *
@@ -36,7 +38,7 @@ import kotlin.math.roundToLong
  */
 fun <T> SnowedFormat.encodeTo(stream: OutputStream, serializer: SerializationStrategy<T>, value: T) {
     val sink = OutputStreamSink(stream)
-    encodeTo(SnowedWriter(sink, configuration.maxDepth), serializer, value)
+    encodeTo(newWriter(sink), serializer, value)
     sink.drain()
 }
 
@@ -45,8 +47,9 @@ inline fun <reified T> SnowedFormat.encodeTo(stream: OutputStream, value: T) =
     encodeTo(stream, serializersModule.serializer<T>(), value)
 
 /**
- * Reads exactly one Snowed value from [stream] (spec §7.1) and leaves the stream positioned
- * just after it, so a stream carrying several values can be read by calling this repeatedly.
+ * Reads exactly one Snowed document from [stream] (spec §7.1), an optional Document Header and
+ * its root value, and leaves the stream positioned just after the value, so a stream carrying
+ * several values can be read by calling this repeatedly.
  *
  * Reads only the bytes the value needs, so for performance pass a `BufferedInputStream` (and
  * keep reading from that same buffered stream). The whole value is held in memory while it's
@@ -54,7 +57,7 @@ inline fun <reified T> SnowedFormat.encodeTo(stream: OutputStream, value: T) =
  * an [IOException] from [stream] propagates unchanged.
  */
 fun <T> SnowedFormat.decodeFrom(stream: InputStream, deserializer: DeserializationStrategy<T>): T =
-    decodeOwnedTree(deserializer, newReader(InputStreamSource(stream)).readValue())
+    decodeOwnedTree(deserializer, newReader(InputStreamSource(stream)).readDocument())
 
 /** Reified overload of [decodeFrom]. */
 inline fun <reified T> SnowedFormat.decodeFrom(stream: InputStream): T =
@@ -182,7 +185,7 @@ fun SnowedDateTime.toInstant(): Instant {
 // ── Serializers for JVM types ─────────────────────────────────────────────────
 
 /**
- * Writes `java.util.UUID` as Snowed UUID (0x13). Use per property with
+ * Writes `java.util.UUID` as Snowed UUID (0x93, or 0x13 for target 0.3). Use per property with
  * `@Serializable(with = JavaUuidSerializer::class)`, or for every `@Contextual` UUID by adding
  * [SnowedJvmModule] to the format's `serializersModule`.
  */
@@ -192,7 +195,7 @@ object JavaUuidSerializer : KSerializer<UUID> {
     override fun deserialize(decoder: Decoder): UUID = SnowedUuidSerializer.deserialize(decoder).toUuid()
 }
 
-/** Writes `java.math.BigDecimal` as Snowed Decimal (0x12). Scale is not preserved. See [JavaUuidSerializer]. */
+/** Writes `java.math.BigDecimal` as Snowed Decimal (0x92, or 0x12 for target 0.3). Scale is not preserved. See [JavaUuidSerializer]. */
 object BigDecimalSerializer : KSerializer<BigDecimal> {
     override val descriptor: SerialDescriptor = buildClassSerialDescriptor("io.snowed.BigDecimal")
     override fun serialize(encoder: Encoder, value: BigDecimal) = SnowedDecimalSerializer.serialize(encoder, value.toSnowedDecimal())

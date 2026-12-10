@@ -53,8 +53,8 @@
     },
     {
       "name": "unknown_binary_range",
-      "description": "0x14 rounds down to Binary, not UUID",
-      "hex": "14 02 01 02",
+      "description": "0x95 rounds down to Binary, not Vector",
+      "hex": "95 02 01 02",
       "decoded": {
         "type": "binary",
         "value": "AQI="
@@ -63,8 +63,28 @@
     },
     {
       "name": "unknown_binary_range_top",
-      "description": "0x3F rounds down to Binary",
-      "hex": "3F 03 78 79 7A",
+      "description": "0xAF rounds down to Binary",
+      "hex": "AF 03 78 79 7A",
+      "decoded": {
+        "type": "binary",
+        "value": "eHl6"
+      },
+      "canonical": false
+    },
+    {
+      "name": "unknown_fixed_binary_range",
+      "description": "0x14 rounds down to fixed-length Binary (§5.7.1)",
+      "hex": "14 02 00 00 00 00 00 00 00 01 02",
+      "decoded": {
+        "type": "binary",
+        "value": "AQI="
+      },
+      "canonical": false
+    },
+    {
+      "name": "unknown_fixed_binary_range_top",
+      "description": "0x3F rounds down to fixed-length Binary (§5.7.1)",
+      "hex": "3F 03 00 00 00 00 00 00 00 78 79 7A",
       "decoded": {
         "type": "binary",
         "value": "eHl6"
@@ -98,8 +118,8 @@
     },
     {
       "name": "unknown_object_range",
-      "description": "0xC0 rounds down to Object",
-      "hex": "C0 01 78 04 01 00 00 00 00 00 00 00 00",
+      "description": "0x81 rounds down to Object",
+      "hex": "81 01 78 04 01 00 00 00 00 00 00 00 00",
       "decoded": {
         "type": "object",
         "value": {
@@ -113,8 +133,8 @@
     },
     {
       "name": "unknown_object_range_top",
-      "description": "0xFE rounds down to Object",
-      "hex": "FE 00",
+      "description": "0x8F rounds down to Object",
+      "hex": "8F 00",
       "decoded": {
         "type": "object",
         "value": {}
@@ -124,7 +144,7 @@
     {
       "name": "unknown_nested",
       "description": "Unknown type bytes inside a container are rounded down too",
-      "hex": "40 0B 00 00 00 00 00 00 04 40 80 01 6B 20 01 AA 00 01 FF",
+      "hex": "40 0B 00 00 00 00 00 00 04 40 80 01 6B A0 01 AA 00 01 FF",
       "decoded": {
         "type": "array",
         "value": [

@@ -70,17 +70,17 @@ public class VarUIntTests
     // ── Through the public decoder ────────────────────────────────────────
 
     [Theory]
-    [InlineData(new byte[] { 0x11, 0x85, 0x00, 0x68, 0x65, 0x6C, 0x6C, 0x6F })]   // String, non-minimal length
-    [InlineData(new byte[] { 0x10, 0x80, 0x00 })]                                 // Binary, padded zero
-    [InlineData(new byte[] { 0x11, 0x80 })]                                       // truncated length
-    [InlineData(new byte[] { 0x10, 0x05, 0x01 })]                                 // length exceeds input
+    [InlineData(new byte[] { 0x91, 0x85, 0x00, 0x68, 0x65, 0x6C, 0x6C, 0x6F })]   // String, non-minimal length
+    [InlineData(new byte[] { 0x90, 0x80, 0x00 })]                                 // Binary, padded zero
+    [InlineData(new byte[] { 0x91, 0x80 })]                                       // truncated length
+    [InlineData(new byte[] { 0x90, 0x05, 0x01 })]                                 // length exceeds input
     public void Decoder_RejectsBadLengths(byte[] data) =>
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(data));
 
     [Fact]
     public void Uuid_PaddedLength_Rejected()
     {
-        byte[] data = [0x13, 0x90, 0x00, .. new byte[16]];
+        byte[] data = [0x93, 0x90, 0x00, .. new byte[16]];
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(data));
     }
 
@@ -89,8 +89,8 @@ public class VarUIntTests
     {
         var payload = new byte[300];
         byte[] encoded = SnowedSerializer.Encode(SnowedValue.Create(payload));
-        Assert.Equal(new byte[] { 0x10, 0xAC, 0x02 }, encoded[..3]);
-        Assert.Equal(3 + 300, encoded.Length);
+        Assert.Equal(new byte[] { 0xFE, 0x01, 0x90, 0xAC, 0x02 }, encoded[..5]);
+        Assert.Equal(5 + 300, encoded.Length);
         var rt = Assert.IsType<SnowedBinary>(SnowedSerializer.DeserializeValue(encoded));
         Assert.Equal(payload, rt.Value.ToArray());
     }

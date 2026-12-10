@@ -151,7 +151,8 @@ public class RoundTripTests
         // 550e8400-e29b-41d4-a716-446655440000 in RFC 4122 byte order
         var expected = new byte[]
         {
-            0x13,
+            0xFE, 0x01,                                      // Document Header, revision 1
+            0x93,
             0x10,                                            // varuint length = 16
             0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
             0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00
@@ -165,7 +166,7 @@ public class RoundTripTests
     {
         var bytes = new byte[]
         {
-            0x13,
+            0x93,
             0x10,
             0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
             0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00
@@ -179,7 +180,7 @@ public class RoundTripTests
     {
         var bytes = new byte[]
         {
-            0x13,
+            0x93,
             0x04,                                            // length = 4, wrong
             0x01, 0x02, 0x03, 0x04
         };
@@ -268,12 +269,12 @@ public class RoundTripTests
     [Fact]
     public void LengthNearInt32Max_Throws() =>
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(
-            new byte[] { 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x07 }));            // varuint int.MaxValue, no payload
+            new byte[] { 0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0x07 }));            // varuint int.MaxValue, no payload
 
     [Fact]
     public void LengthAboveInt32Max_Throws() =>
         Assert.Throws<SnowedException>(() => SnowedSerializer.DeserializeValue(
-            new byte[] { 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01 }));   // 2^64 - 1
+            new byte[] { 0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01 }));   // 2^64 - 1
 
     [Theory]
     [InlineData("abc")]
@@ -302,7 +303,7 @@ public class RoundTripTests
     {
         byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(payload);
         Span<byte> len = stackalloc byte[VarUInt.MaxLength];
-        return [0x12, .. len[..VarUInt.Encode((ulong)utf8.Length, len)], .. utf8];
+        return [0x92, .. len[..VarUInt.Encode((ulong)utf8.Length, len)], .. utf8];
     }
 
     private static byte[] NestedArrays(int depth, params byte[] inner) =>
@@ -600,32 +601,32 @@ public class RoundTripTests
     [Fact]
     public void Null_WireFormat()
     {
-        Assert.Equal(new byte[] { 0x00 }, SnowedSerializer.Encode(SnowedNull.Instance));
+        Assert.Equal(new byte[] { 0xFE, 0x01, 0x00 }, SnowedSerializer.Encode(SnowedNull.Instance));
     }
 
     [Fact]
     public void BoolFalse_WireFormat()
     {
-        Assert.Equal(new byte[] { 0x02 }, SnowedSerializer.Encode(SnowedValue.Create(false)));
+        Assert.Equal(new byte[] { 0xFE, 0x01, 0x02 }, SnowedSerializer.Encode(SnowedValue.Create(false)));
     }
 
     [Fact]
     public void BoolTrue_WireFormat()
     {
-        Assert.Equal(new byte[] { 0x03 }, SnowedSerializer.Encode(SnowedValue.Create(true)));
+        Assert.Equal(new byte[] { 0xFE, 0x01, 0x03 }, SnowedSerializer.Encode(SnowedValue.Create(true)));
     }
 
     [Fact]
     public void Int64_42_WireFormat()
     {
-        var expected = new byte[] { 0x04, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        var expected = new byte[] { 0xFE, 0x01, 0x04, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
         Assert.Equal(expected, SnowedSerializer.Encode(SnowedValue.Create(42L)));
     }
 
     [Fact]
     public void UInt64_Max_WireFormat()
     {
-        var expected = new byte[] { 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        var expected = new byte[] { 0xFE, 0x01, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
         Assert.Equal(expected, SnowedSerializer.Encode(SnowedValue.Create(ulong.MaxValue)));
     }
 
@@ -634,7 +635,8 @@ public class RoundTripTests
     {
         var expected = new byte[]
         {
-            0x11,
+            0xFE, 0x01,                                      // Document Header, revision 1
+            0x91,
             0x05,                                            // varuint length = 5
             0x68, 0x65, 0x6C, 0x6C, 0x6F
         };
@@ -644,13 +646,13 @@ public class RoundTripTests
     [Fact]
     public void EmptyArray_WireFormat()
     {
-        Assert.Equal(new byte[] { 0x40, 0xFF }, SnowedSerializer.Encode(new SnowedArray()));
+        Assert.Equal(new byte[] { 0xFE, 0x01, 0x40, 0xFF }, SnowedSerializer.Encode(new SnowedArray()));
     }
 
     [Fact]
     public void EmptyObject_WireFormat()
     {
-        Assert.Equal(new byte[] { 0x80, 0x00 }, SnowedSerializer.Encode(new SnowedObject()));
+        Assert.Equal(new byte[] { 0xFE, 0x01, 0x80, 0x00 }, SnowedSerializer.Encode(new SnowedObject()));
     }
 
     // ── Forward compatibility ─────────────────────────────────────────────
@@ -675,9 +677,13 @@ public class RoundTripTests
     [Fact]
     public void UnknownBinarySubtype_ParsedAsBinary()
     {
-        // 0x14 is unknown, rounds down to Binary
-        var bytes = new byte[] { 0x14, 0x02, 0xAB, 0xCD };
+        // 0x14 is unknown, rounds down to fixed-length Binary (0x10)
+        var bytes = new byte[] { 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAB, 0xCD };
         var rt = (SnowedBinary)SnowedSerializer.DeserializeValue(bytes);
+        Assert.Equal(new byte[] { 0xAB, 0xCD }, rt.Value.ToArray());
+
+        // 0x95 is unknown, rounds down to varuint Binary (0x90)
+        rt = (SnowedBinary)SnowedSerializer.DeserializeValue(new byte[] { 0x95, 0x02, 0xAB, 0xCD });
         Assert.Equal(new byte[] { 0xAB, 0xCD }, rt.Value.ToArray());
     }
 

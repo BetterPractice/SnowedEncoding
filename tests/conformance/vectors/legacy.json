@@ -1,0 +1,130 @@
+{
+  "suite": "Legacy Fixed-Length Binary",
+  "cases": [
+    {
+      "name": "binary_deadbeef",
+      "description": "Fixed-length Binary DE AD BE EF (spec §5.7.1 example)",
+      "hex": "10 04 00 00 00 00 00 00 00 DE AD BE EF",
+      "decoded": {
+        "type": "binary",
+        "value": "3q2+7w=="
+      },
+      "target": "0.3"
+    },
+    {
+      "name": "binary_empty",
+      "description": "Fixed-length empty Binary",
+      "hex": "10 00 00 00 00 00 00 00 00",
+      "decoded": {
+        "type": "binary",
+        "value": ""
+      },
+      "target": "0.3"
+    },
+    {
+      "name": "string_hello",
+      "description": "Fixed-length String",
+      "hex": "11 05 00 00 00 00 00 00 00 68 65 6C 6C 6F",
+      "decoded": {
+        "type": "string",
+        "value": "hello"
+      },
+      "target": "0.3"
+    },
+    {
+      "name": "string_unicode",
+      "description": "Fixed-length String with multi-byte UTF-8",
+      "hex": "11 12 00 00 00 00 00 00 00 68 C3 A9 6C 6C 6F 20 E4 B8 96 E7 95 8C 20 F0 9F 98 80",
+      "decoded": {
+        "type": "string",
+        "value": "héllo 世界 😀"
+      },
+      "target": "0.3"
+    },
+    {
+      "name": "decimal",
+      "description": "Fixed-length Decimal",
+      "hex": "12 08 00 00 00 00 00 00 00 2D 33 2E 31 34 31 35 39",
+      "decoded": {
+        "type": "decimal",
+        "value": "-3.14159"
+      },
+      "target": "0.3"
+    },
+    {
+      "name": "uuid",
+      "description": "Fixed-length UUID (length 16 as 8 bytes)",
+      "hex": "13 10 00 00 00 00 00 00 00 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00",
+      "decoded": {
+        "type": "uuid",
+        "value": "550e8400-e29b-41d4-a716-446655440000"
+      },
+      "target": "0.3"
+    },
+    {
+      "name": "record",
+      "description": "A 0.3-era record: Object with fixed-length String, UUID, Binary and a Key-Value Array",
+      "hex": "80 02 69 64 13 10 00 00 00 00 00 00 00 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00 04 6E 61 6D 65 11 03 00 00 00 00 00 00 00 41 64 61 06 61 76 61 74 61 72 10 04 00 00 00 00 00 00 00 89 50 4E 47 06 73 63 6F 72 65 73 41 80 01 6B 11 04 00 00 00 00 00 00 00 6D 61 74 68 01 76 04 5A 00 00 00 00 00 00 00 00 FF 00",
+      "decoded": {
+        "type": "object",
+        "value": {
+          "id": {
+            "type": "uuid",
+            "value": "550e8400-e29b-41d4-a716-446655440000"
+          },
+          "name": {
+            "type": "string",
+            "value": "Ada"
+          },
+          "avatar": {
+            "type": "binary",
+            "value": "iVBORw=="
+          },
+          "scores": {
+            "type": "kvarray",
+            "value": [
+              {
+                "k": {
+                  "type": "string",
+                  "value": "math"
+                },
+                "v": {
+                  "type": "int64",
+                  "value": 90
+                }
+              }
+            ]
+          }
+        }
+      },
+      "canonical": false
+    },
+    {
+      "name": "mixed_forms",
+      "description": "Fixed-length and varuint forms in one Array decode identically",
+      "hex": "40 11 01 00 00 00 00 00 00 00 61 91 01 61 10 01 00 00 00 00 00 00 00 01 90 01 01 FF",
+      "decoded": {
+        "type": "array",
+        "value": [
+          {
+            "type": "string",
+            "value": "a"
+          },
+          {
+            "type": "string",
+            "value": "a"
+          },
+          {
+            "type": "binary",
+            "value": "AQ=="
+          },
+          {
+            "type": "binary",
+            "value": "AQ=="
+          }
+        ]
+      },
+      "canonical": false
+    }
+  ]
+}

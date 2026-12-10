@@ -5,7 +5,15 @@
 #![allow(clippy::approx_constant)] // 3.14 is a wire-format test value, not an approximation of PI
 
 use serde::{Deserialize, Serialize};
-use snowed::serde::{from_bytes, to_bytes, DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
+use snowed::serde::{from_bytes, to_bytes_with_options, DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
+use snowed::EncodeOptions;
+
+/// Serializes with the defaults (target 0.4) but no Document Header, so
+/// tests about a value's own bytes needn't skip `FE 01`. The header itself is
+/// tested in the `header` module.
+fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, snowed::serde::SerError> {
+    to_bytes_with_options(value, &EncodeOptions::new().write_header(false))
+}
 
 // ── Primitives ─────────────────────────────────────────────────────────────────
 
@@ -52,7 +60,7 @@ fn f64_roundtrip() {
 #[test]
 fn str_roundtrip() {
     let bytes = to_bytes("hello").unwrap();
-    assert_eq!(bytes[0], 0x11);
+    assert_eq!(bytes[0], 0x91);
     let v: String = from_bytes(&bytes).unwrap();
     assert_eq!(v, "hello");
 }
@@ -61,7 +69,7 @@ fn str_roundtrip() {
 fn bytes_roundtrip() {
     let input: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF];
     let bytes = to_bytes(serde_bytes::Bytes::new(input)).unwrap();
-    assert_eq!(bytes[0], 0x10);
+    assert_eq!(bytes[0], 0x90);
     let v: serde_bytes::ByteBuf = from_bytes(&bytes).unwrap();
     assert_eq!(v.as_slice(), input);
 }
@@ -174,7 +182,7 @@ enum Color {
 fn unit_variant_roundtrip() {
     for c in [Color::Red, Color::Green, Color::Blue] {
         let bytes = to_bytes(&c).unwrap();
-        assert_eq!(bytes[0], 0x11); // String
+        assert_eq!(bytes[0], 0x91); // String
         let back: Color = from_bytes(&bytes).unwrap();
         assert_eq!(back, c);
     }
@@ -250,7 +258,7 @@ impl<'de> Deserialize<'de> for SnowedDecimal {
 fn decimal_roundtrip() {
     let d = SnowedDecimal("3.14159".to_owned());
     let bytes = to_bytes(&d).unwrap();
-    assert_eq!(bytes[0], 0x12); // Decimal
+    assert_eq!(bytes[0], 0x92); // Decimal
     let back: SnowedDecimal = from_bytes(&bytes).unwrap();
     assert_eq!(back.0, "3.14159");
 }
@@ -293,7 +301,7 @@ fn uuid_roundtrip() {
     ];
     let u = SnowedUuid(uuid_bytes);
     let bytes = to_bytes(&u).unwrap();
-    assert_eq!(bytes[0], 0x13); // UUID
+    assert_eq!(bytes[0], 0x93); // UUID
     let back: SnowedUuid = from_bytes(&bytes).unwrap();
     assert_eq!(back.0, uuid_bytes);
 }
@@ -379,7 +387,7 @@ fn f32_roundtrip() {
 #[test]
 fn char_roundtrip() {
     let bytes = to_bytes(&'Z').unwrap();
-    assert_eq!(bytes[0], 0x11); // String
+    assert_eq!(bytes[0], 0x91); // String
     let v: char = from_bytes(&bytes).unwrap();
     assert_eq!(v, 'Z');
 }
@@ -387,7 +395,7 @@ fn char_roundtrip() {
 #[test]
 fn char_unicode_roundtrip() {
     let bytes = to_bytes(&'🌨').unwrap();
-    assert_eq!(bytes[0], 0x11);
+    assert_eq!(bytes[0], 0x91);
     let v: char = from_bytes(&bytes).unwrap();
     assert_eq!(v, '🌨');
 }
@@ -572,7 +580,7 @@ fn error_empty_field_key() {
 #[test]
 fn error_invalid_decimal() {
     for payload in ["abc", "1e5", ""] {
-        let mut bytes = vec![0x12u8];
+        let mut bytes = vec![0x92u8];
         bytes.push(payload.len() as u8); // varuint: one byte below 128
         bytes.extend_from_slice(payload.as_bytes());
         assert!(from_bytes::<SnowedDecimal>(&bytes).is_err(), "payload {payload:?}");
@@ -582,41 +590,41 @@ fn error_invalid_decimal() {
 #[test]
 fn error_length_near_int32_max() {
     // varuint 0x7FFFFFFF, far more than the input holds.
-    let bytes = [0x10u8, 0xFF, 0xFF, 0xFF, 0xFF, 0x07];
+    let bytes = [0x90u8, 0xFF, 0xFF, 0xFF, 0xFF, 0x07];
     assert!(from_bytes::<serde_bytes::ByteBuf>(&bytes).is_err());
 }
 
 #[test]
 fn varuint_lengths() {
     // Minimal varuint lengths on encode (§3.3).
-    assert_eq!(to_bytes(&"hello").unwrap(), [0x11, 0x05, b'h', b'e', b'l', b'l', b'o']);
+    assert_eq!(to_bytes(&"hello").unwrap(), [0x91, 0x05, b'h', b'e', b'l', b'l', b'o']);
     let long = "x".repeat(200);
     let bytes = to_bytes(&long).unwrap();
-    assert_eq!(&bytes[..3], &[0x11, 0xC8, 0x01]);
+    assert_eq!(&bytes[..3], &[0x91, 0xC8, 0x01]);
     assert_eq!(from_bytes::<String>(&bytes).unwrap(), long);
     let blob = serde_bytes::ByteBuf::from(vec![1u8; 16_384]);
     let bytes = to_bytes(&blob).unwrap();
-    assert_eq!(&bytes[..4], &[0x10, 0x80, 0x80, 0x01]);
+    assert_eq!(&bytes[..4], &[0x90, 0x80, 0x80, 0x01]);
     assert_eq!(from_bytes::<serde_bytes::ByteBuf>(&bytes).unwrap(), blob);
 }
 
 #[test]
 fn error_bad_varuint_lengths() {
     // Non-minimal.
-    assert!(from_bytes::<String>(&[0x11, 0x81, 0x00, b'a']).is_err());
-    assert!(from_bytes::<String>(&[0x11, 0x80, 0x00]).is_err());
-    assert!(from_bytes::<serde_bytes::ByteBuf>(&[0x10, 0x80, 0x00]).is_err());
+    assert!(from_bytes::<String>(&[0x91, 0x81, 0x00, b'a']).is_err());
+    assert!(from_bytes::<String>(&[0x91, 0x80, 0x00]).is_err());
+    assert!(from_bytes::<serde_bytes::ByteBuf>(&[0x90, 0x80, 0x00]).is_err());
     // Overflow.
-    let mut bytes = vec![0x10u8];
+    let mut bytes = vec![0x90u8];
     bytes.extend_from_slice(&[0xFF; 9]);
     bytes.push(0x02);
     assert!(from_bytes::<serde_bytes::ByteBuf>(&bytes).is_err());
     // Truncated.
-    assert!(from_bytes::<String>(&[0x11, 0x80]).is_err());
+    assert!(from_bytes::<String>(&[0x91, 0x80]).is_err());
     // Skipped values are checked too.
     #[derive(Debug, Deserialize)]
     struct Empty {}
-    assert!(from_bytes::<Empty>(&[0x80, 0x01, b'x', 0x10, 0x80, 0x00, 0x00]).is_err());
+    assert!(from_bytes::<Empty>(&[0x80, 0x01, b'x', 0x90, 0x80, 0x00, 0x00]).is_err());
 }
 
 fn nested_arrays(depth: usize) -> Vec<u8> {
@@ -773,7 +781,7 @@ fn serde_bytes_match_snowed_value_encode() {
     use std::collections::BTreeMap;
 
     let p = Point { x: 7, y: -3 };
-    let serde_bytes = to_bytes(&p).unwrap();
+    let serde_bytes = snowed::serde::to_bytes(&p).unwrap();
 
     let mut map = BTreeMap::new();
     map.insert("x".to_string(), SnowedValue::Int64(7));
@@ -1096,7 +1104,7 @@ mod kvarray {
     }
 
     fn string(s: &str) -> Vec<u8> {
-        let mut out = vec![0x11u8];
+        let mut out = vec![0x91u8];
         out.push(s.len() as u8); // varuint: one byte below 128
         out.extend_from_slice(s.as_bytes());
         out
@@ -1138,8 +1146,8 @@ mod kvarray {
         let bytes = round_trip(&m);
         assert_eq!(
             bytes,
-            hex("41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00 \
-                 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 FF")
+            hex("41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 91 03 6F 6E 65 00 \
+                 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 91 03 74 77 6F 00 FF")
         );
         // The dynamic decoder sees the same map.
         assert_eq!(
@@ -1379,7 +1387,7 @@ mod kvarray {
     fn serde_map_bytes_match_snowed_value_encode() {
         let m = BTreeMap::from([(1i64, true)]);
         let value = SnowedValue::KeyValueArray(vec![(SnowedValue::Int64(1), SnowedValue::Bool(true))]);
-        assert_eq!(to_bytes(&m).unwrap(), encode(&value).unwrap());
+        assert_eq!(snowed::serde::to_bytes(&m).unwrap(), encode(&value).unwrap());
     }
 
     #[test]
@@ -1414,5 +1422,389 @@ mod kvarray {
         let bytes = kv(&[pair(&string("a"), &int(1))]);
         let v: serde_json::Value = from_bytes(&bytes).unwrap();
         assert_eq!(v, serde_json::json!({"a": 1}));
+    }
+}
+
+// ── Spec 0.4: Binary-family forms, targets, Document Header ───────────────────
+
+mod format_0_4 {
+    use super::*;
+    use snowed::serde::{to_bytes as to_bytes_default, Deserializer, Serializer};
+    use snowed::{decode_prefix, EncodingTarget, SnowedValue, DEFAULT_MAX_DEPTH};
+    use std::collections::BTreeMap;
+
+    fn hex(s: &str) -> Vec<u8> {
+        s.split_whitespace().map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
+    }
+
+    fn fixed(ty: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![ty];
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn var(ty: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![ty, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn with_header(doc: &[u8]) -> Vec<u8> {
+        let mut out = hex("FE 01");
+        out.extend_from_slice(doc);
+        out
+    }
+
+    const U: [u8; 16] = [7; 16];
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Color {
+        Red,
+        Green,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Typed {
+        s: String,
+        #[serde(with = "serde_bytes")]
+        b: Vec<u8>,
+        u: SnowedUuid,
+        d: String,
+        c: Color,
+    }
+
+    /// `Typed` as an Object whose Binary-family values all use `form`
+    /// (`fixed` or `var`, with the matching base byte).
+    fn typed_bytes(form: fn(u8, &[u8]) -> Vec<u8>, base: u8) -> Vec<u8> {
+        let mut out = vec![0x80];
+        for (k, v) in [
+            ("s", form(base + 1, b"hi")),
+            ("b", form(base, &[1, 2])),
+            ("u", form(base + 3, &U)),
+            ("d", form(base + 2, b"2.5")),
+            ("c", form(base + 1, b"Red")),
+        ] {
+            out.push(1);
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&v);
+        }
+        out.push(0x00);
+        out
+    }
+
+    fn expected_typed() -> Typed {
+        Typed { s: "hi".into(), b: vec![1, 2], u: SnowedUuid(U), d: "2.5".into(), c: Color::Red }
+    }
+
+    #[test]
+    fn typed_decoding_reads_both_forms() {
+        assert_eq!(from_bytes::<Typed>(&typed_bytes(fixed, 0x10)).unwrap(), expected_typed());
+        assert_eq!(from_bytes::<Typed>(&typed_bytes(var, 0x90)).unwrap(), expected_typed());
+        // Each special type, in each form.
+        assert_eq!(from_bytes::<SnowedDecimal>(&fixed(0x12, b"1.5")).unwrap().0, "1.5");
+        assert_eq!(from_bytes::<SnowedDecimal>(&var(0x92, b"1.5")).unwrap().0, "1.5");
+        assert!(from_bytes::<SnowedDecimal>(&fixed(0x12, b"1e5")).is_err());
+        assert_eq!(from_bytes::<SnowedUuid>(&fixed(0x13, &U)).unwrap(), SnowedUuid(U));
+        assert_eq!(from_bytes::<SnowedUuid>(&var(0x93, &U)).unwrap(), SnowedUuid(U));
+        assert_eq!(from_bytes::<String>(&fixed(0x11, b"x")).unwrap(), "x");
+        assert_eq!(from_bytes::<serde_bytes::ByteBuf>(&fixed(0x10, b"x")).unwrap().as_slice(), b"x");
+        assert_eq!(from_bytes::<serde_bytes::ByteBuf>(&var(0x94, b"x")).unwrap().as_slice(), b"x");
+        assert_eq!(from_bytes::<Color>(&fixed(0x11, b"Green")).unwrap(), Color::Green);
+        // UUIDs must be exactly 16 bytes in either form.
+        assert!(from_bytes::<SnowedUuid>(&fixed(0x13, &[0; 15])).is_err());
+        assert!(from_bytes::<SnowedUuid>(&var(0x93, &[0; 17])).is_err());
+    }
+
+    #[test]
+    fn typed_decoding_reads_mixed_forms() {
+        let doc = hex("40 11 01 00 00 00 00 00 00 00 61 91 01 62 FF");
+        assert_eq!(from_bytes::<Vec<String>>(&doc).unwrap(), ["a", "b"]);
+        // A record read from a String-keyed Key-Value Array, keys in both forms.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct R {
+            a: i64,
+            b: i64,
+        }
+        let mut kv = vec![0x41];
+        for (key, n) in [(fixed(0x11, b"a"), 1u8), (var(0x91, b"b"), 2)] {
+            kv.extend_from_slice(&[0x80, 0x01, b'k']);
+            kv.extend_from_slice(&key);
+            kv.extend_from_slice(&[0x01, b'v', 0x04, n, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+        }
+        kv.push(0xFF);
+        assert_eq!(from_bytes::<R>(&kv).unwrap(), R { a: 1, b: 2 });
+        // A map with the same String key in both forms has a duplicate key.
+        let mut dup = vec![0x41];
+        for key in [fixed(0x11, b"a"), var(0x91, b"a")] {
+            dup.extend_from_slice(&[0x80, 0x01, b'k']);
+            dup.extend_from_slice(&key);
+            dup.extend_from_slice(&[0x01, b'v', 0x00, 0x00]);
+        }
+        dup.push(0xFF);
+        assert!(from_bytes::<BTreeMap<String, ()>>(&dup).is_err());
+    }
+
+    #[test]
+    fn deserialize_any_reads_both_forms() {
+        let doc = hex("40 11 01 00 00 00 00 00 00 00 61 91 01 62 FF");
+        let v: serde_json::Value = from_bytes(&doc).unwrap();
+        assert_eq!(v, serde_json::json!(["a", "b"]));
+    }
+
+    // ── Encoding ─────────────────────────────────────────────────────────────
+
+    #[derive(Serialize)]
+    struct All {
+        s: &'static str,
+        #[serde(with = "serde_bytes")]
+        b: Vec<u8>,
+        u: SnowedUuid,
+        d: SnowedDecimal,
+        t: SnowedDateTime,
+        m: BTreeMap<String, SnowedUuid>,
+    }
+
+    fn all() -> All {
+        All {
+            s: "hi",
+            b: vec![1],
+            u: SnowedUuid(U),
+            d: SnowedDecimal("1.50".into()),
+            t: SnowedDateTime(0.0),
+            m: BTreeMap::from([("k".to_string(), SnowedUuid(U))]),
+        }
+    }
+
+    fn all_bytes(form: fn(u8, &[u8]) -> Vec<u8>, base: u8) -> Vec<u8> {
+        let mut out = vec![0x80];
+        let mut field = |k: u8, v: &[u8]| {
+            out.extend_from_slice(&[0x01, k]);
+            out.extend_from_slice(v);
+        };
+        field(b's', &form(base + 1, b"hi"));
+        field(b'b', &form(base, &[1]));
+        field(b'u', &form(base + 3, &U));
+        field(b'd', &form(base + 2, b"1.5"));
+        field(b't', &hex("09 00 00 00 00 00 00 00 00"));
+        let mut m = vec![0x41, 0x80, 0x01, b'k'];
+        m.extend(form(base + 1, b"k"));
+        m.extend_from_slice(&[0x01, b'v']);
+        m.extend(form(base + 3, &U));
+        m.extend_from_slice(&[0x00, 0xFF]);
+        field(b'm', &m);
+        out.push(0x00);
+        out
+    }
+
+    #[test]
+    fn default_output_has_header_and_varuint_forms() {
+        assert_eq!(to_bytes_default(&all()).unwrap(), with_header(&all_bytes(var, 0x90)));
+        assert_eq!(to_bytes_default("hi").unwrap(), hex("FE 01 91 02 68 69"));
+        assert_eq!(to_bytes_default(&SnowedUuid(U)).unwrap(), with_header(&var(0x93, &U)));
+        assert_eq!(to_bytes_default(&SnowedDateTime(0.0)).unwrap(), hex("FE 01 09 00 00 00 00 00 00 00 00"));
+        assert_eq!(to_bytes_default(&None::<u8>).unwrap(), hex("FE 01 00"));
+        assert_eq!(to_bytes_default(&Some(true)).unwrap(), hex("FE 01 03"));
+    }
+
+    #[test]
+    fn header_suppressed() {
+        let bare = EncodeOptions::new().write_header(false);
+        assert_eq!(to_bytes_with_options(&all(), &bare).unwrap(), all_bytes(var, 0x90));
+        assert_eq!(to_bytes_with_options(&SnowedUuid(U), &bare).unwrap(), var(0x93, &U));
+    }
+
+    #[test]
+    fn target_0_3_output() {
+        let legacy = EncodeOptions::new().target(EncodingTarget::V0_3);
+        assert_eq!(to_bytes_with_options(&all(), &legacy).unwrap(), all_bytes(fixed, 0x10));
+        assert_eq!(to_bytes_with_options(&all(), &legacy.write_header(true)).unwrap(), all_bytes(fixed, 0x10));
+        assert_eq!(to_bytes_with_options(&SnowedUuid(U), &legacy).unwrap(), fixed(0x13, &U));
+        assert_eq!(to_bytes_with_options(&SnowedDecimal("-0.0".into()), &legacy).unwrap(), fixed(0x12, b"0"));
+        // And it reads back.
+        let bytes = to_bytes_with_options(&all(), &legacy).unwrap();
+        let v = snowed::decode(&bytes).unwrap();
+        let SnowedValue::Object(o) = v else { panic!() };
+        assert_eq!(o["u"], SnowedValue::Uuid(U));
+    }
+
+    #[test]
+    fn special_types_write_one_header() {
+        // A UUID/Decimal/DateTime at the root, nested, and as a map key or
+        // value is serialized through a separate buffer; none adds a header.
+        let nested = vec![(SnowedUuid(U), SnowedDecimal("1".into()))];
+        let bytes = to_bytes_default(&nested).unwrap();
+        assert_eq!(&bytes[..2], &[0xFE, 0x01]);
+        assert!(!bytes[2..].windows(2).any(|w| w == [0xFE, 0x01]), "{bytes:02X?}");
+        let map = BTreeMap::from([(SnowedUuid(U), vec![SnowedUuid(U)])]);
+        let bytes = to_bytes_default(&map).unwrap();
+        let bare = to_bytes_with_options(&map, &EncodeOptions::new().write_header(false)).unwrap();
+        assert_eq!(bytes, with_header(&bare));
+        assert!(snowed::decode(&bytes).is_ok());
+    }
+
+    #[test]
+    fn serializer_writes_a_header_per_root_value() {
+        let mut ser = Serializer::new();
+        1u8.serialize(&mut ser).unwrap();
+        "two".serialize(&mut ser).unwrap();
+        vec![SnowedUuid(U)].serialize(&mut ser).unwrap();
+        let stream = ser.into_bytes();
+        let mut expected = hex("FE 01 05 01 00 00 00 00 00 00 00 FE 01 91 03 74 77 6F FE 01 40");
+        expected.extend(var(0x93, &U));
+        expected.push(0xFF);
+        assert_eq!(stream, expected);
+
+        // Read back value by value, each with its header.
+        let mut de = Deserializer::new(&stream);
+        assert_eq!(u8::deserialize(&mut de).unwrap(), 1);
+        assert_eq!(de.header_revision(), Some(1));
+        let mut de = Deserializer::new(de.remaining());
+        assert_eq!(String::deserialize(&mut de).unwrap(), "two");
+        let mut de = Deserializer::new(de.remaining());
+        assert_eq!(Vec::<SnowedUuid>::deserialize(&mut de).unwrap(), [SnowedUuid(U)]);
+        assert!(de.remaining().is_empty());
+
+        // The value-level reader sees the same stream.
+        let (first, used) = decode_prefix(&stream, DEFAULT_MAX_DEPTH).unwrap();
+        assert_eq!((first.revision, first.value), (Some(1), SnowedValue::UInt64(1)));
+        assert_eq!(used, 11);
+    }
+
+    #[test]
+    fn serializer_with_options() {
+        let mut ser = Serializer::with_options(EncodeOptions::new().target(EncodingTarget::V0_3));
+        "a".serialize(&mut ser).unwrap();
+        "b".serialize(&mut ser).unwrap();
+        let mut expected = fixed(0x11, b"a");
+        expected.extend(fixed(0x11, b"b"));
+        assert_eq!(ser.into_bytes(), expected);
+    }
+
+    // ── Decoding the header ───────────────────────────────────────────────────
+
+    #[test]
+    fn header_revisions_are_accepted() {
+        for (rev, h) in [(0u64, "FE 00"), (1, "FE 01"), (2, "FE 02"), (128, "FE 80 01")] {
+            let mut doc = hex(h);
+            doc.extend(var(0x91, b"hi"));
+            assert_eq!(from_bytes::<String>(&doc).unwrap(), "hi", "{h}");
+            let mut de = Deserializer::new(&doc);
+            assert_eq!(de.header_revision(), None);
+            assert_eq!(String::deserialize(&mut de).unwrap(), "hi");
+            assert_eq!(de.header_revision(), Some(rev));
+        }
+        let mut de = Deserializer::new(&[0x03]);
+        assert!(bool::deserialize(&mut de).unwrap());
+        assert_eq!(de.header_revision(), None);
+    }
+
+    #[test]
+    fn header_before_every_kind_of_root() {
+        assert_eq!(from_bytes::<Option<u8>>(&hex("FE 01 00")).unwrap(), None);
+        assert_eq!(from_bytes::<Option<u8>>(&hex("FE 01 05 07 00 00 00 00 00 00 00")).unwrap(), Some(7));
+        assert_eq!(from_bytes::<()>(&hex("FE 01 00")).unwrap(), ());
+        assert!(from_bytes::<bool>(&hex("FE 01 03")).unwrap());
+        assert_eq!(from_bytes::<Color>(&with_header(&var(0x91, b"Red"))).unwrap(), Color::Red);
+        assert_eq!(from_bytes::<SnowedUuid>(&with_header(&var(0x93, &U))).unwrap(), SnowedUuid(U));
+        assert_eq!(from_bytes::<Typed>(&with_header(&typed_bytes(var, 0x90))).unwrap(), expected_typed());
+        assert!(from_bytes::<serde::de::IgnoredAny>(&hex("FE 01 40 FF")).is_ok());
+        let v: serde_json::Value = from_bytes(&hex("FE 01 91 01 61")).unwrap();
+        assert_eq!(v, serde_json::json!("a"));
+    }
+
+    #[test]
+    fn header_errors() {
+        // A second header, nested headers, a header with no value, bad revisions.
+        assert!(from_bytes::<u8>(&hex("FE 01 FE 01 05 01 00 00 00 00 00 00 00")).is_err());
+        assert!(from_bytes::<Option<u8>>(&hex("FE 01 FE 01 00")).is_err());
+        assert!(from_bytes::<serde_json::Value>(&hex("FE 01 FE 01 00")).is_err());
+        assert!(from_bytes::<Vec<u8>>(&hex("40 FE 01 FF")).is_err());
+        assert!(from_bytes::<Vec<serde_json::Value>>(&hex("FE 01 40 FE 01 00 FF")).is_err());
+        assert!(from_bytes::<serde_json::Value>(&hex("80 01 61 FE 01 00 00")).is_err());
+        assert!(from_bytes::<BTreeMap<String, ()>>(&hex("41 80 01 6B FE 01 91 00 01 76 00 00 FF")).is_err());
+        assert!(from_bytes::<()>(&hex("FE 01")).is_err());
+        assert!(from_bytes::<()>(&hex("FE 80 00 00")).is_err());
+        assert!(from_bytes::<()>(&hex("FE 80")).is_err());
+        assert!(from_bytes::<()>(&hex("FE 01 00 00")).is_err()); // trailing bytes
+    }
+
+    // ── Reserved type bytes (§4.5) ───────────────────────────────────────────
+
+    #[test]
+    fn reserved_bytes_are_rejected() {
+        #[derive(Debug, Deserialize)]
+        struct Known {
+            #[allow(dead_code)]
+            a: Option<i64>,
+        }
+        for b in [0xB0u8, 0xC0, 0xDF, 0xE0, 0xEF, 0xF0, 0xFD] {
+            let payload = [b, 0, 0, 0, 0, 0, 0, 0, 0];
+            // At the root, for every kind of target type.
+            assert!(from_bytes::<serde_json::Value>(&payload).is_err(), "0x{b:02X}");
+            assert!(from_bytes::<Known>(&payload).is_err(), "0x{b:02X}");
+            assert!(from_bytes::<BTreeMap<String, i64>>(&payload).is_err(), "0x{b:02X}");
+            assert!(from_bytes::<serde::de::IgnoredAny>(&payload).is_err(), "0x{b:02X}");
+            assert!(from_bytes::<Option<i64>>(&payload).is_err(), "0x{b:02X}");
+            assert!(from_bytes::<serde_bytes::ByteBuf>(&payload).is_err(), "0x{b:02X}");
+            // As an array element and as a known field's value.
+            let mut arr = vec![0x40];
+            arr.extend_from_slice(&payload);
+            arr.push(0xFF);
+            assert!(from_bytes::<Vec<serde_json::Value>>(&arr).is_err(), "0x{b:02X}");
+            let mut known = vec![0x80, 0x01, b'a'];
+            known.extend_from_slice(&payload);
+            known.push(0x00);
+            assert!(from_bytes::<Known>(&known).is_err(), "0x{b:02X}");
+            // In an unknown field being skipped, directly and nested.
+            let mut unknown = vec![0x80, 0x01, b'z'];
+            unknown.extend_from_slice(&payload);
+            unknown.push(0x00);
+            assert!(from_bytes::<Known>(&unknown).is_err(), "0x{b:02X}");
+            let mut deep = vec![0x80, 0x01, b'z', 0x40, 0x80, 0x01, b'q'];
+            deep.extend_from_slice(&payload);
+            deep.extend_from_slice(&[0x00, 0xFF, 0x00]);
+            assert!(from_bytes::<Known>(&deep).is_err(), "0x{b:02X}");
+        }
+        // 0xFE in a skipped field is an error too.
+        assert!(from_bytes::<Known>(&hex("80 01 7A FE 01 00 00")).is_err());
+    }
+
+    #[test]
+    fn skipping_unknown_fields_handles_every_form() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Known {
+            a: i64,
+        }
+        let mut doc = vec![0x80];
+        let mut field = |k: u8, v: &[u8]| {
+            doc.extend_from_slice(&[0x01, k]);
+            doc.extend_from_slice(v);
+        };
+        field(b'b', &[0x03]); // Bool: no payload
+        field(b'c', &[0x02]);
+        field(b'f', &fixed(0x10, b"xyz"));
+        field(b'g', &fixed(0x13, &U));
+        field(b'h', &var(0x91, b"xyz"));
+        field(b'i', &var(0x94, b"vec"));
+        field(b'j', &fixed(0x3F, b""));
+        field(b'k', &hex("81 01 6E 90 00 00")); // Object subtype 0x81
+        field(b'a', &hex("04 2A 00 00 00 00 00 00 00"));
+        doc.push(0x00);
+        assert_eq!(from_bytes::<Known>(&doc).unwrap(), Known { a: 42 });
+        // A skipped UUID of the wrong length is still an error.
+        assert!(from_bytes::<Known>(&[&[0x80, 0x01, b'u'][..], &fixed(0x13, &[0; 3]), &[0x00]].concat()).is_err());
+    }
+
+    #[test]
+    fn high_key_lengths_still_decode() {
+        for len in [0x90usize, 0xC0, 0xFE] {
+            let key = "k".repeat(len);
+            let mut doc = vec![0x80, len as u8];
+            doc.extend_from_slice(key.as_bytes());
+            doc.extend_from_slice(&[0x03, 0x00]);
+            let m: BTreeMap<String, bool> = from_bytes(&doc).unwrap();
+            assert_eq!(m, BTreeMap::from([(key, true)]), "length {len}");
+        }
     }
 }

@@ -1,7 +1,8 @@
 namespace Snowed.Internal;
 
 /// <summary>
-/// Minimal unsigned LEB128 (<c>varuint</c>, spec §3.3), used for Binary-family length fields.
+/// Minimal unsigned LEB128 (<c>varuint</c>, spec §3.3), used for the lengths of the
+/// varuint Binary family (0x90–0xAF, §5.7) and the Document Header revision (§7.3).
 /// 7 bits per byte, least significant group first, high bit set on every byte but the last.
 /// </summary>
 internal static class VarUInt
@@ -42,15 +43,15 @@ internal static class VarUInt
         for (int i = 0; ; i++)
         {
             if (pos >= data.Length)
-                throw new SnowedException("Unexpected end of Snowed data in varuint length (§3.3)");
+                throw new SnowedException("Unexpected end of Snowed data in varuint (§3.3)");
             byte b = data[pos++];
             if (i == MaxLength - 1 && b > 0x01)
-                throw new SnowedException("varuint length overflows 64 bits (§3.3)");
+                throw new SnowedException("varuint overflows 64 bits (§3.3)");
             value |= (ulong)(b & 0x7F) << (7 * i);
             if ((b & 0x80) == 0)
             {
                 if (b == 0 && i > 0)
-                    throw new SnowedException("Non-minimal varuint length encoding (§3.3)");
+                    throw new SnowedException("Non-minimal varuint encoding (§3.3)");
                 return value;
             }
         }

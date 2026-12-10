@@ -10,9 +10,13 @@ import kotlinx.serialization.encoding.Encoder
 /**
  * A type-erased value in the Snowed binary format.
  *
- * Covers every type defined in the Snowed spec v0.4.0-draft. Use [SnowedFormat]
- * to encode and decode typed values; use this class when the document structure
- * is not known at compile time.
+ * Covers every type defined in the Snowed spec v0.4.0-draft. 0x94, set aside for Vector (planned for
+ * 0.5), decodes as [Binary]. Use [SnowedFormat] to encode and decode typed
+ * values; use this class when the document structure is not known at compile time.
+ *
+ * The Binary-family types each have two wire forms (§5.7.1): 0x90–0x93 with a varuint length
+ * and the 0.3 form 0x10–0x13 with an 8-byte length. Both decode to the same value; which one
+ * is written depends on [SnowedConfiguration.target].
  */
 @Serializable(with = SnowedValueSerializer::class)
 sealed class SnowedValue {
@@ -37,8 +41,9 @@ sealed class SnowedValue {
     data class DateTime(val millisSinceEpoch: Double) : SnowedValue()
 
     /**
-     * Raw binary payload (0x10). Immutable: the constructor copies its argument and [bytes]
-     * returns a copy. Use [size] to check the length without copying.
+     * Raw binary payload (0x90; 0x10 in the fixed-length form, §5.7.1). Immutable: the
+     * constructor copies its argument and [bytes] returns a copy. Use [size] to check the
+     * length without copying.
      */
     class Binary private constructor(internal val data: ByteArray, @Suppress("UNUSED_PARAMETER") owned: Boolean) : SnowedValue() {
         constructor(bytes: ByteArray) : this(bytes.copyOf(), true)
@@ -60,11 +65,11 @@ sealed class SnowedValue {
         }
     }
 
-    /** UTF-8 string (0x11) */
+    /** UTF-8 string (0x91, or 0x11) */
     data class Str(val value: String) : SnowedValue()
 
     /**
-     * Arbitrary-precision decimal (0x12), held as its canonical string (§5.9): `"1.5"`, not
+     * Arbitrary-precision decimal (0x92, or 0x12), held as its canonical string (§5.9): `"1.5"`, not
      * `"1.50"`. Use `SnowedDecimal.parse` to canonicalize other valid decimal text first.
      */
     data class Decimal(val value: String) : SnowedValue() {
@@ -73,7 +78,7 @@ sealed class SnowedValue {
         }
     }
 
-    /** UUID (0x13), exactly 16 bytes in RFC 4122 byte order. */
+    /** UUID (0x93, or 0x13), exactly 16 bytes in RFC 4122 byte order. */
     data class Uuid(val uuid: SnowedUuid) : SnowedValue() {
         constructor(bytes: ByteArray) : this(SnowedUuid(bytes))
 

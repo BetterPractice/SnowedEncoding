@@ -42,6 +42,30 @@ Stream overloads exist for both directions, including `SerializeAsync` and `Dese
 
 `SnowedSerializerOptions` controls naming policy, converters, how unknown fields and duplicate keys are handled, and `MaxDepth` (default 64), the maximum nesting of Arrays and Objects. `MaxDepth` applies to encoding as well as decoding, so `Serialize` and `Encode` throw `SnowedException` rather than write a document that `Deserialize` with the same options would reject. Custom types implement `SnowedConverter<T>`.
 
+## Format version and Document Header
+
+By default the serializer writes format 0.4: every document starts with a Document Header, `FE 01` (spec §7.3), and Binary, String, Decimal and UUID values are written as 0x90–0x93 with a varuint length. Two options in `SnowedSerializerOptions` change this:
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `EncodingTarget` | `SnowedEncodingTarget.Version0_4` | `Version0_3` writes Binary, String, Decimal and UUID as 0x10–0x13 with a fixed 8-byte little-endian length and never writes a header, for readers that only know 0.3. Setting a value that isn't a defined `SnowedEncodingTarget` throws `ArgumentOutOfRangeException`. |
+| `SuppressDocumentHeader` | `false` | `true` omits the header from 0.4 output. |
+
+```csharp
+// For services that haven't been upgraded yet: parsers for 0.3 misread 0.4 data.
+var legacy = new SnowedSerializerOptions { EncodingTarget = SnowedEncodingTarget.Version0_3 };
+byte[] bytes = SnowedSerializer.Serialize(patient, legacy);
+
+// 0.4 without the 2-byte header, e.g. for many small values in a column you already version.
+var bare = new SnowedSerializerOptions { SuppressDocumentHeader = true };
+
+ulong? revision = SnowedSerializer.ReadDocumentRevision(bytes);   // 1 for 0.4, null if no header
+```
+
+These options affect encoding only. Decoding always accepts both Binary-family forms (0x10–0x13 fixed-length and 0x90–0x93 varuint, in any mix within one document) and a document with or without a header. A header is read only before the root value, and any revision is accepted, since it never changes how a document is parsed. Every top-level value the serializer writes gets its own header, including each of several values written one after another to a stream. Converters return `SnowedValue` trees, not bytes, so a nested value never carries a header of its own.
+
+The decoder rejects bytes that are never values: the reserved range 0xB0–0xFD and 0xFE anywhere but before the root. These fail wherever a value is expected, including inside a field the target type doesn't have, because their layout is unknown and they can't be skipped. Other unknown type bytes round down to their base type (spec §4.4), so 0x14 and 0x95 decode as Binary. 0x94 is set aside for Vector, planned for 0.5; in 0.4 it decodes as Binary. In Object key-length position, bytes 0x90–0xFF are ordinary key lengths.
+
 ## Maps and records
 
 A class or struct is a **record** and is written as an Object (0x80), one key per property. A dictionary is a **map** and is written as a Key-Value Array (0x41, spec §5.11.1), whatever its key type, including `string`. Any type implementing `IDictionary<TKey, TValue>`, `IReadOnlyDictionary<TKey, TValue>` or `IDictionary` is a map. Pairs are written in the dictionary's enumeration order.

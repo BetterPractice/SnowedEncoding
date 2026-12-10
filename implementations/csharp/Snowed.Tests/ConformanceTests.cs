@@ -11,7 +11,8 @@ namespace Snowed.Tests;
 /// </summary>
 public class ConformanceTests
 {
-    private sealed record VectorCase(string Id, string Hex, JsonElement? Decoded, bool Error, bool Canonical);
+    private sealed record VectorCase(string Id, string Hex, JsonElement? Decoded, bool Error, bool Canonical,
+                                     SnowedEncodingTarget Target, bool Header);
 
     private static readonly Lazy<IReadOnlyDictionary<string, VectorCase>> Cases = new(LoadAllCases);
 
@@ -44,7 +45,14 @@ public class ConformanceTests
         var decoded = SnowedSerializer.DeserializeValue(bytes);
         AssertMatches(decoded, expected, "$", id, "decode");
 
-        var reencoded = SnowedSerializer.Encode(decoded);
+        // The canonical check re-encodes with the case's target, and with the Document Header
+        // suppressed unless the case says it has one.
+        var encodeOptions = new SnowedSerializerOptions
+        {
+            EncodingTarget = c.Target,
+            SuppressDocumentHeader = !c.Header,
+        };
+        var reencoded = SnowedSerializer.Encode(decoded, encodeOptions);
         AssertMatches(SnowedSerializer.DeserializeValue(reencoded), expected, "$", id, "round-trip");
 
         if (c.Canonical)
@@ -203,7 +211,14 @@ public class ConformanceTests
                 var error = c.TryGetProperty("error", out var e) && e.GetBoolean();
                 var canonical = !c.TryGetProperty("canonical", out var k) || k.GetBoolean();
                 JsonElement? decoded = c.TryGetProperty("decoded", out var d) ? d.Clone() : null;
-                result.Add(id, new VectorCase(id, c.GetProperty("hex").GetString()!, decoded, error, canonical));
+                var target = !c.TryGetProperty("target", out var t) ? SnowedEncodingTarget.Version0_4 : t.GetString() switch
+                {
+                    "0.4" => SnowedEncodingTarget.Version0_4,
+                    "0.3" => SnowedEncodingTarget.Version0_3,
+                    var other => throw new InvalidOperationException($"{id}: unknown target '{other}'"),
+                };
+                var header = c.TryGetProperty("header", out var h) && h.GetBoolean();
+                result.Add(id, new VectorCase(id, c.GetProperty("hex").GetString()!, decoded, error, canonical, target, header));
             }
         }
         return result;

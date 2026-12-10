@@ -1,5 +1,7 @@
 /// Minimal unsigned LEB128 ("varuint", spec §3.3) — the length field of the
-/// Binary family (Binary, String, Decimal, UUID and unknown 0x14–0x3F).
+/// varuint Binary family (0x90–0xAF: Binary, String, Decimal, UUID and unknown
+/// subtypes) and the Document Header revision (§7.3). The fixed-length family
+/// (0x10–0x3F) uses an 8-byte little-endian length instead.
 ///
 /// 7 bits per byte, least significant group first; the high bit (0x80) is set
 /// on every byte except the last. A `UInt64` takes 1 to 10 bytes.

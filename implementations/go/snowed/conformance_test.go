@@ -32,6 +32,8 @@ type conformanceCase struct {
 	Decoded     json.RawMessage `json:"decoded"`
 	Error       bool            `json:"error"`
 	Canonical   *bool           `json:"canonical"`
+	Target      string          `json:"target"` // default "0.4"
+	Header      bool            `json:"header"` // default false
 }
 
 // expectedValue is a decoded-value object: {"type": "...", "value": ...}.
@@ -132,8 +134,23 @@ func runConformanceCase(t *testing.T, suiteName string, c conformanceCase) {
 		t.Fatalf("%s: decoded mismatch: %v", id, err)
 	}
 
-	// 2. Semantic round-trip.
-	reencoded, err := snowed.Marshal(got)
+	// 2. Semantic round-trip, encoded with the case's target and header.
+	version := c.Target
+	if version == "" {
+		version = "0.4"
+	}
+	target, err := snowed.ParseTarget(version)
+	if err != nil {
+		t.Fatalf("%s: bad target in vector: %v", id, err)
+	}
+	var out bytes.Buffer
+	enc := snowed.NewEncoder(&out)
+	if err := enc.SetTarget(target); err != nil {
+		t.Fatalf("%s: SetTarget: %v", id, err)
+	}
+	enc.SetSuppressHeader(!c.Header)
+	err = enc.Encode(got)
+	reencoded := out.Bytes()
 	if err != nil {
 		t.Fatalf("%s: re-encode failed: %v", id, err)
 	}

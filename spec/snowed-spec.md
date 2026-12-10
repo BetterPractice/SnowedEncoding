@@ -16,7 +16,8 @@ Snowed is a self-describing binary data serialization format designed for encodi
 - **Self-describing** — No external schema is required. Type information is embedded in the encoding.
 - **Native DateTime** — A dedicated DateTime type eliminates the fragile convention of encoding dates as strings.
 - **Streaming-friendly** — A complete value can be read from a stream without prior knowledge of total document length.
-- **Forward-compatible** — Parsers encountering unknown type bytes degrade gracefully by treating them as their nearest known base type.
+- **Forward-compatible** — Parsers encountering unknown type bytes degrade gracefully by treating them as their nearest known base type. Blocks of type bytes are reserved for future layouts (§4.5).
+- **Backward-compatible** — Decoders read data written to earlier versions of this specification, and encoders can target an earlier version (§7.4).
 - **Zero dependencies** — Implementations require only the host language's standard library.
 
 ---
@@ -37,7 +38,7 @@ Byte sequences in this document are written as space-separated hexadecimal value
 
 ### 3.3 Variable-Length Integers (ULEB128)
 
-Length fields of the Binary family (§5.7–5.10) are **unsigned LEB128** integers, written `varuint` in this document.
+The length field of the varuint Binary family (0x90–0xAF, §5.7) and the Document Header revision (§7.3) are **unsigned LEB128** integers, written `varuint` in this document.
 
 The value is split into 7-bit groups, least significant group first. Each group is written as one byte: the low 7 bits hold the group, and the high bit (`0x80`) is set on every byte except the last.
 
@@ -93,36 +94,46 @@ Every Snowed value begins with a single **type indicator byte** that identifies 
 | 5       | 0x05 | UInt64        | Subtype of Int64   |
 | 8       | 0x08 | Float64       | Base type          |
 | 9       | 0x09 | DateTime      | Subtype of Float64 |
-| 16      | 0x10 | Binary        | Base type          |
-| 17      | 0x11 | String        | Subtype of Binary  |
-| 18      | 0x12 | Decimal       | Subtype of Binary  |
-| 19      | 0x13 | UUID          | Subtype of Binary  |
+| 16      | 0x10 | Binary (fixed length) | Base type — legacy (§5.7) |
+| 17      | 0x11 | String (fixed length) | Subtype of Binary (fixed length) — legacy |
+| 18      | 0x12 | Decimal (fixed length) | Subtype of Binary (fixed length) — legacy |
+| 19      | 0x13 | UUID (fixed length) | Subtype of Binary (fixed length) — legacy |
 | 64      | 0x40 | Array         | Base type          |
 | 65      | 0x41 | Key-Value Array | Subtype of Array |
 | 128     | 0x80 | Object        | Base type          |
+| 144     | 0x90 | Binary        | Base type          |
+| 145     | 0x91 | String        | Subtype of Binary  |
+| 146     | 0x92 | Decimal       | Subtype of Binary  |
+| 147     | 0x93 | UUID          | Subtype of Binary  |
+| 148     | 0x94 | *Vector*      | Set aside for 0.5 (§5.14); read as Binary in 0.4 |
+| 176–253 | 0xB0–0xFD | *Reserved* | Decode error (§4.5) |
+| 254     | 0xFE | Document Header | Metadata before the root value only; decode error elsewhere (§7.3) |
 | 255     | 0xFF | Sentinel      | Base type          |
 
 ### 4.3 Base Types and Subtype Ranges
 
-A **base type** defines a **parsing layout** — how many bytes to read and how to interpret them. Every type indicator byte belongs to exactly one base type's range. Defined subtypes (such as DateTime and String) share their base type's binary layout; they extend or constrain its semantics.
+A **base type** defines a **parsing layout** — how many bytes to read and how to interpret them. Every type indicator byte below 0xB0 belongs to exactly one base type's range. Defined subtypes (such as DateTime and String) share their base type's binary layout; they extend or constrain its semantics.
 
 | Base Type | Hex  | Range         | Layout                                     |
 |-----------|------|---------------|--------------------------------------------|
 | Null      | 0x00 | 0x00–0x03     | 1 byte (type indicator only)               |
 | Int64     | 0x04 | 0x04–0x07     | 1-byte indicator + 8 bytes (integer)       |
 | Float64   | 0x08 | 0x08–0x0F     | 1-byte indicator + 8 bytes (IEEE 754)      |
-| Binary    | 0x10 | 0x10–0x3F     | 1-byte indicator + varuint length + N bytes |
+| Binary (fixed length) | 0x10 | 0x10–0x3F | 1-byte indicator + 8-byte length + N bytes (legacy) |
 | Array     | 0x40 | 0x40–0x7F     | 1-byte indicator + elements + Sentinel     |
-| Object    | 0x80 | 0x80–0xFE     | 1-byte indicator + key-value pairs + terminator |
+| Object    | 0x80 | 0x80–0x8F     | 1-byte indicator + key-value pairs + terminator |
+| Binary    | 0x90 | 0x90–0xAF     | 1-byte indicator + varuint length + N bytes |
 | Sentinel  | 0xFF | 0xFF          | 1 byte (type indicator only)               |
+
+The remaining bytes belong to no base type: 0xB0–0xFD are reserved (§4.5), and 0xFE is the Document Header (§7.3).
 
 > **Note on Booleans:** Boolean False (0x02) and Boolean True (0x03) fall within the Null base range (0x00–0x03) but are fully specified single-byte values. A compliant parser handles them explicitly before applying the base-type round-down rule.
 
 ### 4.4 Forward Compatibility
 
-When a parser encounters a type indicator byte that is **not** in the defined type table (§4.2), it **rounds down to the nearest base type** and parses the value using that base type's layout. The value is returned typed as the base type.
+When a parser encounters a type indicator byte below 0xB0 that is **not** in the defined type table (§4.2), it **rounds down to the nearest base type** and parses the value using that base type's layout. The value is returned typed as the base type.
 
-**Algorithm:** Given an unknown type byte X, the applicable base type B is the largest value in `{0x00, 0x04, 0x08, 0x10, 0x40, 0x80, 0xFF}` such that B ≤ X.
+**Algorithm:** Given an unknown type byte X below 0xB0, the applicable base type B is the largest value in `{0x00, 0x04, 0x08, 0x10, 0x40, 0x80, 0x90}` such that B ≤ X. Bytes from 0xB0 up are never rounded down (§4.5).
 
 **Examples:**
 
@@ -131,11 +142,26 @@ When a parser encounters a type indicator byte that is **not** in the defined ty
 | 0x01 | Null (0x00) | Single byte; return Null |
 | 0x06 | Int64 (0x04) | Read 8 bytes; return as Int64 |
 | 0x0A | Float64 (0x08) | Read 8 bytes; return as Float64 |
-| 0x14 | Binary (0x10) | Read varuint length, then that many bytes; return as Binary |
+| 0x14 | Binary, fixed length (0x10) | Read 8-byte length, then that many bytes; return as Binary |
 | 0x42 | Array (0x40) | Read elements until Sentinel; return as Array |
-| 0xC0 | Object (0x80) | Read key-value pairs until terminator; return as Object |
+| 0x81 | Object (0x80) | Read key-value pairs until terminator; return as Object |
+| 0x95 | Binary (0x90) | Read varuint length, then that many bytes; return as Binary |
+| 0xC0 | *None* — reserved | Decode error (§4.5) |
 
-**Defined subtypes and older parsers:** A parser that does not implement UInt64 (0x05) will parse it as Int64 — values ≤ Int64 max are preserved correctly; larger values will appear as negative numbers. A parser that does not implement DateTime (0x09) will parse it as Float64 — the raw millisecond value is preserved. A parser that does not implement String (0x11), Decimal (0x12), or UUID (0x13) will parse them as Binary — the raw bytes are preserved and remain decodeable.
+**Defined subtypes and older parsers:** A parser that does not implement UInt64 (0x05) will parse it as Int64 — values ≤ Int64 max are preserved correctly; larger values will appear as negative numbers. A parser that does not implement DateTime (0x09) will parse it as Float64 — the raw millisecond value is preserved. A parser that does not implement String, Decimal or UUID will parse them as Binary — the raw bytes are preserved and remain decodeable.
+
+**Parsers for 0.3 and earlier.** Those drafts had no varuint Binary family, no reserved bytes and no Document Header. They round every byte from 0x80 to 0xFE down to Object, so they can't read a document written for 0.4: it fails with a misleading error or, in the worst case, decodes to the wrong value. Write for such parsers by targeting 0.3 (§7.4).
+
+### 4.5 Reserved Type Bytes
+
+Type bytes **0xB0–0xFD** are reserved for future types whose layout doesn't match any base type. They belong to no base type and are never rounded down.
+
+- **Encoders** must never write a reserved byte.
+- **Decoders** must fail with a decode error when they read a reserved byte wherever a value is expected: the root, an Array element, an Object value, or a Key-Value Array key or value.
+- **0xFE**, the Document Header marker, is valid only immediately before the root value (§7.3). Anywhere else a value is expected, it is a decode error, exactly like a reserved byte.
+- **Key-length position is not affected.** A byte from 0x90 to 0xFF read where an Object key length is expected is a key length (144–255 bytes), as in §6.
+
+> **Rationale:** A future type in a reserved range would have a layout that no current parser knows, so a parser can't tell where the value ends and can't skip it. Failing is the only safe behavior. A future type that shares an existing layout goes in that base type's subtype range instead, where older parsers degrade gracefully (§4.4). The varuint Binary range (0x95–0xAF) holds any future type that can be written as a length and a payload.
 
 ---
 
@@ -243,57 +269,86 @@ A parser without DateTime support will parse 0x09 as Float64, preserving the raw
 
 ### 5.7 Binary
 
-**Type byte:** `0x10`
+**Type byte:** `0x90`
 
 The type indicator is followed by the payload length in bytes, as a `varuint` (§3.3). The payload follows immediately with no padding or alignment.
 
 ```
-0x10  [len: varuint]  [payload: len bytes]
+0x90  [len: varuint]  [payload: len bytes]
 ```
 
 **Example** — bytes `[0xDE, 0xAD, 0xBE, 0xEF]`:
 ```
-0x10  0x04  0xDE 0xAD 0xBE 0xEF
+0x90  0x04  0xDE 0xAD 0xBE 0xEF
 ```
 
 **Example** — 200 bytes (length 200 is `0xC8 0x01`):
 ```
-0x10  0xC8 0x01  [200 bytes]
+0x90  0xC8 0x01  [200 bytes]
 ```
 
 **Empty binary** is valid:
 ```
-0x10  0x00
+0x90  0x00
 ```
+
+#### 5.7.1 Fixed-length form (legacy)
+
+Drafts 0.3 and earlier wrote the Binary family with a fixed 8-byte length: an **unsigned 64-bit integer** in little-endian byte order.
+
+```
+0x10  [len: 8 bytes LE uint64]  [payload: len bytes]
+```
+
+Each type in the varuint range 0x90–0xAF has a fixed-length counterpart 0x80 lower, and the two decode **identically**: 0x10 is Binary, 0x11 String, 0x12 Decimal and 0x13 UUID, with exactly the same payload rules as 0x90–0x93.
+
+| Fixed length | Varuint length | Type |
+|---|---|---|
+| 0x10 | 0x90 | Binary |
+| 0x11 | 0x91 | String |
+| 0x12 | 0x92 | Decimal |
+| 0x13 | 0x93 | UUID |
+| 0x14–0x3F | 0x94–0xAF | unknown subtypes round down to 0x10 and 0x90 respectively |
+
+- **Decoders** must accept both forms, in any mix within one document.
+- **Encoders** write the varuint form, except when targeting 0.3 (§7.4), when they write the fixed-length form.
+- Fixed-length lengths have a single encoding, so there is no minimal-form rule. A length larger than the remaining input is a decode error, as for any length.
+
+**Example** — bytes `[0xDE, 0xAD, 0xBE, 0xEF]` in the fixed-length form:
+```
+0x10  0x04 0x00 0x00 0x00 0x00 0x00 0x00 0x00  0xDE 0xAD 0xBE 0xEF
+```
+
+> **Deprecation:** The fixed-length form exists so that data written by earlier drafts stays readable and so that encoders can still write for parsers that only know 0.3. A future version will remove it. No new types will be assigned in 0x14–0x3F.
 
 ### 5.8 String
 
-**Type byte:** `0x11` — subtype of Binary
+**Type byte:** `0x91` — subtype of Binary (fixed-length form: `0x11`)
 
 Encodes a Unicode string as a UTF-8 byte sequence. The wire layout is identical to Binary: a `varuint` byte length, followed by the UTF-8-encoded bytes. No null terminator is included.
 
 ```
-0x11  [len: varuint]  [utf-8 bytes: len bytes]
+0x91  [len: varuint]  [utf-8 bytes: len bytes]
 ```
 
 - `len` is the number of **encoded bytes**, not Unicode code points or characters.
 - String values must be valid UTF-8. Encoders must not produce invalid UTF-8.
 - Decoders must validate UTF-8 and must not silently produce invalid string values in the host language.
-- A parser without String support parses 0x11 as Binary, preserving the raw bytes.
+- A parser without String support parses 0x91 as Binary, preserving the raw bytes.
 
 **Example** — string `"hello"` (5 bytes: `0x68 0x65 0x6C 0x6C 0x6F`):
 ```
-0x11  0x05  0x68 0x65 0x6C 0x6C 0x6F
+0x91  0x05  0x68 0x65 0x6C 0x6C 0x6F
 ```
 
 ### 5.9 Decimal
 
-**Type byte:** `0x12` — subtype of Binary
+**Type byte:** `0x92` — subtype of Binary (fixed-length form: `0x12`)
 
 Encodes an arbitrary-precision decimal number as a UTF-8 string in canonical form. The wire layout is identical to Binary and String: a `varuint` byte length, followed by the UTF-8 bytes of the canonical string. No null terminator is included.
 
 ```
-0x12  [len: varuint]  [utf-8 bytes: len bytes]
+0x92  [len: varuint]  [utf-8 bytes: len bytes]
 ```
 
 **Canonical form rules:**
@@ -332,31 +387,32 @@ Encodes an arbitrary-precision decimal number as a UTF-8 string in canonical for
 
 **Decoding.** A decoder that exposes Decimal values must reject a payload that is not a decimal number in plain notation: an optional `-`, one or more digits, and optionally a `.` followed by one or more digits. A decoder may accept a payload that is syntactically valid but not canonical (for example `"1.50"`). Encoders must always write the canonical form.
 
-A parser without Decimal support parses `0x12` as Binary — the raw UTF-8 bytes are preserved and remain decodeable as a decimal string. Implementations without a native decimal type should decode `0x12` as `String`.
+
+A parser without Decimal support parses `0x92` as Binary — the raw UTF-8 bytes are preserved and remain decodeable as a decimal string. Implementations without a native decimal type should decode `0x92` as `String`.
 
 ### 5.10 UUID
 
-**Type byte:** `0x13` — subtype of Binary
+**Type byte:** `0x93` — subtype of Binary (fixed-length form: `0x13`)
 
 Encodes a UUID (Universally Unique Identifier, also called GUID) as exactly **16 bytes** in RFC 4122 byte order. The wire layout is identical to Binary with a fixed length of 16.
 
 ```
-0x13  [len: varuint = 16, the byte 0x10]  [16 bytes RFC 4122]
+0x93  [len: varuint = 16, the byte 0x10]  [16 bytes RFC 4122]
 ```
 
 **RFC 4122 byte order** is big-endian throughout: the 16 bytes correspond directly to the canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` string representation read left to right, with hyphens removed.
 
 **Example** — UUID `550e8400-e29b-41d4-a716-446655440000`:
 ```
-0x13
+0x93
 0x10                                      (length = 16)
 0x55 0x0e 0x84 0x00 0xe2 0x9b 0x41 0xd4
 0xa7 0x16 0x44 0x66 0x55 0x44 0x00 0x00
 ```
 
-The length field is always `16`, which is the single byte `0x10`. Encoders must always write exactly 16 bytes. Decoders must reject UUID values where the length field is not exactly 16.
+The length field is always `16`. Encoders must always write exactly 16 bytes. Decoders must reject UUID values where the length field is not exactly 16, in either form.
 
-A parser without UUID support parses `0x13` as Binary — the 16 raw bytes are preserved.
+A parser without UUID support parses `0x93` as Binary — the 16 raw bytes are preserved.
 
 > **Platform note:** .NET's `Guid.ToByteArray()` returns a mixed-endian layout that does **not** match RFC 4122. .NET implementations must use `Guid.ToByteArray(bigEndian: true)` (.NET 9+) or perform a manual byte swap. See [platform-limitations.md](platform-limitations.md).
 
@@ -432,10 +488,10 @@ Map keys are data, not field names, so they keep their own type and exact value:
 ```
 0x41
   0x80  0x01 'k'  0x04 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 1)
-        0x01 'v'  0x11 0x03 'o' 'n' 'e'                              (v: String "one")
+        0x01 'v'  0x91 0x03 'o' 'n' 'e'                              (v: String "one")
   0x00
   0x80  0x01 'k'  0x04 0x02 0x00 0x00 0x00 0x00 0x00 0x00 0x00     (k: Int64 2)
-        0x01 'v'  0x11 0x03 't' 'w' 'o'                              (v: String "two")
+        0x01 'v'  0x91 0x03 't' 'w' 'o'                              (v: String "two")
   0x00
 0xFF
 ```
@@ -478,6 +534,12 @@ An associative collection of key-value pairs. Keys use a compact string encoding
 
 A single-byte structural marker used exclusively to terminate Arrays (§5.11) and Objects in value position (§5.12). The Sentinel is not a value type. It must not appear as a standalone root value, as a storable element within an Array, or as a storable value within an Object.
 
+### 5.14 Vector (planned for 0.5)
+
+Type byte `0x94` is set aside for a **Vector**: a packed sequence of fixed-width elements, such as the Float32 embeddings of a text model, written without a type byte per element. Its layout, element types and language mappings will be specified in 0.5.
+
+In 0.4, 0x94 is an unassigned Binary subtype. Decoders read it as Binary (§4.4), and encoders must not write it. Because it's a Binary subtype, a Vector written by a 0.5 encoder will still decode as Binary in a 0.4 decoder.
+
 ---
 
 ## 6. Object Key Encoding
@@ -512,7 +574,7 @@ A key that is entirely ASCII is already in NFC, so implementations can skip norm
 
 ## 7. Document Structure
 
-A Snowed document is a **single encoded value** of any type. There is no file header, magic bytes, or version field. The first byte of any Snowed input is the type indicator byte of the root value.
+A Snowed document is a **single encoded value** of any type, normally preceded by a **Document Header** that names the format revision it was written in (§7.3). There are no magic bytes. A document without a header starts with the type indicator byte of the root value.
 
 **Any type** may be the root value, including Null, scalars, Arrays, and Objects.
 
@@ -520,13 +582,67 @@ When decoding a complete buffer (as opposed to reading from a stream, §7.1), a 
 
 ### 7.1 Streaming
 
-When reading from a stream, a parser reads and returns exactly one complete root value. The parser must not consume any bytes beyond the end of that root value. The caller is responsible for reading subsequent values from the stream when the stream carries more than one.
+When reading from a stream, a parser reads and returns exactly one complete root value, together with any Document Header before it (§7.3). The parser must not consume any bytes beyond the end of that root value. When a stream carries several values, each may have its own header. The caller is responsible for reading subsequent values from the stream when the stream carries more than one.
 
 ### 7.2 Nesting Depth
 
 Decoders should enforce a maximum nesting depth for Arrays and Objects, so that a hostile document cannot exhaust the stack. The recommended default is **64**, counting the root value as depth 1. Scalars don't count. Exceeding the limit is a decode error. Implementations should let callers change the limit.
 
 Encoders must enforce the same limit, with the same default. Exceeding it is an encode error. An encoder therefore never writes a document that a decoder using the default limit would reject.
+
+### 7.3 Document Header
+
+The Document Header names the **format revision** a document was written in. It's intended above all for data at rest, such as files, database columns and caches, that can outlive the code that wrote it.
+
+```
+0xFE  [revision: varuint]
+```
+
+The header is 2 bytes for any revision below 128. It's metadata, not a value, and it may appear only once: immediately before the root value.
+
+| Revision | Format |
+|---|---|
+| 0 | Not assigned |
+| 1 | 0.4: varuint Binary family (0x90–0xAF), reserved bytes, Document Header |
+
+Drafts 0.3 and earlier have no revision and never carry a header. The revision increases with each release that changes what encoders write.
+
+**Encoders.**
+- By default, an encoder writes one header at the start of the document, immediately before the root value, with the revision of the format it writes.
+- It omits the header when the caller suppresses it, or when targeting 0.3 (§7.4).
+- Encoders never write a header anywhere else.
+
+**Decoders.**
+- At the start of a document, a decoder that reads 0xFE reads the `revision` that follows, then reads the root value.
+- 0xFE **anywhere else** a value is expected is a decode error (§4.5). That includes:
+  - a second header straight after the first one;
+  - Array elements;
+  - Object values;
+  - Key-Value Array pairs, keys and values.
+
+  In Object key-length position, 0xFE is a key length (§6), not a header.
+- `revision` must be a well-formed minimal `varuint` (§3.3), or it's a decode error. Its **value** is never an error: decoding is best effort, and a decoder parses the same way whatever revision a header names, including 0 and revisions newer than it knows. Unknown type bytes are handled as usual (§4.4, §4.5).
+- A header must be followed by a root value. A header at the end of the input is a decode error.
+- The header doesn't count toward nesting depth (§7.2).
+- Decoders may let the caller read the header's revision, or learn that there was none.
+
+> **Rationale:** Decoders read every revision's data, including 0.3 data without a header (§5.7.1), so the header never needs to change how a document is parsed. It tells a reader what wrote the data. That's useful for diagnostics, and for deciding whether stored data should be rewritten. It's allowed only before the root value: inside a document, a decoder would have to tell whether a header belongs to the value after it or starts something new, which is easy to get wrong.
+
+### 7.4 Encoding Targets
+
+An encoder can write for an earlier version of this specification, so that its output can be read by parsers that only know that version. Encoders should provide an option to choose the target.
+
+| Target | Binary family | Document Header |
+|---|---|---|
+| **0.4** (default) | varuint form, 0x90–0x93 | Written, revision 1, unless suppressed |
+| **0.3** | fixed-length form, 0x10–0x13 (§5.7.1) | Never written |
+
+Every other type is written identically for both targets.
+
+- A target the encoder doesn't support, or a value that isn't a known version, is an error. It is reported when the option is set if the platform allows, otherwise at encode time. It must never silently fall back to another target.
+- **Suppressing the header** is a separate option. It only matters for target 0.4, since 0.3 never has a header.
+
+> **Note:** Target 0.3 exists for gradual upgrades. Parsers for 0.3 and earlier misread data written for 0.4 (§4.4), so writers should keep targeting 0.3 until every reader has been upgraded.
 
 ---
 
@@ -535,14 +651,17 @@ Encoders must enforce the same limit, with the same default. Exceeding it is an 
 A conformant Snowed implementation must:
 
 1. Correctly encode and decode all types defined in §4.2, including writing maps as Key-Value Arrays and records as Objects (§5.11.1).
-2. Use **little-endian** byte order for all fixed-width multi-byte values: Int64, UInt64, Float64 and DateTime.
-3. Write Binary-family lengths as minimal `varuint`s, and reject non-minimal, overflowing or truncated `varuint`s when decoding (§3.3).
-4. When encountering an **unknown type indicator byte**, round down to the nearest base type per §4.4 and parse using that base type's layout.
-5. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
-6. Validate that **String values** (0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
-7. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
-8. **Not** require a document envelope; the first byte of any input is the root type indicator.
-9. Have **no runtime dependencies** beyond the host language's standard library, with one exception: where the standard library has no Unicode normalization (§6.1), an implementation may depend on its platform's established normalization package. See [platform-limitations.md](platform-limitations.md).
+2. Use **little-endian** byte order for all fixed-width multi-byte values: Int64, UInt64, Float64, DateTime, and fixed-length Binary-family lengths (§5.7.1).
+3. Write varuint Binary-family lengths as minimal `varuint`s, and reject non-minimal, overflowing or truncated `varuint`s when decoding (§3.3).
+4. Decode both Binary-family forms, fixed-length (0x10–0x3F) and varuint (0x90–0xAF), identically (§5.7.1).
+5. When encountering an **unknown type indicator byte** below 0xB0, round down to the nearest base type per §4.4 and parse using that base type's layout. Fail on **reserved** bytes wherever a value is expected (§4.5).
+6. Accept a **Document Header** before the root value, whatever revision it names, and fail on 0xFE anywhere else a value is expected (§7.3).
+7. Encode for target 0.4 by default, writing a Document Header unless asked not to, and support target 0.3 (§7.4).
+8. Handle **both** object termination conditions: a zero-length key in key position, and a Sentinel in value position.
+9. Validate that **String values** (0x91 and 0x11) and **object key bytes** are valid UTF-8 before exposing them to application code.
+10. Normalize **object keys** to NFC when encoding and decoding, and fail on keys that collide after normalization (§6.1).
+11. Accept documents with or without a Document Header.
+12. Have **no runtime dependencies** beyond the host language's standard library, with one exception: where the standard library has no Unicode normalization (§6.1), an implementation may depend on its platform's established normalization package. See [platform-limitations.md](platform-limitations.md).
 
 ---
 
@@ -559,16 +678,24 @@ A conformant Snowed implementation must:
 0x08        Float64
 0x09        DateTime
 0x0A–0x0F   (unknown — Float64 range, parse as Float64)
-0x10        Binary
-0x11        String
-0x12        Decimal
-0x13        UUID
-0x14–0x3F   (unknown — Binary range, parse as Binary)
+0x10        Binary, fixed length (legacy)
+0x11        String, fixed length (legacy)
+0x12        Decimal, fixed length (legacy)
+0x13        UUID, fixed length (legacy)
+0x14–0x3F   (unknown — fixed-length Binary range, parse as Binary; no new assignments)
 0x40        Array
 0x41        Key-Value Array
 0x42–0x7F   (unknown — Array range, parse as Array)
 0x80        Object
-0x81–0xFE   (unknown — Object range, parse as Object)
+0x81–0x8F   (unknown — Object range, parse as Object)
+0x90        Binary
+0x91        String
+0x92        Decimal
+0x93        UUID
+0x94        (Vector, planned for 0.5 — parse as Binary in 0.4, §5.14)
+0x95–0xAF   (unknown — Binary range, parse as Binary)
+0xB0–0xFD   (reserved — decode error, §4.5)
+0xFE        Document Header (before the root value only; decode error elsewhere, §7.3)
 0xFF        Sentinel
 ```
 
@@ -584,13 +711,15 @@ A conformant Snowed implementation must:
 | UInt64   | 9                   | `[TY][i0][i1][i2][i3][i4][i5][i6][i7]` |
 | Float64  | 9                   | `[TY][f0][f1][f2][f3][f4][f5][f6][f7]` |
 | DateTime | 9                   | `[TY][f0][f1][f2][f3][f4][f5][f6][f7]` |
-| Binary   | 1 + V + N           | `[TY][len varuint][payload]` |
-| String   | 1 + V + N           | `[TY][len varuint][utf-8 bytes]` |
-| Decimal  | 1 + V + N           | `[TY][len varuint][utf-8 bytes]` |
-| UUID     | 18                  | `[TY][0x10][16 bytes RFC 4122]` |
+| Binary   | 1 + V + N           | `[0x90][len varuint][payload]` |
+| String   | 1 + V + N           | `[0x91][len varuint][utf-8 bytes]` |
+| Decimal  | 1 + V + N           | `[0x92][len varuint][utf-8 bytes]` |
+| UUID     | 18                  | `[0x93][0x10][16 bytes RFC 4122]` |
+| Binary-family, fixed length (legacy) | 9 + N | `[0x10–0x13][l0..l7][payload]` |
 | Array    | 2 + Σ(elements)     | `[TY][elem]...[0xFF]` |
 | Key-Value Array | 2 + Σ(pairs) | `[0x41][0x80 0x01 'k' key 0x01 'v' value 0x00]...[0xFF]` |
 | Object   | 2 + Σ(key+value)    | `[TY][klen][kbytes][value]...[0x00]` |
 | Sentinel | 1                   | `[0xFF]` |
+| Document Header | 1 + V (2 for revision < 128) | `[0xFE][revision varuint]`, before the root value only |
 
-`[TY]` is the type indicator byte. `V` is the size of the `varuint` length (§3.3): 1 byte for N ≤ 127, 2 bytes for N ≤ 16,383, up to 10 bytes.
+`[TY]` is the type indicator byte. `V` is the size of a `varuint` (§3.3): 1 byte for values ≤ 127, 2 bytes for values ≤ 16,383, up to 10 bytes. `l0..l7` is an unsigned 64-bit little-endian length.

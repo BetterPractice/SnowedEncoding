@@ -29,6 +29,40 @@ enum class DuplicateKeyHandling {
     Error,
 }
 
+/**
+ * The version of the Snowed spec an encoder writes for (§7.4). Decoding always accepts both.
+ *
+ * | Target | Binary, String, Decimal, UUID | Document Header |
+ * |---|---|---|
+ * | [V0_4] (default) | 0x90–0x93, varuint length | `FE 01` before the root value, unless [SnowedConfiguration.Builder.writeDocumentHeader] is `false` |
+ * | [V0_3] | 0x10–0x13, fixed 8-byte length | never |
+ *
+ * Every other type is written identically for both. Use [V0_3] while some readers only
+ * know 0.3, since they misread 0.4 output (§4.4).
+ */
+enum class EncodingTarget(
+    /** The spec version, `"0.3"` or `"0.4"`. */
+    val version: String,
+) {
+    /** Snowed 0.3: fixed-length Binary family (0x10–0x13), no Document Header. */
+    V0_3("0.3"),
+    /** Snowed 0.4 (default): varuint Binary family (0x90–0x93) and a Document Header (revision 1). */
+    V0_4("0.4");
+
+    override fun toString() = version
+
+    companion object {
+        /**
+         * The target for a version string such as `"0.3"`.
+         * @throws IllegalArgumentException for any other string; there's no fallback.
+         */
+        fun of(version: String): EncodingTarget = entries.firstOrNull { it.version == version }
+            ?: throw IllegalArgumentException(
+                "Unknown Snowed encoding target \"${version.take(20)}\" (supported: ${entries.joinToString { it.version }})"
+            )
+    }
+}
+
 /** How property serial names are mapped to Snowed object keys. */
 enum class SnowedNamingStrategy {
     /** `PascalCase` → `camelCase`. */
@@ -59,6 +93,7 @@ annotation class SnowedName(val name: String)
  * val snowed = SnowedFormat {
  *     namingStrategy = SnowedNamingStrategy.CamelCase
  *     unknownKeys    = UnknownKeyHandling.Ignore
+ *     target         = EncodingTarget.V0_3   // for readers that only know Snowed 0.3
  * }
  * ```
  */
@@ -72,6 +107,8 @@ class SnowedConfiguration internal constructor(builder: Builder) {
     val maxDepth: Int = builder.maxDepth
     val classDiscriminator: String = builder.classDiscriminator
     val serializersModule: SerializersModule = builder.serializersModule
+    val target: EncodingTarget = builder.target
+    val writeDocumentHeader: Boolean = builder.writeDocumentHeader
 
     init {
         require(maxDepth >= 1) { "maxDepth must be at least 1, was $maxDepth" }
@@ -110,6 +147,17 @@ class SnowedConfiguration internal constructor(builder: Builder) {
         /** Object key used for the class discriminator in polymorphic encoding. */
         var classDiscriminator: String = "type"
         var serializersModule: SerializersModule = EmptySerializersModule()
+        /**
+         * The spec version to write for (§7.4): [EncodingTarget.V0_4] (default) or
+         * [EncodingTarget.V0_3]. From a string, use `EncodingTarget.of("0.3")`, which rejects
+         * unknown versions. Decoding reads both forms whatever this is.
+         */
+        var target: EncodingTarget = EncodingTarget.V0_4
+        /**
+         * When `true` (default), each encoded document starts with a Document Header (`FE 01`,
+         * §7.3) naming the format revision. Set `false` to suppress it. Target 0.3 never writes one.
+         */
+        var writeDocumentHeader: Boolean = true
     }
 
     companion object {

@@ -23,6 +23,9 @@ type encodeState struct {
 	io.Writer
 	depth    int
 	maxDepth int
+	// target selects the Binary-family form (§7.4). Nested states built
+	// for map keys copy it, so a whole document uses one form.
+	target Target
 }
 
 // enter records entry into an Array or Object, failing past maxDepth (§7.2).
@@ -62,10 +65,24 @@ func writeVaruint(w io.Writer, v uint64) error {
 	return err
 }
 
-// writeBytesWithLength writes a varuint length followed by b (§5.7).
-func writeBytesWithLength(w io.Writer, b []byte) error {
-	if err := writeVaruint(w, uint64(len(b))); err != nil {
-		return err
+// writeBinaryFamily writes a Binary-family value: Binary, String, Decimal or
+// UUID, chosen by sub. Target 0.4 writes the varuint form, 0x90–0x93 (§5.7);
+// target 0.3 writes the fixed-length form, 0x10–0x13 (§5.7.1).
+func writeBinaryFamily(w *encodeState, sub byte, b []byte) error {
+	if w.target == TargetV03 {
+		if err := writeByte(w, baseFixedBinary+sub); err != nil {
+			return err
+		}
+		if err := writeLE64(w, uint64(len(b))); err != nil {
+			return err
+		}
+	} else {
+		if err := writeByte(w, baseBinary+sub); err != nil {
+			return err
+		}
+		if err := writeVaruint(w, uint64(len(b))); err != nil {
+			return err
+		}
 	}
 	_, err := w.Write(b)
 	return err
@@ -110,36 +127,20 @@ func encodeValue(w *encodeState, v Value) error {
 		return writeLE64(w, math.Float64bits(v.DateTime))
 
 	case TypeBinary:
-		if err := writeByte(w, 0x10); err != nil {
-			return err
-		}
-		return writeBytesWithLength(w, v.Binary)
+		return writeBinaryFamily(w, subBinary, v.Binary)
 
 	case TypeString:
-		if err := writeByte(w, 0x11); err != nil {
-			return err
-		}
-		return writeBytesWithLength(w, []byte(v.String))
+		return encodeString(w, v.String)
 
 	case TypeDecimal:
 		canon, err := canonicalDecimal(v.Decimal)
 		if err != nil {
 			return err
 		}
-		if err := writeByte(w, 0x12); err != nil {
-			return err
-		}
-		return writeBytesWithLength(w, []byte(canon))
+		return writeBinaryFamily(w, subDecimal, []byte(canon))
 
 	case TypeUUID:
-		if err := writeByte(w, 0x13); err != nil {
-			return err
-		}
-		if err := writeVaruint(w, 16); err != nil {
-			return err
-		}
-		_, err := w.Write(v.UUID[:])
-		return err
+		return encodeUUID(w, v.UUID)
 
 	case TypeArray:
 		if err := w.enter(); err != nil {
@@ -203,19 +204,28 @@ func encodeReflect(w *encodeState, v reflect.Value) error {
 		v = v.Elem()
 	}
 
-	// Check for Marshaler interface.
+	// Check for Marshaler interface, with a pointer receiver when v is
+	// addressable, else a value receiver.
+	var m Marshaler
 	if v.CanAddr() {
-		if m, ok := v.Addr().Interface().(Marshaler); ok {
-			b, err := m.MarshalSnowed()
-			if err != nil {
-				return err
-			}
-			if err := checkMarshalerOutput(w, b); err != nil {
-				return &marshalError{fmt.Sprintf("%s.MarshalSnowed: %v", v.Addr().Type(), err)}
-			}
-			_, err = w.Write(b)
+		m, _ = v.Addr().Interface().(Marshaler)
+	}
+	if m == nil && v.CanInterface() {
+		m, _ = v.Interface().(Marshaler)
+	}
+	if m != nil {
+		b, err := m.MarshalSnowed()
+		if err != nil {
 			return err
 		}
+		if err := checkMarshalerOutput(w, b); err != nil {
+			if len(b) > 0 && b[0] == headerByte {
+				err = fmt.Errorf("output starts with a Document Header; encode it with Encoder.SetSuppressHeader(true), since only the document's root may have one")
+			}
+			return &marshalError{fmt.Sprintf("%T.MarshalSnowed: %v", m, err)}
+		}
+		_, err = w.Write(b)
+		return err
 	}
 
 	// Check well-known types.
@@ -262,10 +272,7 @@ func encodeReflect(w *encodeState, v reflect.Value) error {
 			if v.IsNil() {
 				return writeByte(w, 0x00)
 			}
-			if err := writeByte(w, 0x10); err != nil {
-				return err
-			}
-			return writeBytesWithLength(w, v.Bytes())
+			return writeBinaryFamily(w, subBinary, v.Bytes())
 		}
 		if v.IsNil() {
 			return writeByte(w, 0x00)
@@ -294,9 +301,15 @@ func encodeReflect(w *encodeState, v reflect.Value) error {
 // one valid Snowed value that the encoder itself could have written: it
 // passes the decoder's checks, nests no deeper than the depth budget left at
 // this point, has keys already in NFC with no duplicates, and has canonical
-// decimals. Output is written as returned, never rewritten.
+// decimals. It must not start with a Document Header, which only the root
+// may have; the decoder rejects 0xFE in value position. For target 0.3 it
+// must not use the varuint Binary family (0x90–0xAF), which 0.3 readers
+// misread. For target 0.4 the fixed-length form (0x10–0x13) is accepted,
+// since every 0.4 reader decodes it: it lets one Marshaler serve both
+// targets. 0x94 is rejected: it's set aside for Vector (planned for 0.5)
+// and must not be written. Output is written as returned, never rewritten.
 func checkMarshalerOutput(w *encodeState, b []byte) error {
-	r := &reader{data: b, maxDepth: w.maxDepth - w.depth, strict: true}
+	r := &reader{data: b, maxDepth: w.maxDepth - w.depth, strict: true, target: w.target}
 	if _, err := decodeValue(r); err != nil {
 		return err
 	}
@@ -314,22 +327,12 @@ func encodeTime(w io.Writer, t time.Time) error {
 	return writeLE64(w, math.Float64bits(ms))
 }
 
-func encodeUUID(w io.Writer, u UUID) error {
-	if err := writeByte(w, 0x13); err != nil {
-		return err
-	}
-	if err := writeVaruint(w, 16); err != nil {
-		return err
-	}
-	_, err := w.Write(u[:])
-	return err
+func encodeUUID(w *encodeState, u UUID) error {
+	return writeBinaryFamily(w, subUUID, u[:])
 }
 
-func encodeString(w io.Writer, s string) error {
-	if err := writeByte(w, 0x11); err != nil {
-		return err
-	}
-	return writeBytesWithLength(w, []byte(s))
+func encodeString(w *encodeState, s string) error {
+	return writeBinaryFamily(w, subString, []byte(s))
 }
 
 func encodeSlice(w *encodeState, v reflect.Value) error {
@@ -366,7 +369,7 @@ func encodeMap(w *encodeState, v reflect.Value) error {
 	}
 	entries := make([]entry, 0, v.Len())
 	// Keys sit inside a pair Object, one level below the Key-Value Array.
-	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth}
+	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth, target: w.target}
 	iter := v.MapRange()
 	for iter.Next() {
 		buf := &bytesBuffer{}
@@ -429,7 +432,7 @@ func encodeKeyValueArray(w *encodeState, pairs []KeyValuePair) error {
 		return err
 	}
 	seen := make(map[string]struct{}, len(pairs))
-	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth}
+	keyState := &encodeState{depth: w.depth + 1, maxDepth: w.maxDepth, target: w.target}
 	for _, p := range pairs {
 		buf := &bytesBuffer{}
 		keyState.Writer = buf
@@ -544,10 +547,7 @@ func encodeFieldValue(w *encodeState, v reflect.Value, tag fieldTag) error {
 		if err != nil {
 			return &marshalError{fmt.Sprintf("field %q: %v", tag.name, err)}
 		}
-		if err := writeByte(w, 0x12); err != nil {
-			return err
-		}
-		return writeBytesWithLength(w, []byte(canon))
+		return writeBinaryFamily(w, subDecimal, []byte(canon))
 	}
 
 	if tag.uuid {

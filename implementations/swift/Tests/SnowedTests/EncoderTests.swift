@@ -67,26 +67,26 @@ struct EncoderTests {
 
     @Test func rootDateIsDateTime() throws {
         let bytes = try encoder.encode(Date(timeIntervalSince1970: 1))
-        #expect(hex(bytes) == "09 00 00 00 00 00 40 8F 40") // 1000.0 ms
+        #expect(hex(bytes) == "FE 01 09 00 00 00 00 00 40 8F 40") // header, then 1000.0 ms
         #expect(try decoder.decode(Date.self, from: bytes) == Date(timeIntervalSince1970: 1))
     }
 
     @Test func rootDataIsBinary() throws {
         let bytes = try encoder.encode(Data([1, 2]))
-        #expect(hex(bytes) == "10 02 01 02")
+        #expect(hex(bytes) == "FE 01 90 02 01 02")
         #expect(try decoder.decode(Data.self, from: bytes) == Data([1, 2]))
     }
 
     @Test func rootUUIDIsUUID() throws {
         let uuid = UUID(uuidString: "550E8400-E29B-41D4-A716-446655440000")!
         let bytes = try encoder.encode(uuid)
-        #expect(hex(bytes) == "13 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00")
+        #expect(hex(bytes) == "FE 01 93 10 55 0E 84 00 E2 9B 41 D4 A7 16 44 66 55 44 00 00")
         #expect(try decoder.decode(UUID.self, from: bytes) == uuid)
     }
 
     @Test func rootDecimalIsDecimal() throws {
         let bytes = try encoder.encode(Decimal(string: "1.5")!)
-        #expect(hex(bytes) == "12 03 31 2E 35")
+        #expect(hex(bytes) == "FE 01 92 03 31 2E 35")
         #expect(try decoder.decode(Decimal.self, from: bytes) == Decimal(string: "1.5")!)
     }
 

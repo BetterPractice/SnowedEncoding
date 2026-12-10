@@ -36,8 +36,13 @@ def kv_wire(*pairs: tuple[bytes, bytes]) -> bytes:
     return bytes(out)
 
 
+def bare(v: Any, **kwargs: Any) -> bytes:
+    """dumps() without the Document Header, for byte-exact expectations."""
+    return snowed.dumps(v, header=False, **kwargs)
+
+
 def enc(v: Any) -> bytes:
-    return snowed.dumps(v)
+    return bare(v)
 
 
 def f64(x: float) -> bytes:
@@ -45,8 +50,8 @@ def f64(x: float) -> bytes:
 
 
 SPEC_EXAMPLE = wire(
-    "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 11 03 6F 6E 65 00"
-    " 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 11 03 74 77 6F 00 FF"
+    "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 91 03 6F 6E 65 00"
+    " 80 01 6B 04 02 00 00 00 00 00 00 00 01 76 91 03 74 77 6F 00 FF"
 )
 
 
@@ -78,10 +83,10 @@ class TestSnowedValueKeyValueArray:
         ])
 
     def test_round_trip_bytes(self):
-        assert snowed.dumps(snowed.loads_value(SPEC_EXAMPLE)) == SPEC_EXAMPLE
+        assert bare(snowed.loads_value(SPEC_EXAMPLE)) == SPEC_EXAMPLE
 
     def test_empty(self):
-        assert snowed.dumps(SnowedValue.KeyValueArray([])) == wire("41 FF")
+        assert bare(SnowedValue.KeyValueArray([])) == wire("41 FF")
         assert snowed.loads_value(wire("41 FF")) == SnowedValue.KeyValueArray([])
 
     def test_distinct_from_array(self):
@@ -92,7 +97,7 @@ class TestSnowedValueKeyValueArray:
             (SnowedValue.Int64(2), SnowedValue.Null()),
             (SnowedValue.Int64(1), SnowedValue.Null()),
         ])
-        assert snowed.loads_value(snowed.dumps(v)) == v
+        assert snowed.loads_value(bare(v)) == v
         assert v != SnowedValue.KeyValueArray(list(reversed(v.pairs)))
 
     def test_structured_keys(self):
@@ -101,7 +106,7 @@ class TestSnowedValueKeyValueArray:
             (SnowedValue.Array([SnowedValue.Int64(1)]), SnowedValue.Bool(False)),
             (SnowedValue.KeyValueArray([]), SnowedValue.Null()),
         ])
-        assert snowed.loads_value(snowed.dumps(v)) == v
+        assert snowed.loads_value(bare(v)) == v
 
     def test_hash_and_repr(self):
         a = SnowedValue.KeyValueArray([(SnowedValue.Int64(1), SnowedValue.Null())])
@@ -116,14 +121,14 @@ class TestSnowedValueKeyValueArray:
             (SnowedValue.Int64(1), SnowedValue.Null()),
         ])
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps(v)
+            bare(v)
 
     def test_zero_and_negative_zero_are_distinct(self):
         v = SnowedValue.KeyValueArray([
             (SnowedValue.Float64(0.0), SnowedValue.Int64(1)),
             (SnowedValue.Float64(-0.0), SnowedValue.Int64(2)),
         ])
-        assert snowed.loads_value(snowed.dumps(v)).pairs[1][1] == SnowedValue.Int64(2)
+        assert snowed.loads_value(bare(v)).pairs[1][1] == SnowedValue.Int64(2)
 
     def test_nan_keys_compare_by_bits(self):
         nan = f64(float("nan"))
@@ -145,14 +150,14 @@ class TestSnowedValueKeyValueArray:
         v = SnowedValue.KeyValueArray(
             [(SnowedValue.Int64(i), SnowedValue.Int64(i)) for i in range(20000)]
         )
-        assert snowed.loads_value(snowed.dumps(v)) == v
+        assert snowed.loads_value(bare(v)) == v
 
     def test_depth_counts_pair_objects(self):
         v = SnowedValue.KeyValueArray([(SnowedValue.Int64(1), SnowedValue.Null())])
-        snowed.dumps(v, max_depth=2)
+        bare(v, max_depth=2)
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps(v, max_depth=1)
-        data = snowed.dumps(v)
+            bare(v, max_depth=1)
+        data = bare(v)
         snowed.loads_value(data, max_depth=2)
         with pytest.raises(SnowedDecodeError):
             snowed.loads_value(data, max_depth=1)
@@ -160,7 +165,7 @@ class TestSnowedValueKeyValueArray:
     def test_empty_needs_one_level(self):
         snowed.loads_value(wire("41 FF"), max_depth=1)
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps(SnowedValue.KeyValueArray([]), max_depth=0)
+            bare(SnowedValue.KeyValueArray([]), max_depth=0)
 
 
 # ── Pair structure errors, for every decode entry point ──────────────────────
@@ -169,9 +174,9 @@ _BAD = {
     "element_not_object": "41 04 01 00 00 00 00 00 00 00 FF",
     "missing_v": "41 80 01 6B 04 01 00 00 00 00 00 00 00 00 FF",
     "missing_k": "41 80 01 76 04 01 00 00 00 00 00 00 00 00 FF",
-    "extra_key": "41 80 01 6B 11 01 61 01 76 04 02 00 00 00 00 00 00 00"
+    "extra_key": "41 80 01 6B 91 01 61 01 76 04 02 00 00 00 00 00 00 00"
                  " 01 78 04 03 00 00 00 00 00 00 00 00 FF",
-    "repeated_k": "41 80 01 6B 11 01 61 01 6B 11 01 62"
+    "repeated_k": "41 80 01 6B 91 01 61 01 6B 91 01 62"
                   " 01 76 00 00 FF",
     "unterminated": "41 80 01 6B 04 01 00 00 00 00 00 00 00 01 76 00 00",
 }
@@ -202,78 +207,78 @@ def test_v_before_k_accepted():
 
 class TestDictForm:
     def test_empty_dict_is_object(self):
-        assert snowed.dumps({}) == wire("80 00")
+        assert bare({}) == wire("80 00")
 
     def test_str_keyed_dict_is_object(self):
-        assert snowed.dumps({"a": 1})[0] == 0x80
+        assert bare({"a": 1})[0] == 0x80
 
     def test_int_keyed_dict_is_kvarray(self):
-        assert snowed.dumps({1: "one", 2: "two"}) == SPEC_EXAMPLE
+        assert bare({1: "one", 2: "two"}) == SPEC_EXAMPLE
 
     def test_mixed_keys_are_kvarray(self):
-        data = snowed.dumps({"a": 1, 2: 3})
+        data = bare({"a": 1, 2: 3})
         assert data[0] == 0x41
         assert snowed.loads(data) == {"a": 1, 2: 3}
 
     def test_str_enum_keys_are_kvarray(self):
-        data = snowed.dumps({Color.RED: 1, Color.BLUE: 2})
+        data = bare({Color.RED: 1, Color.BLUE: 2})
         assert data[0] == 0x41
         back = snowed.loads(data)
         assert type(back) is snowed.Map
         assert back == {"red": 1, "blue": 2}
         # Re-encoding the decoded Map keeps the Key-Value Array form.
-        assert snowed.dumps(back) == data
+        assert bare(back) == data
 
     def test_one_str_subclass_key_makes_kvarray(self):
-        assert snowed.dumps({"a": 1, Color.RED: 2})[0] == 0x41
+        assert bare({"a": 1, Color.RED: 2})[0] == 0x41
 
     def test_map_is_kvarray(self):
-        data = snowed.dumps(snowed.Map({"a": 1}))
+        data = bare(snowed.Map({"a": 1}))
         assert data == kv_wire((enc("a"), enc(1)))
 
     def test_empty_map(self):
-        assert snowed.dumps(snowed.Map()) == wire("41 FF")
+        assert bare(snowed.Map()) == wire("41 FF")
         back = snowed.loads(wire("41 FF"))
         assert type(back) is snowed.Map and back == {}
 
     def test_object_decodes_to_plain_dict(self):
-        back = snowed.loads(snowed.dumps({"a": 1}))
+        back = snowed.loads(bare({"a": 1}))
         assert type(back) is dict
 
     def test_map_keys_not_normalized_and_unlimited(self):
         long_key = "x" * 300
         m = snowed.Map({NFD_E: 1, long_key: 2, "": 3})
-        back = snowed.loads(snowed.dumps(m))
+        back = snowed.loads(bare(m))
         assert list(back) == [NFD_E, long_key, ""]
 
     def test_dict_key_too_long_is_still_object_error(self):
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps({"x" * 256: 1})
+            bare({"x" * 256: 1})
 
     def test_nested_maps_keep_form(self):
         v = {"outer": snowed.Map({"a": {1: 2}}), "plain": {"b": 1}}
-        back = snowed.loads(snowed.dumps(v))
+        back = snowed.loads(bare(v))
         assert type(back) is dict
         assert type(back["outer"]) is snowed.Map
         assert type(back["outer"]["a"]) is snowed.Map
         assert type(back["plain"]) is dict
-        assert snowed.dumps(back) == snowed.dumps(v)
+        assert bare(back) == bare(v)
 
     def test_map_repr(self):
         assert repr(snowed.Map({1: 2})) == "snowed.Map({1: 2})"
 
     def test_streaming(self):
         buf = io.BytesIO()
-        snowed.dump({1: "a"}, buf)
+        snowed.dump({1: "a"}, buf)  # with a header
         buf.seek(0)
         assert snowed.load(buf) == {1: "a"}
 
     def test_map_depth(self):
-        snowed.dumps({1: 1}, max_depth=2)
+        bare({1: 1}, max_depth=2)
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps({1: 1}, max_depth=1)
+            bare({1: 1}, max_depth=1)
         with pytest.raises(SnowedEncodeError):
-            snowed.dumps({1: [1]}, max_depth=2)
+            bare({1: [1]}, max_depth=2)
 
 
 # ── Typed map round-trips ─────────────────────────────────────────────────────
@@ -294,7 +299,7 @@ class TestDictForm:
     ids=["str", "int", "int_enum", "uuid", "decimal", "tuple", "misc", "uint64", "datetime"],
 )
 def test_map_round_trip(mapping):
-    data = snowed.dumps(mapping)
+    data = bare(mapping)
     assert data[0] == 0x41
     try:
         back = snowed.loads(data)
@@ -308,7 +313,7 @@ def test_map_round_trip(mapping):
 
 
 def test_unhashable_key_error_points_to_loads_value():
-    data = snowed.dumps({(1, 2): "x"})
+    data = bare({(1, 2): "x"})
     with pytest.raises(SnowedDecodeError, match="loads_value"):
         snowed.loads(data)
     with pytest.raises(SnowedDecodeError, match="loads_value"):
@@ -360,7 +365,7 @@ class TestDataclassMaps:
             by_id={1: "a"}, by_name={"x": 1}, tagged=snowed.Map({"y": 2}),
             maybe={"z": 3}, bare={"w": 4}, record={"r": 5},
         )
-        v = snowed.loads_value(snowed.dumps(obj))
+        v = snowed.loads_value(bare(obj))
         assert isinstance(v, SnowedValue.Object)
         for name in ("by_id", "by_name", "tagged", "maybe", "bare"):
             assert isinstance(v.entries[name], SnowedValue.KeyValueArray), name
@@ -371,18 +376,18 @@ class TestDataclassMaps:
         )
 
     def test_none_in_optional_map_field(self):
-        v = snowed.loads_value(snowed.dumps(_WithMaps()))
+        v = snowed.loads_value(bare(_WithMaps()))
         assert v.entries["maybe"] == SnowedValue.Null()
 
     def test_round_trip(self):
         obj = _WithMaps(by_id={1: "a", 2: "b"}, by_name={"x": 1})
-        back = snowed.loads_dataclass(snowed.dumps(obj), _WithMaps)
+        back = snowed.loads_dataclass(bare(obj), _WithMaps)
         assert back.by_id == {1: "a", 2: "b"}
         assert type(back.by_name) is snowed.Map
         assert back.by_name == {"x": 1}
 
     def test_map_field_accepts_object(self):
-        data = snowed.dumps({"by_name": {"x": 1}, "bare": {}})
+        data = bare({"by_name": {"x": 1}, "bare": {}})
         back = snowed.loads_dataclass(data, _WithMaps)
         assert back.by_name == {"x": 1}
         assert back.bare == {}
@@ -401,7 +406,7 @@ class _Cafe:
 
 class TestRecordFromKeyValueArray:
     def test_string_keyed_kvarray(self):
-        data = snowed.dumps(snowed.Map({"y": 2, "x": 1, "extra": 3}))
+        data = bare(snowed.Map({"y": 2, "x": 1, "extra": 3}))
         assert snowed.loads_dataclass(data, _Point) == _Point(1, 2)
 
     def test_nfd_key_matches_nfc_field(self):
@@ -427,7 +432,7 @@ class TestRecordFromKeyValueArray:
         assert snowed.loads_dataclass(wire("41 FF"), _Point) == _Point()
 
     def test_depth(self):
-        data = snowed.dumps(snowed.Map({"x": 1}))
+        data = bare(snowed.Map({"x": 1}))
         snowed.loads_dataclass(data, _Point, max_depth=2)
         with pytest.raises(SnowedDecodeError):
             snowed.loads_dataclass(data, _Point, max_depth=1)

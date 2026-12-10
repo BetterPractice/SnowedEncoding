@@ -69,6 +69,17 @@ class ConformanceTest {
 
         val expected = case["decoded"] as? JsonObject ?: fail("$id: case has neither \"decoded\" nor \"error\": true")
         val canonical = (case["canonical"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val target = case.str("target") ?: "0.4"
+        val header = (case["header"] as? JsonPrimitive)?.booleanOrNull ?: false
+        // Re-encode for the case's target, with the header suppressed unless the case has one.
+        val encoder = try {
+            SnowedFormat {
+                this.target = EncodingTarget.of(target)
+                writeDocumentHeader = header
+            }
+        } catch (e: IllegalArgumentException) {
+            fail("$id: ${e.message}")
+        }
 
         // 1. Decode and compare.
         val decoded = try {
@@ -80,7 +91,7 @@ class ConformanceTest {
 
         // 2. Semantic round-trip.
         val reencoded = try {
-            snowed.encodeToByteArray<SnowedValue>(decoded)
+            encoder.encodeToByteArray<SnowedValue>(decoded)
         } catch (e: Exception) {
             fail("$id: re-encode failed: ${e::class.simpleName}: ${e.message}", e)
         }

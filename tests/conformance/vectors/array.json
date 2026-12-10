@@ -31,7 +31,7 @@
     {
       "name": "mixed",
       "description": "Mixed element types",
-      "hex": "40 00 11 01 61 08 00 00 00 00 00 00 F8 3F 10 01 01 FF",
+      "hex": "40 00 91 01 61 08 00 00 00 00 00 00 F8 3F 90 01 01 FF",
       "decoded": {
         "type": "array",
         "value": [

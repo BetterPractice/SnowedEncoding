@@ -122,10 +122,10 @@ func snowedNFC(k string) string {
 
 func TestEncodeNFDKeyWrittenAsNFC(t *testing.T) {
 	want := objectBytes(keyNFC)
-	if got := mustMarshal(t, snowed.ObjectValue(map[string]snowed.Value{keyNFD: snowed.Int64Value(1)})); !bytes.Equal(got, want) {
+	if got := marshalBare(t, snowed.ObjectValue(map[string]snowed.Value{keyNFD: snowed.Int64Value(1)})); !bytes.Equal(got, want) {
 		t.Errorf("Value: got %X, want %X", got, want)
 	}
-	if got := mustMarshal(t, nfdTaggedStruct{E: 1}); !bytes.Equal(got, want) {
+	if got := marshalBare(t, nfdTaggedStruct{E: 1}); !bytes.Equal(got, want) {
 		t.Errorf("struct: got %X, want %X", got, want)
 	}
 }
@@ -157,7 +157,7 @@ func TestEncodeNormalizationCollisionErrors(t *testing.T) {
 func TestKeyLengthJudgedOnNFCForm(t *testing.T) {
 	// 100 × "e"+U+0301 is 300 bytes, but 200 bytes in NFC: allowed.
 	longNFD := strings.Repeat(keyNFD, 100)
-	b := mustMarshal(t, snowed.ObjectValue(map[string]snowed.Value{longNFD: snowed.Int64Value(1)}))
+	b := marshalBare(t, snowed.ObjectValue(map[string]snowed.Value{longNFD: snowed.Int64Value(1)}))
 	if b[1] != 200 {
 		t.Errorf("want 200-byte NFC key, got length byte %d", b[1])
 	}

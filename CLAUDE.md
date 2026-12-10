@@ -2,7 +2,7 @@
 
 ## What is Snowed?
 
-Snowed is a custom binary serialization format. Self-describing (no external schema), logically similar to JSON, optimized for nested structures with binary blob payloads and a native DateTime type. Wire format is little-endian throughout; Binary-family lengths are ULEB128.
+Snowed is a custom binary serialization format. Self-describing (no external schema), logically similar to JSON, optimized for nested structures with binary blob payloads and a native DateTime type. Wire format is little-endian throughout; the current Binary family (0x90–0xAF) uses ULEB128 lengths. Decoders read 0.3 data unchanged, and encoders can target 0.3.
 
 ## Approach
 
@@ -15,7 +15,7 @@ When adding new features or types, prefer writing spec/documentation first, then
 
 ## Type System
 
-Base types define the parsing layout. Unknown type bytes round down to the nearest **base type** — not the nearest known type. Example: 0x0A → Float64 (0x08), not DateTime (0x09).
+Base types define the parsing layout. Unknown type bytes below 0xB0 round down to the nearest **base type** — not the nearest known type. Example: 0x0A → Float64 (0x08), not DateTime (0x09). Bytes 0xB0–0xFD never round down (§4.5).
 
 | Byte | Type | Notes |
 |------|------|-------|
@@ -26,14 +26,22 @@ Base types define the parsing layout. Unknown type bytes round down to the neare
 | 0x05 | UInt64 | Int64 subtype — older parsers read large values as negative signed (acceptable) |
 | 0x08 | Float64 | Base type |
 | 0x09 | DateTime | Float64 subtype — ms since Unix epoch UTC |
-| 0x10 | Binary | Base type — ULEB128 (`varuint`) length prefix; minimal form only, non-minimal/overflow/truncated is a decode error (§3.3) |
-| 0x11 | String | Binary subtype — UTF-8 |
-| 0x12 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0"; finite only (NaN/Infinity are encode errors); decoding into a limited native type (Swift `Decimal`, C# `decimal`) fails rather than rounds |
-| 0x13 | UUID | Binary subtype — length byte 0x10 + 16 bytes, RFC 4122 byte order (big-endian throughout) |
+| 0x10–0x13 | Binary / String / Decimal / UUID, fixed length (legacy) | The 0.3 layout: 8-byte LE length. Decodes identically to its 0x90-series twin (§5.7.1). Encoders write it only when targeting 0.3. Deprecated; 0x14–0x3F round down to 0x10 and get no new assignments |
 | 0x40 | Array | Base type — terminated by Sentinel (0xFF) |
 | 0x41 | Key-Value Array | Array subtype — maps: elements are `{k, v}` pair Objects; keys keep their type; duplicate keys are a decode error. Every map/dictionary is written as this (Python: only non-`str`-keyed dicts and `snowed.Map`) |
-| 0x80 | Object | Base type — records (structs/classes); terminated by zero-length key or Sentinel in value position. Map decoders also read Objects; record decoders also read String-keyed Key-Value Arrays |
-| 0xFF | Sentinel | Only appears in value position; 0xFF in key-length position = valid 255-byte key |
+| 0x80 | Object | Base type (range 0x80–0x8F) — records (structs/classes); terminated by zero-length key or Sentinel in value position. Map decoders also read Objects; record decoders also read String-keyed Key-Value Arrays |
+| 0x90 | Binary | Base type (range 0x90–0xAF) — ULEB128 (`varuint`) length prefix; minimal form only, non-minimal/overflow/truncated is a decode error (§3.3) |
+| 0x91 | String | Binary subtype — UTF-8 |
+| 0x92 | Decimal | Binary subtype — canonical UTF-8 string, no trailing zeros, no exponent, negative zero → "0"; finite only (NaN/Infinity are encode errors); decoding into a limited native type (Swift `Decimal`, C# `decimal`) fails rather than rounds |
+| 0x93 | UUID | Binary subtype — length byte 0x10 + 16 bytes, RFC 4122 byte order (big-endian throughout) |
+| 0x94 | Vector | **Planned for 0.5** (layout, element types and language mappings undecided, §5.14). In 0.4 it's an unassigned Binary subtype: decoded as Binary, never written |
+| 0xB0–0xFD | Reserved | Decode error wherever a value is expected; encoders never write them (§4.5) |
+| 0xFE | Document Header | `0xFE [revision varuint]`, metadata not a value. Encoders write one at the root by default (revision 1 = 0.4); omitted when suppressed or targeting 0.3. Valid only immediately before the root value; 0xFE anywhere else a value is expected is a decode error. Any revision accepted — best effort, no override (§7.3) |
+| 0xFF | Sentinel | Only appears in value position; 0xFF in key-length position = valid 255-byte key (likewise any 0x90–0xFE there is just a key length) |
+
+## Encoding Targets
+
+Encoders take a target version (§7.4): **0.4** (default) writes the 0x90 series and a Document Header (unless suppressed); **0.3** writes the 0x10 series and no header. An unknown or unsupported target is an error, never a silent fallback.
 
 ## Object Key Encoding
 
@@ -92,12 +100,14 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - Tests use **Swift Testing** (`@Suite`, `@Test`, `#expect`) — not XCTest
 - `SnowedValue` enum is not `@frozen` — use `@unknown default` in exhaustive switches
 - `SnowedDecimal` (string-backed) holds any decimal; `SnowedValue.decimal` uses it. Foundation `Decimal` (38 digits) throws on inexact decode
+- `SnowedEncoder.target` (`.v0_4` default / `.v0_3`) and `suppressDocumentHeader`; `SnowedDecoder.documentRevision(of:)` reads the root header. Type-byte dispatch is `_SnowedParser.parseValue(typeByte:)`; internal callers that encode a sub-value (e.g. map-key identity) must use the internal serializer, not `SnowedEncoder().encode`, or they'd get a header
 - Swift `String` equality is canonical equivalence, so NFC/NFD collisions must be detected by comparing raw UTF-8 bytes; keyed encoding containers record collisions in `_SnowedEncodingState` (via `userInfo`) because they commit in `deinit`
 
 ### C#
 - Reflection-based serializer for v1; source generation is planned for a future version
 - `SnowedValue` uses `private protected` constructor to prevent external subclassing
 - `InternalsVisibleTo("Snowed.Tests")` is set in `Snowed.csproj`
+- `SnowedSerializerOptions.EncodingTarget` (`SnowedEncodingTarget.Version0_4` default / `Version0_3`; undefined values throw at set time) and `SuppressDocumentHeader`; `SnowedSerializer.ReadDocumentRevision(bytes)`. Type-byte classification is `Internal/TypeBytes.Classify`. Only `SnowedWriter.WriteDocument` writes a header. `SnowedSerializerOptions.Default` is shared and mutable
 
 ### Python
 - No external dependencies; Python 3.10+ (uses structural pattern matching in internals)
@@ -111,6 +121,8 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `uuid.UUID.bytes` is already RFC 4122 order; no byte swap needed
 - `SnowedValue` subclasses defined at module level, attached as class attributes (`SnowedValue.Null`, `SnowedValue.Bool`, etc.)
 - `loads_dataclass(data, MyClass)` decodes directly into a `@dataclass` instance
+- `dumps(obj, *, target=Target.V0_4, header=True)` (`snowed.Target`, or the strings `"0.4"`/`"0.3"`; anything else raises `SnowedEncodeError`); `snowed.header_revision(data)`. Type-byte classification is `snowed/_typebyte.py`
+- `load(fp)` is a true stream reader (`SnowedStreamReader`): reads one header + root value and leaves the rest of the stream unread
 
 ### Go
 - Standard library only, except `golang.org/x/text/unicode/norm` for NFC keys (sanctioned, spec §8)
@@ -121,6 +133,8 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `time.Time` maps to DateTime (0x09); always encoded/decoded as UTC
 - Map/object keys sorted deterministically before writing
 - Forward compatibility: unknown subtype bytes round down to base type (per §4.4)
+- `Encoder.SetTarget(TargetV04 | TargetV03)` (`ParseTarget("0.4")`), `Encoder.SetSuppressHeader`; `Marshal` uses the defaults. `Decoder.HeaderRevision()` after `Decode`. `Decoder` reads exactly one document per `Decode` (wrap non-`io.ByteReader`s in `bufio.Reader`)
+- `Marshaler` output starting with 0xFE is rejected (marshal nested values with the header suppressed); with target 0.3, 0x90-series bytes in it are rejected. `TypeBinary`…`TypeUUID` are 0x90–0x93
 
 ### Kotlin
 - KMP (Kotlin Multiplatform) — `commonMain` / `commonTest` + `jvmMain` / `jvmTest`; Kotlin 2.4.21, kotlinx-serialization 1.13.0, Gradle 9.9.3 (matches NoteBlock Android)
@@ -132,6 +146,7 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - Interop with Swift: `ULong`/`UInt`/`UShort`/`UByte` → UInt64 (0x05), `ByteArray` → Binary (0x10), integers coerce with range checks, absent nullable → null, `encodeDefaults` defaults to `true`, polymorphism is flat (`{"type": ..., ...fields}`)
 - JVM extras (`jvmMain`): `InputStream`/`OutputStream` streaming, `java.util.UUID`, `java.math.BigDecimal`, `java.time.Instant` conversions
 - `SnowedFormat { }` DSL builder; configuration: `namingStrategy`, `encodeDefaults`, `explicitNulls`, `coerceInputValues`, `unknownKeys`, `duplicateKeys`, `maxDepth`, `classDiscriminator`, `serializersModule`; `@SnowedName` sets a verbatim key
+- `target = EncodingTarget.V0_4 | V0_3` (`EncodingTarget.of("0.3")`) and `writeDocumentHeader` in the builder; `SnowedFormat.documentRevision(bytes)`. Only `SnowedFormat.encodeTo` writes the header (`SnowedWriter.writeDocumentHeader` throws if anything was written first); serializers write through the shared writer and never emit one. Type-byte classification is `SnowedReader.baseType`
 
 ### Rust
 - `#![no_std]` + `alloc` — compatible with embedded targets (ESP32 via `esp-rs` / ESP-IDF)
@@ -140,3 +155,4 @@ cd implementations/python && python3 -m venv .venv && .venv/bin/pip install pyte
 - `SnowedValue::Decimal` stores a `String` internally — no arithmetic library needed, matches the wire format directly
 - Optional `serde` feature: `features = ["serde"]` — exposes `to_bytes` / `from_bytes` and `Serializer` / `Deserializer`; UUID/DateTime/Decimal use marker tokens (`$snowed::uuid`, etc.)
 - Optional `rust_decimal` feature: `features = ["rust_decimal"]` — adds `From<rust_decimal::Decimal>` and `TryFrom<SnowedValue>` conversions
+- `EncodeOptions { target: EncodingTarget::V0_4 | V0_3, write_header, max_depth }` via `encode_with_options` / `serde::to_bytes_with_options` / `Serializer::with_options`; `decode_document` and `decode_prefix` return the header revision (`decode_prefix` also the bytes consumed). Type-byte classification is `src/types.rs` (`layout`). `DecodeError` has `ReservedType` and `UnexpectedHeader`

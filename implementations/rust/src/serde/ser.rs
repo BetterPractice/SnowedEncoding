@@ -5,6 +5,8 @@ use serde::ser::{self, Serialize};
 
 use crate::keys::{canonical_decimal, normalize_key, NormalizeError};
 use crate::serde::{DATETIME_TOKEN, DECIMAL_TOKEN, UUID_TOKEN};
+use crate::types::{layout, Layout, BINARY, DECIMAL, STRING, UUID};
+use crate::{EncodeOptions, EncodingTarget};
 
 // ── Error ─────────────────────────────────────────────────────────────────────
 
@@ -46,8 +48,30 @@ impl ser::Error for SerError {
 /// [`crate::DEFAULT_MAX_DEPTH`] are an error (§7.2), so the output is always accepted by
 /// [`from_bytes`](crate::serde::from_bytes); use [`Serializer::with_max_depth`]
 /// to change the limit.
+///
+/// Writes for target 0.4 (§7.4): the output starts with the Document Header
+/// `FE 01` (§7.3), and strings, bytes, decimals and UUIDs use the `varuint`
+/// form (0x90–0x93). Use [`to_bytes_with_options`] to suppress the header
+/// or to write for 0.3 parsers.
 pub fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
-    let mut s = Serializer::new();
+    to_bytes_with_options(value, &EncodeOptions::new())
+}
+
+/// Like [`to_bytes`], with caller-chosen [`EncodeOptions`]: the encoding
+/// target, whether to write the Document Header, and the maximum nesting
+/// depth.
+///
+/// ```
+/// use snowed::{serde::to_bytes_with_options, EncodeOptions, EncodingTarget};
+///
+/// let legacy = EncodeOptions::new().target(EncodingTarget::V0_3);
+/// assert_eq!(to_bytes_with_options("hi", &legacy).unwrap(), [0x11, 2, 0, 0, 0, 0, 0, 0, 0, b'h', b'i']);
+///
+/// let bare = EncodeOptions::new().write_header(false);
+/// assert_eq!(to_bytes_with_options("hi", &bare).unwrap(), [0x91, 2, b'h', b'i']);
+/// ```
+pub fn to_bytes_with_options<T: Serialize + ?Sized>(value: &T, options: &EncodeOptions) -> Result<Vec<u8>, SerError> {
+    let mut s = Serializer::with_options(*options);
     value.serialize(&mut s)?;
     Ok(s.into_bytes())
 }
@@ -55,10 +79,15 @@ pub fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
 // ── Serializer ────────────────────────────────────────────────────────────────
 
 /// A serde `Serializer` that writes Snowed binary data.
+///
+/// Each root value serialized into it gets its own Document Header when the
+/// options call for one (§7.3, §7.1), so serializing several values into one
+/// `Serializer` writes a stream that [`crate::decode_prefix`] or a series of
+/// [`Deserializer`](crate::serde::Deserializer)s can read back.
 pub struct Serializer {
     out: Vec<u8>,
     depth: usize,
-    max_depth: usize,
+    options: EncodeOptions,
     /// One entry per open Object, innermost last, recording its keys for
     /// duplicate and collision detection (§5.12, §6.1).
     objects: Vec<ObjectKeys>,
@@ -126,14 +155,23 @@ impl Default for Serializer {
 }
 
 impl Serializer {
+    /// Creates a serializer with the default [`EncodeOptions`]: target 0.4,
+    /// with a Document Header, depth limit [`crate::DEFAULT_MAX_DEPTH`].
     pub fn new() -> Self {
-        Self::with_max_depth(crate::DEFAULT_MAX_DEPTH)
+        Self::with_options(EncodeOptions::new())
     }
 
     /// Creates a serializer that rejects Arrays and Objects nested deeper
-    /// than `max_depth` (the root container is depth 1; §7.2).
+    /// than `max_depth` (the root container is depth 1; §7.2), with the
+    /// other options at their defaults.
     pub fn with_max_depth(max_depth: usize) -> Self {
-        Self { out: Vec::new(), depth: 0, max_depth, objects: Vec::new() }
+        Self::with_options(EncodeOptions::new().max_depth(max_depth))
+    }
+
+    /// Creates a serializer with the given options: encoding target (§7.4),
+    /// Document Header (§7.3) and maximum depth (§7.2).
+    pub fn with_options(options: EncodeOptions) -> Self {
+        Self { out: Vec::new(), depth: 0, options, objects: Vec::new() }
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
@@ -142,14 +180,28 @@ impl Serializer {
 
     fn push(&mut self, b: u8) { self.out.push(b); }
 
+    /// Writes a value's type byte. At depth 0 this starts a root value, so
+    /// it first writes the Document Header, if the options call for one.
+    /// Every value goes through here, so the header can't appear anywhere
+    /// but before a root value.
+    fn push_type(&mut self, b: u8) {
+        if self.depth == 0 {
+            self.options.write_header_to(&mut self.out);
+        }
+        self.out.push(b);
+    }
+
+    fn target(&self) -> EncodingTarget { self.options.target }
+
     /// Writes a container's type byte one level deeper, failing past
     /// `max_depth`. Every call is paired with a `close`.
     fn open(&mut self, type_byte: u8) -> Result<(), SerError> {
-        if self.depth >= self.max_depth {
-            return Err(SerError(format!("nesting depth exceeds maximum of {}", self.max_depth)));
+        let max_depth = self.options.max_depth;
+        if self.depth >= max_depth {
+            return Err(SerError(format!("nesting depth exceeds maximum of {}", max_depth)));
         }
+        self.push_type(type_byte);
         self.depth += 1;
-        self.push(type_byte);
         if type_byte == 0x80 {
             self.objects.push(ObjectKeys::default());
         }
@@ -167,11 +219,22 @@ impl Serializer {
 
     fn push_le64(&mut self, v: u64) { self.out.extend_from_slice(&v.to_le_bytes()); }
 
-    /// Writes a Binary-family payload: its length as a `varuint` (§3.3),
-    /// then the bytes.
-    fn write_binary_payload(&mut self, bytes: &[u8]) {
-        crate::varuint::write(bytes.len() as u64, &mut self.out);
-        self.out.extend_from_slice(bytes);
+    /// Writes a Binary-family value in the target's form: `subtype` is the
+    /// fixed-length type byte (0x10–0x13).
+    fn write_binary(&mut self, subtype: u8, bytes: &[u8]) {
+        let target = self.target();
+        if self.depth == 0 {
+            self.options.write_header_to(&mut self.out);
+        }
+        target.write_binary(subtype, bytes, &mut self.out);
+    }
+
+    /// Serializes `value` into a separate buffer with this serializer's
+    /// target and no header, for the special-type tokens to inspect.
+    fn serialize_to_buf<T: Serialize + ?Sized>(&self, value: &T) -> Result<Vec<u8>, SerError> {
+        let mut s = Serializer::with_options(self.options.write_header(false));
+        value.serialize(&mut s)?;
+        Ok(s.out)
     }
 
     /// Writes an Object key: normalized to NFC, then checked for length
@@ -218,12 +281,20 @@ impl Serializer {
     }
 }
 
-// ── Serialize a value into a separate buffer ──────────────────────────────────
+// ── Inspect a separately serialized value ─────────────────────────────────────
 
-fn serialize_to_buf<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SerError> {
-    let mut s = Serializer::new();
-    value.serialize(&mut s)?;
-    Ok(s.out)
+/// If `buf` is exactly one Binary-family value, in either form, returns its
+/// fixed-length subtype byte and payload.
+fn binary_payload(buf: &[u8]) -> Option<(u8, &[u8])> {
+    let (&b, rest) = buf.split_first()?;
+    let Layout::Binary { subtype, varuint } = layout(b) else { return None };
+    let (len, used) = if varuint {
+        crate::varuint::read(rest).ok()?
+    } else {
+        (u64::from_le_bytes(rest.get(..8)?.try_into().ok()?), 8)
+    };
+    let payload = &rest[used..];
+    (payload.len() as u64 == len).then_some((subtype, payload))
 }
 
 // ── Main Serializer trait impl ────────────────────────────────────────────────
@@ -242,7 +313,7 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     type SerializeStructVariant = Self;
 
     fn serialize_bool(self, v: bool) -> Result<(), SerError> {
-        self.push(if v { 0x03 } else { 0x02 });
+        self.push_type(if v { 0x03 } else { 0x02 });
         Ok(())
     }
 
@@ -250,7 +321,7 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     fn serialize_i16(self, v: i16) -> Result<(), SerError> { self.serialize_i64(v as i64) }
     fn serialize_i32(self, v: i32) -> Result<(), SerError> { self.serialize_i64(v as i64) }
     fn serialize_i64(self, v: i64) -> Result<(), SerError> {
-        self.push(0x04);
+        self.push_type(0x04);
         self.push_le64(v as u64);
         Ok(())
     }
@@ -259,14 +330,14 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     fn serialize_u16(self, v: u16) -> Result<(), SerError> { self.serialize_u64(v as u64) }
     fn serialize_u32(self, v: u32) -> Result<(), SerError> { self.serialize_u64(v as u64) }
     fn serialize_u64(self, v: u64) -> Result<(), SerError> {
-        self.push(0x05);
+        self.push_type(0x05);
         self.push_le64(v);
         Ok(())
     }
 
     fn serialize_f32(self, v: f32) -> Result<(), SerError> { self.serialize_f64(v as f64) }
     fn serialize_f64(self, v: f64) -> Result<(), SerError> {
-        self.push(0x08);
+        self.push_type(0x08);
         self.push_le64(v.to_bits());
         Ok(())
     }
@@ -278,27 +349,25 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     }
 
     fn serialize_str(self, v: &str) -> Result<(), SerError> {
-        self.push(0x11);
-        self.write_binary_payload(v.as_bytes());
+        self.write_binary(STRING, v.as_bytes());
         Ok(())
     }
 
     fn serialize_bytes(self, v: &[u8]) -> Result<(), SerError> {
-        self.push(0x10);
-        self.write_binary_payload(v);
+        self.write_binary(BINARY, v);
         Ok(())
     }
 
-    fn serialize_none(self) -> Result<(), SerError> { self.push(0x00); Ok(()) }
+    fn serialize_none(self) -> Result<(), SerError> { self.push_type(0x00); Ok(()) }
 
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), SerError> {
         value.serialize(self)
     }
 
-    fn serialize_unit(self) -> Result<(), SerError> { self.push(0x00); Ok(()) }
+    fn serialize_unit(self) -> Result<(), SerError> { self.push_type(0x00); Ok(()) }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<(), SerError> {
-        self.push(0x00);
+        self.push_type(0x00);
         Ok(())
     }
 
@@ -318,43 +387,39 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     ) -> Result<(), SerError> {
         match name {
             UUID_TOKEN => {
-                let buf = serialize_to_buf(value)?;
-                // Expected: 0x10 <varuint len = 16, the byte 0x10> <16 bytes>
-                if buf.len() == 18 && buf[0] == 0x10 && buf[1] == 0x10 {
-                    self.push(0x13);
-                    self.write_binary_payload(&buf[2..]);
-                    return Ok(());
+                // The inner value must be 16 bytes, written as Binary.
+                let buf = self.serialize_to_buf(value)?;
+                match binary_payload(&buf) {
+                    Some((BINARY, payload)) if payload.len() == 16 => {
+                        self.write_binary(UUID, payload);
+                        Ok(())
+                    }
+                    _ => Err(SerError("UUID_TOKEN: inner value must serialize as 16-byte &[u8]".to_string())),
                 }
-                Err(SerError("UUID_TOKEN: inner value must serialize as 16-byte &[u8]".to_string()))
             }
             DATETIME_TOKEN => {
-                let buf = serialize_to_buf(value)?;
+                let buf = self.serialize_to_buf(value)?;
                 // Expected: 0x08 <8 bytes>
                 if buf.len() == 9 && buf[0] == 0x08 {
-                    self.push(0x09);
+                    self.push_type(0x09);
                     self.out.extend_from_slice(&buf[1..]);
                     return Ok(());
                 }
                 Err(SerError("DATETIME_TOKEN: inner value must serialize as f64".to_string()))
             }
             DECIMAL_TOKEN => {
-                let buf = serialize_to_buf(value)?;
-                // Expected: 0x11 <varuint len> <utf8>
-                let payload = match buf.split_first() {
-                    Some((0x11, rest)) => crate::varuint::read(rest).ok().map(|(_, used)| &rest[used..]),
-                    _ => None,
+                // The inner value must be decimal text, written as a String.
+                let buf = self.serialize_to_buf(value)?;
+                let Some((STRING, payload)) = binary_payload(&buf) else {
+                    return Err(SerError("DECIMAL_TOKEN: inner value must serialize as &str".to_string()));
                 };
-                if let Some(payload) = payload {
-                    let text = core::str::from_utf8(payload)
-                        .map_err(|_| SerError("DECIMAL_TOKEN: text is not valid UTF-8".to_string()))?;
-                    // Only finite decimals in plain notation (§5.9).
-                    let canonical = canonical_decimal(text)
-                        .ok_or_else(|| SerError(format!("invalid decimal {:?}", text)))?;
-                    self.push(0x12);
-                    self.write_binary_payload(canonical.as_bytes());
-                    return Ok(());
-                }
-                Err(SerError("DECIMAL_TOKEN: inner value must serialize as &str".to_string()))
+                let text = core::str::from_utf8(payload)
+                    .map_err(|_| SerError("DECIMAL_TOKEN: text is not valid UTF-8".to_string()))?;
+                // Only finite decimals in plain notation (§5.9).
+                let canonical =
+                    canonical_decimal(text).ok_or_else(|| SerError(format!("invalid decimal {:?}", text)))?;
+                self.write_binary(DECIMAL, canonical.as_bytes());
+                Ok(())
             }
             _ => value.serialize(self),
         }
@@ -532,12 +597,18 @@ pub struct MapState<'a> {
 }
 
 /// The canonical encoding of the map key whose serde encoding is `bytes`
-/// (§5.11.1). Scalars other than Decimal are canonical as written; any
-/// other key is decoded and re-encoded (sorting and normalizing Object keys,
-/// canonicalizing Decimals).
+/// (§5.11.1). Scalars other than Decimal are canonical as written (every
+/// key in one map is written with the same target, so in the same form);
+/// any other key is decoded and re-encoded (sorting and normalizing Object
+/// keys, canonicalizing Decimals).
 fn canonical_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, SerError> {
+    let scalar = |b: u8| match layout(b) {
+        Layout::Null | Layout::Int | Layout::Float => true,
+        Layout::Binary { subtype, .. } => subtype != DECIMAL,
+        _ => false,
+    };
     match bytes.first() {
-        Some(&b) if b < 0x40 && b != 0x12 => Ok(bytes.to_vec()),
+        Some(&b) if scalar(b) => Ok(bytes.to_vec()),
         _ => {
             let value = crate::decode_with_max_depth(bytes, usize::MAX)
                 .map_err(|e| SerError(format!("map key is not a valid Snowed value: {:?}", e)))?;

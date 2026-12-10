@@ -112,7 +112,7 @@ internal class SnowedValueEncoder(
     override fun encodeInline(descriptor: SerialDescriptor): Encoder =
         Unsigned.of(descriptor)?.let { UnsignedEncoder(this) } ?: this
 
-    /** `ByteArray` is written as Binary (0x10), copied once into the output. */
+    /** `ByteArray` is written as Binary (0x90, or 0x10 for target 0.3), copied once into the output. */
     override fun <T> encodeSerializableValue(serializer: SerializationStrategy<T>, value: T) {
         when (serializer.descriptor) {
             byteArrayDescriptor -> scalar().writeBinary(value as ByteArray)

@@ -97,10 +97,56 @@ class StreamingTest {
     @Test fun badLengthsFromStream() {
         fun decode(vararg b: Int) = f.decodeFrom<SnowedValue>(ByteArrayInputStream(ByteArray(b.size) { b[it].toByte() }))
         // Hostile length (Int.MAX_VALUE) with 3 bytes behind it: EOF, not a 2 GB allocation.
-        assertFailsWith<SnowedDecodeException> { decode(0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 1, 2, 3) }
-        assertFailsWith<SnowedDecodeException> { decode(0x10, 0x80) }       // truncated varuint
-        assertFailsWith<SnowedDecodeException> { decode(0x13, 0x90, 0x00) } // non-minimal
-        assertEquals(SnowedValue.Str("hi"), decode(0x11, 0x02, 'h'.code, 'i'.code))
+        assertFailsWith<SnowedDecodeException> { decode(0x90, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 1, 2, 3) }
+        assertFailsWith<SnowedDecodeException> { decode(0x10, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, 1, 2, 3) }
+        assertFailsWith<SnowedDecodeException> { decode(0x90, 0x80) }       // truncated varuint
+        assertFailsWith<SnowedDecodeException> { decode(0x10, 0x02, 0x00) } // truncated fixed length
+        assertFailsWith<SnowedDecodeException> { decode(0x93, 0x90, 0x00) } // non-minimal
+        assertEquals(SnowedValue.Str("hi"), decode(0x91, 0x02, 'h'.code, 'i'.code))
+        assertEquals(SnowedValue.Str("hi"), decode(0x11, 0x02, 0, 0, 0, 0, 0, 0, 0, 'h'.code, 'i'.code))
+    }
+
+    @Test fun eachStreamedValueHasItsOwnHeader() {
+        val out = ByteArrayOutputStream()
+        f.encodeTo(out, "a")
+        f.encodeTo(out, 1L)
+        f.encodeTo(out, byteArrayOf(7))
+        assertEquals(
+            "FE 01 91 01 61 FE 01 04 01 00 00 00 00 00 00 00 FE 01 90 01 07",
+            out.toByteArray().joinToString(" ") { "%02X".format(it.toInt() and 0xFF) },
+        )
+        val input = ByteArrayInputStream(out.toByteArray())
+        assertEquals("a", f.decodeFrom<String>(input))
+        assertEquals(1L, f.decodeFrom<Long>(input))
+        assertContentEquals(byteArrayOf(7), f.decodeFrom<ByteArray>(input))
+        assertEquals(-1, input.read())
+    }
+
+    @Test fun streamMixesHeadersRevisionsAndForms() {
+        // 0.3 value (no header), revision-2 header, 0.4 value, suppressed header.
+        val out = ByteArrayOutputStream()
+        SnowedFormat { target = EncodingTarget.V0_3 }.encodeTo(out, "a")
+        out.write(byteArrayOf(0xFE.toByte(), 0x02, 0x00))
+        f.encodeTo(out, "b")
+        SnowedFormat { writeDocumentHeader = false }.encodeTo(out, "c")
+        val input = ByteArrayInputStream(out.toByteArray())
+        assertEquals("a", f.decodeFrom<String>(input))
+        assertEquals(null, f.decodeFrom<String?>(input))
+        assertEquals("b", f.decodeFrom<String>(input))
+        assertEquals("c", f.decodeFrom<String>(input))
+        assertEquals(-1, input.read())
+    }
+
+    @Test fun streamHeaderErrors() {
+        fun decode(vararg b: Int) = f.decodeFrom<SnowedValue>(ByteArrayInputStream(ByteArray(b.size) { b[it].toByte() }))
+        assertFailsWith<SnowedDecodeException> { decode(0xFE, 0x01) }             // header, then end of stream
+        assertFailsWith<SnowedDecodeException> { decode(0xFE, 0x01, 0xFE, 0x01, 0x00) }
+        assertFailsWith<SnowedDecodeException> { decode(0xFE, 0x81, 0x00, 0x00) } // non-minimal revision
+        assertFailsWith<SnowedDecodeException> { decode(0xC0) }
+        // The stream isn't read past the root value.
+        val input = ByteArrayInputStream(byteArrayOf(0xFE.toByte(), 0x01, 0x00, 0x55))
+        assertEquals(SnowedValue.Null, f.decodeFrom<SnowedValue>(input))
+        assertEquals(0x55, input.read())
     }
 
     @Test fun ioExceptionsPropagateUnchanged() {

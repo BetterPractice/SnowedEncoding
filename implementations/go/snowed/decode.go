@@ -25,6 +25,9 @@ type reader struct {
 	// encoder must not write: keys not in NFC, duplicate keys, and
 	// non-canonical decimals. Used to check a Marshaler's output.
 	strict bool
+	// target is the encoder's target when strict is set: the Binary-family
+	// form a Marshaler's output must use (see checkMarshalerOutput).
+	target Target
 }
 
 // DefaultMaxDepth is the default maximum nesting depth of Arrays and Objects
@@ -90,37 +93,64 @@ func parseVaruint(b []byte) (uint64, int, error) {
 	var v uint64
 	for i := 0; i < binary.MaxVarintLen64; i++ {
 		if i >= len(b) {
-			return 0, 0, &unmarshalError{"unexpected end of input in varuint length"}
+			return 0, 0, &unmarshalError{"unexpected end of input in varuint"}
 		}
 		c := b[i]
 		if i == binary.MaxVarintLen64-1 && c > 0x01 {
-			return 0, 0, &unmarshalError{"varuint length overflows 64 bits"}
+			return 0, 0, &unmarshalError{"varuint overflows 64 bits"}
 		}
 		v |= uint64(c&0x7F) << (7 * i)
 		if c&0x80 == 0 {
 			if c == 0 && i > 0 {
-				return 0, 0, &unmarshalError{"non-minimal varuint length"}
+				return 0, 0, &unmarshalError{"non-minimal varuint"}
 			}
 			return v, i + 1, nil
 		}
 	}
-	return 0, 0, &unmarshalError{"varuint length longer than 10 bytes"}
+	return 0, 0, &unmarshalError{"varuint longer than 10 bytes"}
 }
 
-func (r *reader) readLengthPrefixed() ([]byte, error) {
-	lenVal, err := r.readVaruint()
-	if err != nil {
-		return nil, err
-	}
-	if lenVal > uint64(len(r.data)-r.pos) {
+// readPayload reads the n-byte payload of a Binary-family value, failing if
+// fewer than n bytes remain.
+func (r *reader) readPayload(n uint64) ([]byte, error) {
+	if n > uint64(len(r.data)-r.pos) {
 		return nil, &unmarshalError{"length prefix exceeds available data"}
 	}
-	return r.readBytes(int(lenVal))
+	return r.readBytes(int(n))
 }
 
 // ── Value decoder ─────────────────────────────────────────────────────────────
 
-// decodeValue reads and returns the next Value from r.
+// decodeRoot reads one document (§7): an optional Document Header (§7.3) and
+// the root value. It returns the header's revision and whether there was one.
+// The revision's value never changes how the root value is parsed.
+func decodeRoot(r *reader) (val Value, revision uint64, hasHeader bool, err error) {
+	tb, err := r.readByte()
+	if err != nil {
+		return Value{}, 0, false, err
+	}
+	if tb == headerByte {
+		revision, err = r.readVaruint()
+		if err != nil {
+			if ue, ok := err.(*unmarshalError); ok {
+				err = &unmarshalError{"document header revision: " + ue.msg}
+			}
+			return Value{}, 0, false, err
+		}
+		hasHeader = true
+		if r.remaining() == 0 {
+			return Value{}, 0, false, &unmarshalError{"document header is not followed by a root value"}
+		}
+		if tb, err = r.readByte(); err != nil {
+			return Value{}, 0, false, err
+		}
+	}
+	val, err = decodeValueWithTypeByte(r, tb)
+	return val, revision, hasHeader, err
+}
+
+// decodeValue reads and returns the next Value from r. A Document Header is
+// not allowed here; use decodeRoot for a whole document.
 func decodeValue(r *reader) (Value, error) {
 	tb, err := r.readByte()
 	if err != nil {
@@ -129,6 +159,10 @@ func decodeValue(r *reader) (Value, error) {
 	return decodeValueWithTypeByte(r, tb)
 }
 
+// decodeValueWithTypeByte decodes a value whose type byte tb has been read.
+// The type byte ranges are those of §4.3: unknown bytes below 0xB0 round
+// down to their base type (§4.4); reserved bytes, the
+// Document Header and the Sentinel are errors (§4.5).
 func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 	switch {
 	// ── Null family (0x00–0x03) ──────────────────────────────────────────────
@@ -162,38 +196,19 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 		}
 		return Float64Value(f), nil
 
-	// ── Binary family (0x10–0x3F) ────────────────────────────────────────────
-	case tb >= 0x10 && tb <= 0x3F:
-		payload, err := r.readLengthPrefixed()
+	// ── Binary family, fixed length (0x10–0x3F, §5.7.1) ──────────────────────
+	case tb >= baseFixedBinary && tb <= 0x3F:
+		// Accepted from a Marshaler for both targets: every 0.4 reader
+		// decodes it, and it is the form target 0.3 needs.
+		n, err := r.readLE64()
 		if err != nil {
 			return Value{}, err
 		}
-		switch tb {
-		case 0x11:
-			if !isValidUTF8(payload) {
-				return Value{}, &unmarshalError{"string value contains invalid UTF-8"}
-			}
-			return StringValue(string(payload)), nil
-		case 0x12:
-			if !isPlainDecimal(payload) {
-				return Value{}, &unmarshalError{fmt.Sprintf("invalid decimal value %q", payload)}
-			}
-			if r.strict {
-				if canon, _ := canonicalDecimal(string(payload)); canon != string(payload) {
-					return Value{}, &unmarshalError{fmt.Sprintf("decimal value %q is not in canonical form %q", payload, canon)}
-				}
-			}
-			return DecimalValue(string(payload)), nil
-		case 0x13:
-			if len(payload) != 16 {
-				return Value{}, &unmarshalError{fmt.Sprintf("UUID payload must be 16 bytes, got %d", len(payload))}
-			}
-			var u UUID
-			copy(u[:], payload)
-			return UUIDValue(u), nil
-		default:
-			return BinaryValue(append([]byte(nil), payload...)), nil
+		payload, err := r.readPayload(n)
+		if err != nil {
+			return Value{}, err
 		}
+		return decodeBinaryFamily(r, tb-baseFixedBinary, payload)
 
 	// ── Key-Value Array (0x41) ───────────────────────────────────────────────
 	case tb == 0x41:
@@ -222,82 +237,137 @@ func decodeValueWithTypeByte(r *reader, tb byte) (Value, error) {
 		}
 		return ArrayValue(elems), nil
 
-	// ── Object family (0x80–0xFE) ────────────────────────────────────────────
-	case tb >= 0x80 && tb <= 0xFE:
-		if err := r.enter(); err != nil {
+	// ── Object family (0x80–0x8F) ────────────────────────────────────────────
+	case tb >= baseObject && tb <= 0x8F:
+		return decodeObject(r)
+
+	// ── Binary family, varuint length (0x90–0xAF, §5.7) ──────────────────────
+	case tb >= baseBinary && tb <= 0xAF:
+		if r.strict {
+			if r.target == TargetV03 {
+				return Value{}, &unmarshalError{fmt.Sprintf("type byte 0x%02X can't be written for target 0.3; use the fixed-length form 0x%02X", tb, tb-0x80)}
+			}
+			if tb-baseBinary == subVector {
+				return Value{}, &unmarshalError{"type byte 0x94 is set aside for Vector (planned for 0.5) and must not be written"}
+			}
+		}
+		n, err := r.readVaruint()
+		if err != nil {
 			return Value{}, err
 		}
-		defer func() { r.depth-- }()
-		m := make(map[string]Value)
-		// rawKeys maps each NFC key to the raw key bytes it was read as, so
-		// keys that differ only in normalization are caught (§6.1).
-		var rawKeys map[string]string
-		for {
-			keyLen, err := r.readByte()
-			if err != nil {
-				return Value{}, err
-			}
-			if keyLen == 0x00 {
-				break
-			}
-			keyBytes, err := r.readBytes(int(keyLen))
-			if err != nil {
-				return Value{}, err
-			}
-			if !isValidUTF8(keyBytes) {
-				return Value{}, &unmarshalError{"object key contains invalid UTF-8"}
-			}
-			raw := string(keyBytes)
-			key := normalizeKey(raw)
-			if key != raw {
-				if r.strict {
-					return Value{}, &unmarshalError{fmt.Sprintf("object key %q is not in NFC", raw)}
-				}
-				if len(key) > 255 {
-					// Every decoded key must be encodable again (§6.1).
-					return Value{}, &unmarshalError{fmt.Sprintf("object key %q is %d bytes after NFC normalization, over the 255-byte limit", raw, len(key))}
-				}
-			}
-			if key != raw || rawKeys != nil {
-				if rawKeys == nil {
-					// First non-NFC key: backfill the keys seen so far,
-					// which were all already NFC.
-					rawKeys = make(map[string]string, len(m)+1)
-					for k := range m {
-						rawKeys[k] = k
-					}
-				}
-				if prev, ok := rawKeys[key]; ok && prev != raw {
-					return Value{}, &unmarshalError{fmt.Sprintf("object keys %q and %q are equal after NFC normalization", prev, raw)}
-				}
-				rawKeys[key] = raw
-			}
-			vt, err := r.readByte()
-			if err != nil {
-				return Value{}, err
-			}
-			if vt == 0xFF {
-				break
-			}
-			val, err := decodeValueWithTypeByte(r, vt)
-			if err != nil {
-				return Value{}, err
-			}
-			if r.strict {
-				if _, dup := m[key]; dup {
-					return Value{}, &unmarshalError{fmt.Sprintf("duplicate object key %q", key)}
-				}
-			}
-			m[key] = val // last value wins on duplicate keys
+		payload, err := r.readPayload(n)
+		if err != nil {
+			return Value{}, err
 		}
-		return ObjectValue(m), nil
-
-	// ── Sentinel (0xFF) ──────────────────────────────────────────────────────
-	case tb == 0xFF:
-		return Value{}, &unmarshalError{"unexpected sentinel (0xFF) in value position"}
+		return decodeBinaryFamily(r, tb-baseBinary, payload)
 	}
 
-	return Value{}, &unmarshalError{fmt.Sprintf("unhandled type byte 0x%02X", tb)}
+	// Reserved, Document Header or Sentinel (§4.5).
+	return Value{}, &unmarshalError{invalidTypeByte(tb)}
+}
+
+// decodeBinaryFamily turns a Binary-family payload into a value. sub is the
+// type byte's offset from its base (0x10 or 0x90): both forms decode
+// identically (§5.7.1). Unknown subtypes, 0x94 included, are Binary.
+func decodeBinaryFamily(r *reader, sub byte, payload []byte) (Value, error) {
+	switch sub {
+	case subString:
+		if !isValidUTF8(payload) {
+			return Value{}, &unmarshalError{"string value contains invalid UTF-8"}
+		}
+		return StringValue(string(payload)), nil
+	case subDecimal:
+		if !isPlainDecimal(payload) {
+			return Value{}, &unmarshalError{fmt.Sprintf("invalid decimal value %q", payload)}
+		}
+		if r.strict {
+			if canon, _ := canonicalDecimal(string(payload)); canon != string(payload) {
+				return Value{}, &unmarshalError{fmt.Sprintf("decimal value %q is not in canonical form %q", payload, canon)}
+			}
+		}
+		return DecimalValue(string(payload)), nil
+	case subUUID:
+		if len(payload) != 16 {
+			return Value{}, &unmarshalError{fmt.Sprintf("UUID payload must be 16 bytes, got %d", len(payload))}
+		}
+		var u UUID
+		copy(u[:], payload)
+		return UUIDValue(u), nil
+	default:
+		return BinaryValue(append([]byte(nil), payload...)), nil
+	}
+}
+
+// decodeObject reads an Object's key-value pairs after its type byte.
+func decodeObject(r *reader) (Value, error) {
+	if err := r.enter(); err != nil {
+		return Value{}, err
+	}
+	defer func() { r.depth-- }()
+	m := make(map[string]Value)
+	// rawKeys maps each NFC key to the raw key bytes it was read as, so
+	// keys that differ only in normalization are caught (§6.1).
+	var rawKeys map[string]string
+	for {
+		// Any byte is a key length here, 0x90–0xFF included (§4.5, §6).
+		keyLen, err := r.readByte()
+		if err != nil {
+			return Value{}, err
+		}
+		if keyLen == 0x00 {
+			break
+		}
+		keyBytes, err := r.readBytes(int(keyLen))
+		if err != nil {
+			return Value{}, err
+		}
+		if !isValidUTF8(keyBytes) {
+			return Value{}, &unmarshalError{"object key contains invalid UTF-8"}
+		}
+		raw := string(keyBytes)
+		key := normalizeKey(raw)
+		if key != raw {
+			if r.strict {
+				return Value{}, &unmarshalError{fmt.Sprintf("object key %q is not in NFC", raw)}
+			}
+			if len(key) > 255 {
+				// Every decoded key must be encodable again (§6.1).
+				return Value{}, &unmarshalError{fmt.Sprintf("object key %q is %d bytes after NFC normalization, over the 255-byte limit", raw, len(key))}
+			}
+		}
+		if key != raw || rawKeys != nil {
+			if rawKeys == nil {
+				// First non-NFC key: backfill the keys seen so far,
+				// which were all already NFC.
+				rawKeys = make(map[string]string, len(m)+1)
+				for k := range m {
+					rawKeys[k] = k
+				}
+			}
+			if prev, ok := rawKeys[key]; ok && prev != raw {
+				return Value{}, &unmarshalError{fmt.Sprintf("object keys %q and %q are equal after NFC normalization", prev, raw)}
+			}
+			rawKeys[key] = raw
+		}
+		vt, err := r.readByte()
+		if err != nil {
+			return Value{}, err
+		}
+		if vt == 0xFF {
+			break
+		}
+		val, err := decodeValueWithTypeByte(r, vt)
+		if err != nil {
+			return Value{}, err
+		}
+		if r.strict {
+			if _, dup := m[key]; dup {
+				return Value{}, &unmarshalError{fmt.Sprintf("duplicate object key %q", key)}
+			}
+		}
+		m[key] = val // last value wins on duplicate keys
+	}
+	return ObjectValue(m), nil
 }
 
 // decodeKeyValueArray reads the pairs of a Key-Value Array (§5.11.1) after
@@ -319,7 +389,10 @@ func decodeKeyValueArray(r *reader) (Value, error) {
 		if next == 0xFF {
 			break
 		}
-		if next < 0x80 || next > 0xFE {
+		if msg := invalidTypeByte(next); msg != "" {
+			return Value{}, &unmarshalError{fmt.Sprintf("Key-Value Array element %d: %s", len(pairs), msg)}
+		}
+		if next < baseObject || next > 0x8F {
 			return Value{}, &unmarshalError{fmt.Sprintf("Key-Value Array element %d is not an Object (type byte 0x%02X)", len(pairs), next)}
 		}
 		p, err := decodePair(r)
@@ -535,7 +608,7 @@ func assignValue(v Value, dst reflect.Value) error {
 			dst.SetString(v.Decimal)
 		case TypeUUID:
 			// UUID arriving on an untagged string field is an error.
-			return &unmarshalError{"cannot decode UUID (0x13) into untagged string field; add `snowed:\",uuid\"` tag"}
+			return &unmarshalError{"cannot decode UUID into untagged string field; add `snowed:\",uuid\"` tag"}
 		default:
 			return typeMismatch("string", v.Type)
 		}

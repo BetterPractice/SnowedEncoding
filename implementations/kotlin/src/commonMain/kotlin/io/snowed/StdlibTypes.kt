@@ -11,7 +11,7 @@ import kotlin.uuid.Uuid
 /*
  * Kotlin standard-library types with a native Snowed type. kotlinx's own serializers write
  * them as Strings (lowercase hex UUID, ISO-8601 instant); Snowed recognizes those serializers
- * by descriptor and writes UUID (0x13) and DateTime (0x09) instead, matching Swift's UUID and
+ * by descriptor and writes UUID (0x93) and DateTime (0x09) instead, matching Swift's UUID and
  * Date. A custom serializer for these types has its own descriptor and is left alone.
  */
 

@@ -8,11 +8,75 @@
 //! Snowed type system. Use [`encode`] to serialize and [`decode`] to
 //! deserialize.
 //!
-//! Implements spec v0.4.0-draft. Binary-family lengths (Binary, String,
-//! Decimal, UUID, and unknown 0x14–0x3F) are minimal unsigned LEB128
-//! `varuint`s (§3.3); decoding rejects a non-minimal, overflowing or
-//! truncated length with [`DecodeError::NonMinimalVarUint`],
-//! [`DecodeError::VarUintOverflow`] or [`DecodeError::UnexpectedEof`].
+//! Implements spec v0.4.0-draft, except Vector (0x94, planned for 0.5), which
+//! decodes as Binary for now.
+//!
+//! # Encoding targets and the Document Header (§7.3, §7.4)
+//!
+//! [`encode`] writes for target 0.4 by default: the output starts with the
+//! Document Header `FE 01`, and Binary, String, Decimal and UUID use the
+//! `varuint` form. [`EncodeOptions`] (with [`encode_with_options`], or
+//! `snowed::serde::to_bytes_with_options` / `Serializer::with_options`)
+//! suppresses the header or targets 0.3, for readers that haven't been
+//! upgraded yet:
+//!
+//! ```
+//! use snowed::{encode, encode_with_options, EncodeOptions, EncodingTarget, SnowedValue};
+//!
+//! let v = SnowedValue::Binary(vec![0xDE, 0xAD]);
+//! assert_eq!(encode(&v).unwrap(), [0xFE, 0x01, 0x90, 0x02, 0xDE, 0xAD]);
+//!
+//! let no_header = EncodeOptions::new().write_header(false);
+//! assert_eq!(encode_with_options(&v, &no_header).unwrap(), [0x90, 0x02, 0xDE, 0xAD]);
+//!
+//! // 0.3: fixed 8-byte lengths, never a header. A target can also be
+//! // parsed from its version string; anything but "0.4" or "0.3" is an
+//! // error, never a fallback.
+//! let target: EncodingTarget = "0.3".parse().unwrap();
+//! assert!("0.5".parse::<EncodingTarget>().is_err());
+//! let for_0_3 = EncodeOptions::new().target(target);
+//! assert_eq!(
+//!     encode_with_options(&v, &for_0_3).unwrap(),
+//!     [0x10, 0x02, 0, 0, 0, 0, 0, 0, 0, 0xDE, 0xAD],
+//! );
+//! ```
+//!
+//! The header is written once, before the root value; nothing nested ever
+//! writes one. To write several values to one stream, encode each one
+//! separately (or serialize each into the same serde `Serializer`): each
+//! gets its own header (§7.1).
+//!
+//! # Decoding
+//!
+//! Decoders read both Binary-family forms, in any mix (§5.7.1):
+//!
+//! | Fixed length (legacy) | `varuint` length | Type |
+//! |---|---|---|
+//! | 0x10 | 0x90 | Binary |
+//! | 0x11 | 0x91 | String |
+//! | 0x12 | 0x92 | Decimal |
+//! | 0x13 | 0x93 | UUID |
+//! | 0x14–0x3F | 0x94–0xAF | unknown subtypes, read as Binary (0x94, set aside for Vector, included) |
+//!
+//! The fixed-length form has an 8-byte little-endian length. The `varuint`
+//! form's length is a minimal unsigned LEB128 (§3.3); a non-minimal,
+//! overflowing or truncated one is rejected with
+//! [`DecodeError::NonMinimalVarUint`], [`DecodeError::VarUintOverflow`] or
+//! [`DecodeError::UnexpectedEof`]. Both forms validate the same way (UTF-8
+//! Strings, plain-notation Decimals, 16-byte UUIDs).
+//!
+//! Objects are 0x80–0x8F. Reserved type bytes (0xB0–0xFD) never round down: anywhere a value is
+//! expected they're [`DecodeError::ReservedType`] (§4.5). In an Object's
+//! key-length position, every byte from 0x01 to 0xFF is still a key length.
+//!
+//! A document may start with a Document Header, `FE` and a `varuint`
+//! revision, before the root value. Any revision is accepted and none
+//! changes how the value is parsed; [`decode_document`] (or the serde
+//! `Deserializer::header_revision`) tells you which one there was. 0xFE
+//! anywhere else, including straight after a header, is
+//! [`DecodeError::UnexpectedHeader`]. [`decode_prefix`] reads one value
+//! (with its header) from the start of a buffer and says how many bytes it
+//! took, to read a stream of several.
 //!
 //! # Maps and records (§5.11.1)
 //!
@@ -81,11 +145,17 @@ extern crate alloc;
 mod decode;
 mod encode;
 mod keys;
+mod types;
 mod value;
 mod varuint;
 
-pub use decode::{decode, decode_with_max_depth, DecodeError, DEFAULT_MAX_DEPTH};
-pub use encode::{encode, encode_with_max_depth, EncodeError};
+pub use decode::{
+    decode, decode_document, decode_prefix, decode_with_max_depth, DecodeError, Document, DEFAULT_MAX_DEPTH,
+};
+pub use encode::{
+    encode, encode_with_max_depth, encode_with_options, EncodeError, EncodeOptions, EncodingTarget,
+    ParseEncodingTargetError,
+};
 pub use value::SnowedValue;
 
 #[cfg(feature = "serde")]

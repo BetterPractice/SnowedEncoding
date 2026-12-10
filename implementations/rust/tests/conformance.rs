@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::Value as Json;
-use snowed::{decode, encode, SnowedValue};
+use snowed::{decode, encode_with_options, EncodeOptions, EncodingTarget, SnowedValue};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -289,6 +289,15 @@ fn run_case(case: &Json) -> Result<(), String> {
         .get("decoded")
         .ok_or("case has neither \"decoded\" nor \"error\": true")?;
     let canonical = case.get("canonical").and_then(Json::as_bool).unwrap_or(true);
+    let target: EncodingTarget = case
+        .get("target")
+        .map(|t| t.as_str().ok_or("\"target\" is not a string"))
+        .transpose()?
+        .unwrap_or("0.4")
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let header = case.get("header").and_then(Json::as_bool).unwrap_or(false);
+    let options = EncodeOptions::new().target(target).write_header(header);
 
     // 1. Decode and compare. Without the `unicode-normalization` feature a
     //    non-ASCII key can't be normalized, so it must be a decode error
@@ -301,7 +310,7 @@ fn run_case(case: &Json) -> Result<(), String> {
     check(expected, &value, "decoded")?;
 
     // 2. Semantic round-trip.
-    let reencoded = encode(&value).map_err(|e| format!("re-encode failed: {e:?}"))?;
+    let reencoded = encode_with_options(&value, &options).map_err(|e| format!("re-encode failed: {e:?}"))?;
     let value2 = decode(&reencoded).map_err(|e| {
         format!("re-decode failed: {e:?} (re-encoded bytes: {})", to_hex(&reencoded))
     })?;

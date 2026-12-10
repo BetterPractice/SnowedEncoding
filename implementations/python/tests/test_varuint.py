@@ -1,4 +1,5 @@
-"""Tests for the varuint (unsigned LEB128) length field, spec §3.3."""
+"""Tests for the varuint (unsigned LEB128) length field, spec §3.3, used by the
+0x90–0xAF Binary family and the Document Header revision."""
 from __future__ import annotations
 
 import io
@@ -97,24 +98,27 @@ def test_reject_truncated(hex_str):
                                           (16383, "FF 7F"), (16384, "80 80 01")])
 def test_binary_length_prefix(size, prefix):
     payload = b"\xab" * size
-    data = snowed.dumps(payload)
-    assert data == wire("10 " + prefix) + payload
+    data = snowed.dumps(payload, header=False)
+    assert data == wire("90 " + prefix) + payload
     assert snowed.loads(data) == payload
     assert snowed.load(io.BytesIO(data)) == payload
 
 
 def test_string_length_is_utf8_bytes():
-    data = snowed.dumps("é" * 100)  # 200 UTF-8 bytes
-    assert data[:3] == wire("11 C8 01")
+    data = snowed.dumps("é" * 100, header=False)  # 200 UTF-8 bytes
+    assert data[:3] == wire("91 C8 01")
 
 
 @pytest.mark.parametrize("hex_str", [
-    "10 85 00 01 02 03 04 05",   # non-minimal length
-    "11 80 00",                  # non-minimal zero length
-    "10 80",                     # truncated length
-    "10 FF FF FF FF FF FF FF FF FF 02",  # overflow
-    "10 FF FF FF FF FF FF FF FF FF 01",  # 2^64 - 1: longer than the input
-    "10 05 01 02",               # length exceeds remaining input
+    "90 85 00 01 02 03 04 05",   # non-minimal length
+    "91 80 00",                  # non-minimal zero length
+    "90 80",                     # truncated length
+    "90 FF FF FF FF FF FF FF FF FF 02",  # overflow
+    "90 FF FF FF FF FF FF FF FF FF 01",  # 2^64 - 1: longer than the input
+    "90 05 01 02",               # length exceeds remaining input
+    "95 85 00 01 02 03 04 05",   # unknown varuint subtype: same rules
+    "FE 85 00 00",               # non-minimal header revision
+    "FE 80",                     # truncated header revision
 ])
 def test_bad_length_rejected(hex_str):
     for decode in (snowed.loads, snowed.loads_value):
@@ -124,9 +128,9 @@ def test_bad_length_rejected(hex_str):
 
 def test_uuid_padded_length_rejected():
     raw = bytes(range(16))
-    assert snowed.loads(wire("13 10") + raw) is not None
+    assert snowed.loads(wire("93 10") + raw) is not None
     for decode in (snowed.loads, snowed.loads_value):
         with pytest.raises(SnowedDecodeError):
-            decode(wire("13 90 00") + raw)
+            decode(wire("93 90 00") + raw)
         with pytest.raises(SnowedDecodeError):
-            decode(wire("13 0F") + raw[:15])
+            decode(wire("93 0F") + raw[:15])
